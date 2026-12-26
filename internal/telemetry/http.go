@@ -173,7 +173,7 @@ func (t *Telemetry) finish(ctx context.Context, span trace.Span, method, scheme 
 		slog.String("reference", info.Reference), slog.String("caller", info.Caller), slog.Int64("bytes", rw.written), slog.Int64("received", received), slog.Duration("duration", end.Sub(start)),
 	}
 	if info.Err != nil {
-		msg := scrub(info.Err.Error())
+		msg := Scrub(info.Err.Error())
 		attrs = append(attrs, slog.String("err", msg))
 		span.SetAttributes(attribute.String("error.message", msg))
 	}
@@ -272,6 +272,9 @@ func (tr *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		tr.telemetry.propagator.Inject(ctx, propagation.HeaderCarrier(req.Header))
 	}
 	labels := []attribute.KeyValue{attribute.String("upstream", tr.upstream), attribute.String("http.request.method", req.Method)}
+	if job, ok := ctx.Value(jobKey{}).(string); ok {
+		labels = append(labels, attribute.String("job", job))
+	}
 	end := func(n int64, failure string) {
 		if failure != "" {
 			labels = append(labels, attribute.String("error.type", failure))
@@ -338,8 +341,8 @@ var (
 	userinfo = regexp.MustCompile(`://[^/\s"'@]+@`)
 )
 
-// scrub removes URL query strings and credentials from an error's text.
+// Scrub removes URL query strings and credentials from an error's text.
 // Registries put signatures and tokens in them.
-func scrub(s string) string {
+func Scrub(s string) string {
 	return userinfo.ReplaceAllString(query.ReplaceAllString(s, "?REDACTED"), "://REDACTED@")
 }

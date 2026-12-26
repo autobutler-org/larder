@@ -102,6 +102,7 @@ func serve(ctx context.Context, cfg config.Config, stderr io.Writer) error {
 	if srv, err = server.New(ctx, cfg, tel); err != nil {
 		return err
 	}
+	srv.StartWatch()
 
 	web := newWebServer(srv, bodyTimeout, stallTimeout)
 	// Clients reach this with failed handshakes, which are not ours to log.
