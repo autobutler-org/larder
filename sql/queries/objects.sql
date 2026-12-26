@@ -21,9 +21,9 @@ SELECT pg_advisory_xact_lock(hashtextextended('larder digest ' || sqlc.arg(diges
 -- Does nothing when the digest already has a ready object. Call it after
 -- LockDigest. The state it must be in is 'writing', or 'segment' for one that
 -- turned out to be a whole blob.
-UPDATE objects SET state = 'ready', size = sqlc.arg(size)::bigint, header_sha256 = sqlc.arg(header_sha256)::bytea, mac = sqlc.arg(mac)::bytea
+UPDATE objects SET state = 'ready', digest = sqlc.arg(digest), size = sqlc.arg(size)::bigint, header_sha256 = sqlc.arg(header_sha256)::bytea, mac = sqlc.arg(mac)::bytea
 WHERE objects.name = sqlc.arg(name) AND objects.state = sqlc.arg(state)
-    AND NOT EXISTS (SELECT 1 FROM objects AS other WHERE other.digest = objects.digest AND other.state = 'ready');
+    AND NOT EXISTS (SELECT 1 FROM objects AS other WHERE other.digest = sqlc.arg(digest) AND other.state = 'ready');
 
 -- name: ReadyObject :one
 -- Keeps the object's row from being deleted until the transaction ends.

@@ -179,6 +179,24 @@ func (s *Store) Tag(ctx context.Context, item Item) (history []string, age time.
 	return history, age, err
 }
 
+// Point records that the tag item names points to value now. It is for facts
+// that no fetch finds out, so it needs no lease: servers may record the same
+// one at once.
+func (s *Store) Point(ctx context.Context, item Item, value string) error {
+	var apart keyError
+	err := s.query(ctx, "point", func(ctx context.Context, q *db.Queries) error {
+		err := s.pointTag(ctx, q, item.Key(value), item.Reference)
+		if errors.As(err, &apart) {
+			return nil
+		}
+		return err
+	})
+	if apart.error != nil {
+		return apart
+	}
+	return err
+}
+
 func tagHistory(ctx context.Context, q *db.Queries, k *signers, key Key, tag string) (history, damaged []string, database, keyErr error) {
 	rows, err := q.TagHistory(ctx, db.TagHistoryParams{Upstream: key.Upstream, Repository: key.Repository, Tag: tag})
 	if err != nil {
@@ -199,7 +217,6 @@ func tagHistory(ctx context.Context, q *db.Queries, k *signers, key Key, tag str
 }
 
 // pointTag records that tag points to key's digest now, unless it did already.
-// q is a transaction that holds the lease on the tag.
 func (s *Store) pointTag(ctx context.Context, q *db.Queries, key Key, tag string) error {
 	k, err := s.signers(ctx, q)
 	if err != nil {

@@ -316,3 +316,11 @@ func (t *Telemetry) WatchJobs(ages func(context.Context) (map[string]float64, er
 	}
 	return nil
 }
+
+// WatchJob is WatchJobs for one job. job is from a fixed list.
+func (t *Telemetry) WatchJob(job string, age func(context.Context) (float64, error)) error {
+	return t.WatchJobs(func(ctx context.Context) (map[string]float64, error) {
+		seconds, err := age(ctx)
+		return map[string]float64{job: seconds}, err
+	})
+}

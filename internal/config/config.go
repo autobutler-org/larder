@@ -6,12 +6,14 @@ package config
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -37,7 +39,10 @@ type Config struct {
 	Encryption Encryption `yaml:"encryption"`
 	AgeGate    AgeGate    `yaml:"age_gate"`
 	OCI        OCI        `yaml:"oci"`
-	Auth       Auth       `yaml:"auth"`
+	NPM        NPM        `yaml:"npm"`
+	// Go is nil when larder serves no Go modules.
+	Go   *Go  `yaml:"go"`
+	Auth Auth `yaml:"auth"`
 }
 
 // TLS is the server's certificate. Without one larder speaks plain HTTP.
@@ -186,6 +191,56 @@ type OCI struct {
 	FreshFor Duration `yaml:"fresh_for"`
 }
 
+// NPMName is what the npm registry is called in names of access, in the
+// database and in metrics. No registry in OCI.Upstreams can have it.
+const NPMName = "npm"
+
+// NPM configures the npm side. It is off without a URL.
+type NPM struct {
+	URL string `yaml:"url"`
+	// Private lists packages, or scopes such as @autobutler/*, that are never
+	// asked for upstream.
+	Private []string `yaml:"private"`
+	// FreshFor is how long a package document is served without asking the
+	// registry again.
+	FreshFor Duration `yaml:"fresh_for"`
+	// MaxFetches is as for Upstream.
+	MaxFetches int `yaml:"max_fetches"`
+}
+
+// IsPrivate reports whether name must not be asked for upstream. Case does
+// not count, so no spelling of a private name leaves larder.
+func (n NPM) IsPrivate(name string) bool {
+	name = strings.ToLower(name)
+	return slices.ContainsFunc(n.Private, func(entry string) bool {
+		scope, whole := strings.CutSuffix(strings.ToLower(entry), "*")
+		return name == scope || whole && strings.HasPrefix(name, scope)
+	})
+}
+
+func (n NPM) validate() error {
+	var errs []error
+	if n.URL == "" {
+		if len(n.Private) > 0 || n.MaxFetches != 0 {
+			errs = append(errs, errors.New("npm.url is required, for example https://registry.npmjs.org"))
+		}
+	} else {
+		errs = append(errs, checkURL("npm.url", n.URL, "https://registry.npmjs.org"))
+	}
+	for _, entry := range n.Private {
+		if !npmPrivate.MatchString(entry) {
+			errs = append(errs, fmt.Errorf("npm.private: %q must be a scope such as @autobutler/*, or one full name", entry))
+		}
+	}
+	if n.MaxFetches < 0 {
+		errs = append(errs, errors.New("npm.max_fetches must be 1 or more"))
+	}
+	if n.FreshFor <= 0 || time.Duration(n.FreshFor) > MaxStale {
+		errs = append(errs, errors.New("npm.fresh_for must be a time such as 5m, at most 7d"))
+	}
+	return errors.Join(errs...)
+}
+
 // Upstream is one remote registry.
 type Upstream struct {
 	URL string `yaml:"url"`
@@ -200,6 +255,48 @@ type Upstream struct {
 	MaxFetches int `yaml:"max_fetches"`
 }
 
+// Go configures the Go module proxy.
+type Go struct {
+	// URL is the module mirror to cache.
+	URL string `yaml:"url"`
+	// Index is the server that says when the mirror first had each version.
+	Index string `yaml:"index"`
+	// SumDB is the checksum database to pass on, as GOSUMDB names it: a name,
+	// and an address if that is not https:// and the name.
+	SumDB string `yaml:"sumdb"`
+	// Private are patterns, as in GOPRIVATE, of modules that are never asked
+	// for upstream.
+	Private []string `yaml:"private"`
+}
+
+// The names of the servers behind Go, in metrics. No registry may have them.
+const (
+	GoMirror = "go"
+	GoIndex  = "go-index"
+	GoSumDB  = "go-sumdb"
+)
+
+// Checksums returns the name and the address of the checksum database.
+func (g Go) Checksums() (name, address string) {
+	name, address, _ = strings.Cut(g.SumDB, " ")
+	return name, cmp.Or(address, "https://"+name)
+}
+
+func (g Go) validate() error {
+	errs := []error{checkURL("go.url", g.URL, "https://proxy.golang.org"), checkURL("go.index", g.Index, "https://index.golang.org")}
+	name, address := g.Checksums()
+	if !upstreamName.MatchString(name) {
+		errs = append(errs, errors.New("go.sumdb must be the name of a checksum database, such as sum.golang.org, and can have its address after a space"))
+	}
+	errs = append(errs, checkURL("go.sumdb", address, "https://sum.golang.org"))
+	for _, pattern := range g.Private {
+		if _, err := path.Match(pattern, ""); err != nil || pattern == "" || strings.Contains(pattern, ",") {
+			errs = append(errs, fmt.Errorf("go.private: %q must be one module path or a pattern, such as github.com/autobutler-org/private-*", pattern))
+		}
+	}
+	return errors.Join(errs...)
+}
+
 // DefaultMaxFetches is the limit of an upstream that sets none. Each fetch can
 // hold 16 MiB in memory.
 const DefaultMaxFetches = 16
@@ -207,16 +304,22 @@ const DefaultMaxFetches = 16
 // MaxStale is how long a tag is served without word from its upstream.
 const MaxStale = 7 * 24 * time.Hour
 
+// npmWord is a scope or a name. Old packages have capital letters.
+const npmWord = `[a-zA-Z0-9~_-][a-zA-Z0-9~._-]*`
+
 var (
 	unknownKey   = regexp.MustCompile(`field (\S+) not found in type \S+`)
 	hostedPrefix = regexp.MustCompile(`^([a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*/)+$`)
 	upstreamName = regexp.MustCompile(`^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]+)?$`)
+
+	npmPrivate = regexp.MustCompile(`^(@` + npmWord + `/(\*|` + npmWord + `)|` + npmWord + `)$`)
+	npmAccess  = regexp.MustCompile(`^npm/(@` + npmWord + `/(` + npmWord + `)?|` + npmWord + `)$`)
 )
 
 // Parse reads and validates a configuration file's contents. The error lists
 // every problem found.
 func Parse(raw []byte) (Config, error) {
-	cfg := Config{Listen: "127.0.0.1:8080", Storage: Storage{Region: "us-east-1", MaxCacheBytes: DefaultMaxCacheBytes}, AgeGate: AgeGate{Mode: Enforce, MinAge: Duration(7 * 24 * time.Hour)}, OCI: OCI{FreshFor: Duration(5 * time.Minute)}}
+	cfg := Config{Listen: "127.0.0.1:8080", Storage: Storage{Region: "us-east-1", MaxCacheBytes: DefaultMaxCacheBytes}, AgeGate: AgeGate{Mode: Enforce, MinAge: Duration(7 * 24 * time.Hour)}, OCI: OCI{FreshFor: Duration(5 * time.Minute)}, NPM: NPM{FreshFor: Duration(5 * time.Minute)}}
 	dec := yaml.NewDecoder(bytes.NewReader(raw))
 	dec.KnownFields(true)
 	if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
@@ -231,6 +334,10 @@ func Parse(raw []byte) (Config, error) {
 	}
 	if err := dec.Decode(new(yaml.Node)); !errors.Is(err, io.EOF) {
 		return Config{}, errors.New("the file holds more than one YAML document; keep one")
+	}
+	if cfg.Go != nil {
+		cfg.Go.Index = cmp.Or(cfg.Go.Index, "https://index.golang.org")
+		cfg.Go.SumDB = cmp.Or(cfg.Go.SumDB, "sum.golang.org")
 	}
 	if err := cfg.validate(); err != nil {
 		return Config{}, err
@@ -258,14 +365,20 @@ func (c Config) validate() error {
 			errs = append(errs, errors.New("encryption.recovery_recipient must be a post-quantum age public key, which starts with age1pq1"))
 		}
 	}
-	if len(c.OCI.Upstreams)+len(c.OCI.Hosted) == 0 {
-		errs = append(errs, errors.New("oci.upstreams needs at least one registry, for example docker.io: {url: https://registry-1.docker.io}, unless oci.hosted has a prefix"))
+	if len(c.OCI.Upstreams)+len(c.OCI.Hosted) == 0 && c.NPM.URL == "" && c.Go == nil {
+		errs = append(errs, errors.New("there is nothing to serve: oci.upstreams needs at least one registry, for example docker.io: {url: https://registry-1.docker.io}, or set oci.hosted, npm.url or go.url"))
 	}
 	for _, prefix := range c.OCI.Hosted {
 		if !hostedPrefix.MatchString(prefix) {
 			errs = append(errs, fmt.Errorf("oci.hosted: %q must be a prefix in lowercase that ends in a slash, such as autobutler/", prefix))
 		}
 		first, _, _ := strings.Cut(prefix, "/")
+		if first == GoMirror {
+			errs = append(errs, fmt.Errorf("oci.hosted: %q cannot be hosted, because access names that start with go/ are taken by Go modules", prefix))
+		}
+		if first == NPMName {
+			errs = append(errs, fmt.Errorf("oci.hosted: %q cannot be hosted, because the name npm is taken by the npm registry", prefix))
+		}
 		if _, ok := c.OCI.Upstreams[first]; ok {
 			errs = append(errs, fmt.Errorf("oci.hosted: %q cannot be hosted, because %s is in oci.upstreams", prefix, first))
 		}
@@ -273,7 +386,10 @@ func (c Config) validate() error {
 	if c.OCI.FreshFor <= 0 || time.Duration(c.OCI.FreshFor) > MaxStale {
 		errs = append(errs, errors.New("oci.fresh_for must be a time such as 5m, at most 7d"))
 	}
-	errs = append(errs, c.checkAgeGate())
+	errs = append(errs, c.checkAgeGate(), c.NPM.validate())
+	if c.Go != nil {
+		errs = append(errs, c.Go.validate())
+	}
 	names := make([]string, 0, len(c.OCI.Upstreams))
 	for name := range c.OCI.Upstreams {
 		names = append(names, name)
@@ -282,6 +398,12 @@ func (c Config) validate() error {
 	for _, name := range names {
 		if !upstreamName.MatchString(name) {
 			errs = append(errs, fmt.Errorf("oci.upstreams: %q is not a registry name such as docker.io", name))
+		}
+		if slices.Contains([]string{GoMirror, GoIndex, GoSumDB}, name) {
+			errs = append(errs, fmt.Errorf("oci.upstreams: the name %q is taken by Go modules; use another", name))
+		}
+		if name == NPMName {
+			errs = append(errs, errors.New("oci.upstreams: the name npm is taken by the npm registry; use another one"))
 		}
 		if err := c.OCI.Upstreams[name].validate(); err != nil {
 			errs = append(errs, fmt.Errorf("oci.upstreams: %s: %w", name, err))
@@ -439,11 +561,14 @@ func (r Rule) validate(issuerURL string) error {
 	return nil
 }
 
+// goAccess matches entries for Go modules. Their paths can have capitals.
+var goAccess = regexp.MustCompile(`^go/([A-Za-z0-9._~-]+/)*([A-Za-z0-9._~-]+)?$`)
+
 // CheckAccess checks one entry of a list of names someone may read or push:
 // "*" for everything, a prefix that ends in a slash, or one full name.
 func CheckAccess(name string) error {
-	if name != "*" && !accessName.MatchString(name) {
-		return fmt.Errorf("access %q must be * for everything, a prefix that ends in a slash such as docker.io/library/, or one full name such as docker.io/library/alpine", name)
+	if name != "*" && !accessName.MatchString(name) && !goAccess.MatchString(name) && !npmAccess.MatchString(name) {
+		return fmt.Errorf("access %q must be * for everything, a prefix that ends in a slash such as docker.io/library/ or npm/, or one full name such as docker.io/library/alpine or npm/@babel/core", name)
 	}
 	return nil
 }

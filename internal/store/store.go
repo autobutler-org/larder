@@ -419,13 +419,39 @@ func (s *Store) open(ctx context.Context, name string, size int64, header []byte
 // the lease ran out, and with a *SourceError if reading from r failed. Only
 // ErrLeaseLost ends the lease.
 func (l *Lease) Save(ctx context.Context, digest, mediaType string, size int64, r io.Reader) error {
-	return l.store.save(ctx, l.Item.Key(digest), mediaType, size, r, func(ctx context.Context, q *db.Queries, _ *keys.DataKey) error {
+	return l.store.save(ctx, l.Item.Key(digest), mediaType, size, r, l.end(digest))
+}
+
+// SaveTag is Save for a tag whose digest nobody knows before the end of r. It
+// calls check once r is read, and stores nothing if that returns an error.
+func (l *Lease) SaveTag(ctx context.Context, mediaType string, size int64, r io.Reader, check func() error) error {
+	if l.Item.Kind != KindManifest {
+		if err := l.store.acquireUpload(ctx); err != nil {
+			return err
+		}
+		defer l.store.uploads.release()
+	}
+	w, err := l.store.write(ctx, "", size, r)
+	if err != nil {
+		return err
+	}
+	ctx = context.WithoutCancel(ctx)
+	if err := check(); err != nil {
+		l.store.discard(ctx, w.name, "")
+		return err
+	}
+	return l.store.commit(ctx, w, l.Item.Key(w.digest), mediaType, l.end(w.digest))
+}
+
+// end ends the lease as its content is recorded.
+func (l *Lease) end(digest string) also {
+	return func(ctx context.Context, q *db.Queries, _ *keys.DataKey) error {
 		// From here to the commit nobody else can claim the item.
 		if err := held(q.EndFetch(ctx, l.fence)); err != nil {
 			return err
 		}
 		return l.point(ctx, q, digest)
-	})
+	}
 }
 
 // save reads r to its end and stores it under key. It returns
@@ -469,8 +495,8 @@ func (w written) mac() []byte {
 
 // write encrypts r into a new object, whose row says the digest wanted. It
 // returns ErrDigestMismatch when the bytes have another, unless wanted is
-// empty, and leaves nothing behind when it fails. ctx only ends the reading. The writes
-// that follow must be able to finish or to clean up.
+// empty, and leaves nothing behind when it fails. ctx only ends the reading.
+// The writes that follow must be able to finish or to clean up.
 func (s *Store) write(ctx context.Context, wanted string, size int64, r io.Reader) (written, error) {
 	name := objectPrefix + rand.Text()
 	var current db.CurrentDataKeyRow
@@ -550,7 +576,7 @@ func (s *Store) commit(ctx context.Context, w written, key Key, mediaType string
 			if err := q.LockDigest(ctx, key.Digest); err != nil {
 				return err
 			}
-			if err := q.FinishObject(ctx, db.FinishObjectParams{Name: w.name, State: w.state, Size: w.size, HeaderSha256: w.header, Mac: w.mac()}); err != nil {
+			if err := q.FinishObject(ctx, db.FinishObjectParams{Name: w.name, Digest: w.digest, State: w.state, Size: w.size, HeaderSha256: w.header, Mac: w.mac()}); err != nil {
 				return err
 			}
 			ready, err := q.ReadyObject(ctx, key.Digest)

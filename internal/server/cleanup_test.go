@@ -412,3 +412,38 @@ func TestCleanupRacesWithClients(t *testing.T) {
 		}
 	}
 }
+
+// Every kind of package is fetched again once its copy was evicted, also while
+// what it points to counts as fresh.
+func TestEvictedPackagesAreFetchedAgain(t *testing.T) {
+	clearOTEL(t)
+	s, f := gatedGo(t)
+	s.maxCache = 1
+	n := newNPMRegistry(t)
+	s.npm = config.NPM{URL: n.URL}
+	n.publish("left-pad", "1.3.0", 30*day)
+	f.release(t, "example.test/lib", "v1.0.0", time.Now().Add(-6*day))
+	l := s.startGo(t, f)
+	s.set(t, 25*time.Hour)
+	const lib = "/go/example.test/lib/@"
+	paths := []string{"/npm/left-pad", "/npm/left-pad/-/left-pad-1.3.0.tgz", lib + "v/list", lib + "latest", lib + "v/v1.0.0.info", lib + "v/v1.0.0.mod", lib + "v/v1.0.0.zip"}
+	first := map[string][]byte{}
+	for _, when := range []string{"at first", "after the eviction"} {
+		for _, path := range paths {
+			resp, body := l.get(t, path)
+			if resp.StatusCode != http.StatusOK || first[path] != nil && !bytes.Equal(body, first[path]) {
+				t.Errorf("%s: GET %s: %d %.300s", when, path, resp.StatusCode, body)
+			}
+			first[path] = body
+		}
+		if n := s.count(t, "contents"); n == 0 {
+			t.Errorf("%s: nothing is stored", when)
+		}
+		if err := l.srv.store.Cleanup(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if n := s.count(t, "contents"); n != 0 {
+			t.Errorf("%s: %d contents after the eviction", when, n)
+		}
+	}
+}
