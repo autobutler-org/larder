@@ -149,8 +149,8 @@ any other claim. Prefer the `_id` claims: a name can be taken by someone else af
 | `token_file` | A bearer token to send when asking for the keys, as a Kubernetes API server wants. It needs `ca_file` |
 | `keys_file` | A JSON Web Key Set to use instead of asking. For an issuer larder cannot reach. Restart larder after changing it |
 
-Larder asks an issuer for its keys at the first login. If the issuer is down, logins through it get 503 and everything
-else works. Signatures must be RS256, ES256 or ES384.
+Larder asks an issuer for its keys at the first login. If the issuer is down, keys larder already has work for up
+to a day. Without them, logins through it get 503. Everything else works. Signatures must be RS256, ES256 or ES384.
 
 ## Pulling
 

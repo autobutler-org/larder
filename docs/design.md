@@ -285,7 +285,7 @@ A single function accepts a Larder token as a bearer token or as a Basic passwor
 
 **TLS.** Larder refuses to listen on anything but a loopback address without a certificate and an `https` `public_url`. The challenge sends clients to `public_url`, never to the Host header, once it is set.
 
-**Issuers.** Their keys are fetched at the first login and kept for an hour. A token with an unknown key makes Larder ask again, at most once in five seconds, so nobody can use it to flood an issuer.
+**Issuers.** Their keys are fetched at the first login and asked for again after an hour, in the background, while logins go on with the ones Larder has. An issuer that hangs or fails is asked less and less often, up to once a minute. Keys older than a day are not used, so a withdrawn key stops working even when the issuer cannot be reached. A token with an unknown key makes Larder ask again, at most once in five seconds, so nobody can use it to flood an issuer.
 
 GitHub does not give OIDC tokens to workflows from forks in the usual setup. Errand's runner pods therefore read with their service account, and only trusted branches get push rights through GitHub's token.
 
