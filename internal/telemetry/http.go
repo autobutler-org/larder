@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -36,7 +37,9 @@ const (
 	CacheHit   = "hit"
 	CacheMiss  = "miss"
 	CacheStale = "stale"
-	CacheNone  = "none"
+	// CacheHosted is a request for a hosted repository, which has no upstream.
+	CacheHosted = "hosted"
+	CacheNone   = "none"
 )
 
 // StatusClientGone is recorded when the client left before an answer.
@@ -96,6 +99,7 @@ func (t *Telemetry) Middleware(next http.Handler) http.Handler {
 		active := metric.WithAttributes(attribute.String("http.request.method", method), attribute.String("url.scheme", scheme))
 		t.instruments.activeRequests.Add(rec, 1, active)
 		rw := &responseWriter{ResponseWriter: w}
+		received := &countingBody{ReadCloser: r.Body}
 		defer func() {
 			t.instruments.activeRequests.Add(rec, -1, active)
 			p := recover()
@@ -106,17 +110,19 @@ func (t *Telemetry) Middleware(next http.Handler) http.Handler {
 					http.Error(rw, "internal error", http.StatusInternalServerError)
 				}
 			}
-			t.finish(rec, span, method, scheme, info, rw, start)
+			t.finish(rec, span, method, scheme, info, rw, received.n.Load(), start)
 			if p != nil {
 				// The connection must not look like a complete answer.
 				panic(http.ErrAbortHandler)
 			}
 		}()
-		next.ServeHTTP(rw, r.WithContext(ctx))
+		r = r.WithContext(ctx)
+		r.Body = received
+		next.ServeHTTP(rw, r)
 	})
 }
 
-func (t *Telemetry) finish(ctx context.Context, span trace.Span, method, scheme string, info *Request, rw *responseWriter, start time.Time) {
+func (t *Telemetry) finish(ctx context.Context, span trace.Span, method, scheme string, info *Request, rw *responseWriter, received int64, start time.Time) {
 	end := time.Now()
 	status := rw.status
 	if status == 0 {
@@ -150,6 +156,9 @@ func (t *Telemetry) finish(ctx context.Context, span trace.Span, method, scheme 
 		}
 		t.instruments.requests.Add(ctx, 1, metric.WithAttributes(counted...))
 		t.instruments.transfer.Add(ctx, rw.written, metric.WithAttributes(protocol, attribute.String("direction", "to_client")))
+		if received > 0 {
+			t.instruments.transfer.Add(ctx, received, metric.WithAttributes(protocol, attribute.String("direction", "from_client")))
+		}
 	}
 
 	span.SetName(method + " " + info.Route)
@@ -161,7 +170,7 @@ func (t *Telemetry) finish(ctx context.Context, span trace.Span, method, scheme 
 	attrs := []slog.Attr{
 		slog.String("method", method), slog.String("route", info.Route), slog.Int("status", status),
 		slog.String("outcome", outcome), slog.String("cache", info.Cache), slog.String("name", info.Name),
-		slog.String("reference", info.Reference), slog.String("caller", info.Caller), slog.Int64("bytes", rw.written), slog.Duration("duration", end.Sub(start)),
+		slog.String("reference", info.Reference), slog.String("caller", info.Caller), slog.Int64("bytes", rw.written), slog.Int64("received", received), slog.Duration("duration", end.Sub(start)),
 	}
 	if info.Err != nil {
 		msg := scrub(info.Err.Error())
@@ -222,6 +231,19 @@ func (w *responseWriter) Write(p []byte) (int, error) {
 	if err != nil {
 		w.err = err
 	}
+	return n, err
+}
+
+// countingBody counts what a client sent. The count is atomic because the
+// bucket client may read from another goroutine.
+type countingBody struct {
+	io.ReadCloser
+	n atomic.Int64
+}
+
+func (b *countingBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.n.Add(int64(n))
 	return n, err
 }
 

@@ -76,7 +76,7 @@ func New(ctx context.Context, cfg config.Config, tel *telemetry.Telemetry) (*Ser
 	mux := http.NewServeMux()
 	// Every path needs a login unless it is listed here without one.
 	mux.Handle("/", gate.Require(http.NotFoundHandler()))
-	mux.Handle("/v2/", oci.Handler(reg, gate))
+	mux.Handle("/v2/", oci.Handler(reg, st, gate))
 	var index *goindex.Reader
 	if cfg.Go != nil {
 		if index, err = goindex.New(*cfg.Go, policy.MinAge, st, tel); err != nil {

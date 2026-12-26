@@ -87,7 +87,7 @@ func (q *Queries) FindContent(ctx context.Context, arg FindContentParams) (FindC
 
 const finishObject = `-- name: FinishObject :exec
 UPDATE objects SET state = 'ready', digest = $1::text, size = $2::bigint, header_sha256 = $3::bytea, mac = $4::bytea
-WHERE objects.name = $5 AND objects.state = 'writing'
+WHERE objects.name = $5 AND objects.state = $6
     AND NOT EXISTS (SELECT 1 FROM objects AS other WHERE other.digest = $1::text AND other.state = 'ready')
 `
 
@@ -97,10 +97,12 @@ type FinishObjectParams struct {
 	HeaderSha256 []byte
 	Mac          []byte
 	Name         string
+	State        string
 }
 
 // Does nothing when the digest already has a ready object. Call it after
-// LockDigest. The digest may have been unknown until now.
+// LockDigest. The state it must be in is 'writing', or 'segment' for one that
+// turned out to be a whole blob. The digest may have been unknown until now.
 func (q *Queries) FinishObject(ctx context.Context, arg FinishObjectParams) error {
 	_, err := q.db.Exec(ctx, finishObject,
 		arg.Digest,
@@ -108,7 +110,20 @@ func (q *Queries) FinishObject(ctx context.Context, arg FinishObjectParams) erro
 		arg.HeaderSha256,
 		arg.Mac,
 		arg.Name,
+		arg.State,
 	)
+	return err
+}
+
+const forgetCached = `-- name: ForgetCached :exec
+DELETE FROM objects WHERE name = $1
+    AND NOT EXISTS (SELECT 1 FROM contents WHERE contents.object = objects.name AND contents.upstream = '')
+`
+
+// Forgets an object the bucket does not have, unless a hosted repository needs
+// it: that one cannot be fetched again.
+func (q *Queries) ForgetCached(ctx context.Context, name string) error {
+	_, err := q.db.Exec(ctx, forgetCached, name)
 	return err
 }
 
@@ -121,6 +136,17 @@ SELECT pg_advisory_xact_lock(hashtextextended('larder digest ' || $1::text, 0))
 func (q *Queries) LockDigest(ctx context.Context, digest string) error {
 	_, err := q.db.Exec(ctx, lockDigest, digest)
 	return err
+}
+
+const objectExists = `-- name: ObjectExists :one
+SELECT EXISTS (SELECT 1 FROM objects WHERE name = $1)
+`
+
+func (q *Queries) ObjectExists(ctx context.Context, name string) (bool, error) {
+	row := q.db.QueryRow(ctx, objectExists, name)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
 }
 
 const readyObject = `-- name: ReadyObject :one
@@ -158,14 +184,24 @@ func (q *Queries) ReadyObject(ctx context.Context, digest string) (ReadyObjectRo
 }
 
 const totalSize = `-- name: TotalSize :one
-SELECT coalesce(sum(size), 0)::bigint FROM objects WHERE state = 'ready'
+SELECT coalesce(sum(size) FILTER (WHERE NOT hosted), 0)::bigint AS cached, coalesce(sum(size) FILTER (WHERE hosted), 0)::bigint AS hosted
+FROM (
+    SELECT size, state = 'segment' OR EXISTS (SELECT 1 FROM contents WHERE contents.object = objects.name AND contents.upstream = '') AS hosted
+    FROM objects WHERE state <> 'writing'
+) AS sized
 `
 
-func (q *Queries) TotalSize(ctx context.Context) (int64, error) {
+type TotalSizeRow struct {
+	Cached int64
+	Hosted int64
+}
+
+// What a hosted repository needs, or an upload may still become, is hosted.
+func (q *Queries) TotalSize(ctx context.Context) (TotalSizeRow, error) {
 	row := q.db.QueryRow(ctx, totalSize)
-	var column_1 int64
-	err := row.Scan(&column_1)
-	return column_1, err
+	var i TotalSizeRow
+	err := row.Scan(&i.Cached, &i.Hosted)
+	return i, err
 }
 
 const upsertContent = `-- name: UpsertContent :exec

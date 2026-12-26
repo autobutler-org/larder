@@ -205,7 +205,8 @@ Details that are easy to get wrong:
 - **OCI children inherit.** Child manifests and layers are served only through a manifest that passed the gate. Signatures and attestations follow the image they describe, if they hold nothing else: anyone can push an image that claims to describe an old one. What a denied manifest names is denied, unless an allowed one names it.
 - **Refused content is not stored.** Only its digest, the digests it names and the time are recorded, each row with an HMAC. A release removed upstream before it is old enough is therefore gone.
 - **OCI tag watch.** Hourly, Larder lists tags for image repositories used in the last 30 days and records new or moved ones. Their clock then starts at release instead of at first use. The first listing of a repository is a baseline and grants no age.
-- **Go index.** Larder keeps the entries younger than `min_age`. A version seen for the first time is refused until the index has been read past that moment, so a brand-new version cannot slip through. Until the first read completes, which takes minutes, Go requests return 503. Go toolchain downloads are modules too, so an urgent Go release needs an exception.
+- **Go index.** Larder keeps the entries younger than `min_age`. A version seen for the first time is refused until the index has been read past that moment, so a brand-new version cannot slip through. "Seen" means the mirror answered a request for the version's `.info`: its lists can name versions it never had. "Past" includes a margin of one minute, and that last minute is read again each time, for entries that arrive late. Until the first read completes, which takes minutes, Go requests return 503. Go toolchain downloads are modules too, so an urgent Go release needs an exception. Lists name versions of which nothing is known yet, since the request for the version decides.
+- **One reader of the Go index at a time.** A server reads a page while it holds a lock that belongs to a Postgres transaction, and the same transaction saves the page and the new position. A server that dies loses the lock with its connection, and another goes on from the saved position. Entries and position carry an HMAC. Measured on December 26, 2026, the seven days before held 672,262 versions. They take 202 MB in Postgres, half of it indexes, or about 300 bytes each. Reading them takes 337 requests of 2,000 lines, which took 18 minutes from a home connection. The size grows in proportion to `min_age`.
 - **Clock.** Ages and expiries use the clock of Postgres, never a server's own, so all servers decide the same. A decision is never stored.
 - **Same rules everywhere.** Each server records a hash of its configuration and exceptions. `larder.replica.configs` counts the different ones, and `larder doctor --wait-config` returns when all servers use the files it reads.
 
@@ -275,7 +276,7 @@ An object is a standard age v1 file with one `mlkem768x25519` recipient. The pay
 | --- | --- |
 | Bucket copied, now or stored for later quantum decryption | Yes for artifact contents |
 | Someone alters, truncates or swaps stored objects | Detected. They can still delete them |
-| Someone alters the database | They can delete rows, or put back rows larder wrote before. They cannot give a repository another one's contents, or plant keys or contents of their own |
+| Someone alters the database | They can delete rows, which includes the Go index entry that makes a new version too young, or put back rows larder wrote before. They cannot give a repository another one's contents, or plant keys or contents of their own |
 | Database or its backup copied | Data keys stay wrapped. Package names, digests and access rules are exposed |
 | Bucket listing read | Sizes, counts and times are exposed. Sizes can identify some public images |
 | Recorded network traffic | Yes when the client negotiated the hybrid exchange |
@@ -339,7 +340,7 @@ OpenTelemetry is part of the walking skeleton. Factory's `internal/telemetry` is
 | Saturation | `larder.storage.usage` | gauge, bytes | `kind` (`cache`, `hosted`) |
 | | `larder.bucket.requests.active`, `larder.bucket.requests.limit` | up-down counter | |
 | | `larder.fetches.active`, `larder.fetches.limit`, `larder.fetches.waiting` | gauge | `upstream` |
-| | `larder.uploads.active` | gauge | |
+| | `larder.uploads.active` | up-down counter | |
 | | `http.server.active_requests` | up-down counter | method |
 | | `db.client.connection.count`, `.max` | up-down counter | state |
 | | Go runtime memory and goroutines | standard | |
@@ -412,7 +413,18 @@ Set a lifecycle rule on the bucket that aborts unfinished multipart uploads afte
 
 Cached items are evicted least recently used first when the cache passes its limit. Hosted images are never evicted. One replica at a time runs cleanup, under a lease in Postgres.
 
-A push arrives in several requests, and each may reach a different replica. The upload session is a row in Postgres, and its chunks are parts in the bucket. How a digest and an encrypted stream continue on another replica is open; [issue 11](https://github.com/autobutler-org/larder/issues/11) has to settle it.
+### Uploads
+
+A push arrives in several requests, and each may reach a different replica. No digest or encrypted stream continues from one to the next:
+
+1. The upload is a row in Postgres that says how many bytes it has.
+2. The body of each request becomes an encrypted object of its own, a segment, with its own digest. Its row is signed together with the repository, the upload and the offset, so a segment cannot be moved to another upload.
+3. A segment is recorded in one transaction that checks the offset under a lock. When two replicas get the same chunk, one is recorded. The other is deleted and its client gets 416 with the current offset.
+4. At the end, a single segment whose digest matches becomes the blob as it is. This is what `docker push` causes, so its bytes are written once. Several segments are read back and joined into one new object, whose digest is checked like that of any other.
+
+A replica that dies during a chunk loses that chunk. The upload keeps its offset, and the unrecorded object has a `writing` row for cleanup.
+
+Tags are signed as well, with the data key of the manifest's object. The list of referrers is not: each manifest is read and asked for its subject before it is listed.
 
 ### Backup
 

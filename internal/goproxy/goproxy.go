@@ -236,7 +236,7 @@ func fail(w http.ResponseWriter, r *http.Request, err error) {
 		w.Header().Set("Retry-After", login.RetryAfter)
 		http.Error(w, "larder: its database or its bucket is unavailable; try again shortly", http.StatusServiceUnavailable)
 	case errors.Is(err, registry.ErrNotFound):
-		http.Error(w, "not found: the module mirror does not have it", http.StatusNotFound)
+		http.Error(w, "not found: the module mirror or the checksum database does not have it", http.StatusNotFound)
 	case limited:
 		info.Outcome = telemetry.OutcomeUpstreamError
 		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(limit.Wait.Seconds()))))

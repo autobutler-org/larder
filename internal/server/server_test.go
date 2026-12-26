@@ -148,7 +148,8 @@ func TestRequestErrors(t *testing.T) {
 		{"encoded traversal", "GET", "/v2/docker.io/%2e%2e%2fsecret/manifests/latest", 400, "NAME_INVALID"},
 		{"encoded query", "GET", "/v2/docker.io/x%3fy=z/manifests/latest", 400, "NAME_INVALID"},
 		{"long name", "GET", "/v2/docker.io/" + long + "/manifests/latest", 400, "NAME_INVALID"},
-		{"bad tag", "GET", "/v2/docker.io/library/alpine/manifests/-x", 400, "MANIFEST_INVALID"},
+		{"impossible tag", "GET", "/v2/docker.io/library/alpine/manifests/-x", 404, "MANIFEST_UNKNOWN"},
+		{"push to an impossible tag", "PUT", "/v2/ours/alpine/manifests/-x", 400, "MANIFEST_INVALID"},
 		{"bad digest", "GET", "/v2/docker.io/library/alpine/blobs/sha256:12", 400, "DIGEST_INVALID"},
 		{"unknown tag", "GET", "/v2/docker.io/library/alpine/manifests/nope", 404, "MANIFEST_UNKNOWN"},
 		{"unknown blob", "GET", "/v2/docker.io/library/alpine/blobs/" + unknownDigest, 404, "BLOB_UNKNOWN"},
@@ -445,6 +446,7 @@ func TestCatalog(t *testing.T) {
 	l.get(t, "/v2/a.io/r/blobs/"+unknownDigest)
 	l.get(t, "/v2/a.io/r/blobs/"+digest)
 	l.get(t, "/v2/", "Authorization", "Bearer nonsense")
+	l.pushBlob(t, "ours/app", []byte("pushed"))
 	l.flush(t)
 
 	raw, err := os.ReadFile("../../docs/observability.md")
@@ -523,6 +525,8 @@ func TestSecretsAreNotExported(t *testing.T) {
 		"client header":    "canary-client-header",
 		"baggage":          "canary-baggage",
 		"tracestate":       "canary-tracestate",
+		"pushed bytes":     "canary-pushed-bytes",
+		"annotation":       "canary-annotation",
 		"registry user":    "canary-registry-user",
 		"registry pass":    "canary-registry-pass",
 		"registry token":   "canary-registry-token",
@@ -601,10 +605,10 @@ func TestSecretsAreNotExported(t *testing.T) {
 		"/go/example.test/lib/@v/v1.0.0.mod":               200,
 		"/go/example.test/lib/@v/v1.0.0.zip":               502,
 		"/go/example.test/none/@v/list":                    404,
-		"/go/sumdb/sums.test/lookup/example.test/x@v1.0.0": 502,
+		"/go/sumdb/sums.test/lookup/example.test/x@v1.0.0": 404,
 		"/healthz":                             200,
 		"/nowhere":                             404,
-		"/v2/a.io/r/manifests/not%20a%20thing": 400,
+		"/v2/a.io/r/manifests/not%20a%20thing": 404,
 	} {
 		resp, body := l.get(t, path+suffix, header...)
 		if resp.StatusCode != status {
@@ -613,6 +617,41 @@ func TestSecretsAreNotExported(t *testing.T) {
 		for name, secret := range secrets {
 			if bytes.Contains(body, []byte(secret)) {
 				t.Errorf("%s: the answer holds the %s", path, name)
+			}
+		}
+	}
+	pushed := []byte(secrets["pushed bytes"])
+	upload := "/v2/ours/app/blobs/uploads/"
+	config, chunked := shaOf(pushed), l.begin(t, "ours/app")
+	manifest := `{"schemaVersion":2,"annotations":{"a":"` + secrets["annotation"] + `"},"layers":[],"config":{"digest":"` + config + `"},"subject":{"digest":"` + unknownDigest + `"}}`
+	for _, request := range []struct {
+		method, path, body string
+		status             int
+	}{
+		{"POST", upload + suffix, "", 202},
+		{"POST", upload + suffix + "&digest=" + config, string(pushed), 201},
+		{"POST", upload + suffix + "&digest=" + unknownDigest, string(pushed), 400},
+		{"POST", upload + suffix + "&mount=" + config + "&from=ours/app", "", 201},
+		{"PATCH", chunked + suffix, string(pushed), 202},
+		{"GET", chunked + suffix, "", 204},
+		{"PUT", chunked + suffix + "&digest=" + config, "", 201},
+		{"DELETE", chunked + suffix, "", 404},
+		{"PUT", "/v2/ours/app/manifests/v1" + suffix, manifest, 201},
+		{"PUT", "/v2/ours/app/manifests/v2" + suffix, "{" + secrets["annotation"], 400},
+		{"GET", "/v2/ours/app/tags/list" + suffix, "", 200},
+		{"GET", "/v2/ours/app/tags/list" + suffix + "&last=" + "%22" + secrets["client query"], "", 400},
+		{"HEAD", "/v2/ours/app/manifests/v1" + suffix, "", 200},
+		{"HEAD", "/v2/ours/app/referrers/" + unknownDigest + suffix, "", 200},
+		{"DELETE", "/v2/ours/app/manifests/v1" + suffix, "", 202},
+		{"DELETE", "/v2/ours/app/blobs/" + config + suffix, "", 202},
+	} {
+		resp, body := l.send(t, request.method, request.path, strings.NewReader(request.body), append(header, "Content-Type", imageType)...)
+		if resp.StatusCode != request.status {
+			t.Errorf("%s %s: %d %s, want %d", request.method, request.path, resp.StatusCode, body, request.status)
+		}
+		for name, secret := range secrets {
+			if bytes.Contains(body, []byte(secret)) || strings.Contains(fmt.Sprint(resp.Header), secret) {
+				t.Errorf("%s %s: the answer holds the %s", request.method, request.path, name)
 			}
 		}
 	}

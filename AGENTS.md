@@ -17,12 +17,16 @@ compose.yaml      the Postgres and the S3-compatible server the tests use
 internal/server/  puts the parts below together; its tests run larder against a fake registry and OTLP collector
 internal/auth/    who a caller is and what they may use: tokens, OpenID Connect issuers, access rules; no HTTP serving
 internal/login/   the HTTP side of internal/auth: challenges, /token and /auth/oidc
-internal/oci/     the HTTP handlers for the OCI distribution API; no caching rules
+internal/oci/     the HTTP handlers for the OCI distribution API, pulls and pushes; no caching rules
+internal/goproxy/ the HTTP handlers for Go modules and the checksum database; no caching rules
+internal/goindex/ reads the Go index, which says when each module version was released; one server at a time
 internal/agegate/ the age decision, a pure function, and the exceptions file; no clock, no storage
-internal/registry/ the pull-through cache: age gate, store, then upstream, verify, store, serve; no HTTP serving
+internal/registry/ the pull-through cache: age gate, store, then upstream, verify, store, serve; also which names are hosted, and
+                  the rules for pushed manifests; no HTTP serving
 internal/upstream/ requests to a remote registry, and its login (go-containerregistry); no digests, no storage
 internal/store/   stored content: encrypted objects in the bucket and their rows in Postgres, and the order both are written in;
-                  also the signed records of when a manifest was first seen (seen.go)
+                  the signed records of when a manifest was first seen (seen.go); uploads that span requests, tags and
+                  referrers of hosted repositories
 internal/replica/ which configuration each running server uses; no server acts on it
 internal/keys/    the root key file, and the secrets in Postgres that are encrypted to it; no database access
 internal/db/      the Postgres pool, migrations/ and the sqlc output of sql/queries/; no rules

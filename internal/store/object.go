@@ -160,7 +160,7 @@ func (o *object) damaged(err error) error {
 		return o.err
 	}
 	o.store.tel.IntegrityFailure(o.ctx, telemetry.SourceStorage)
-	return fmt.Errorf("%w: object %s: %w; remove the object and larder fetches it again", ErrDamaged, o.name, err)
+	return fmt.Errorf("%w: object %s: %w; remove the object and larder fetches it again, or if it is hosted, delete its row in objects and push it again", ErrDamaged, o.name, err)
 }
 
 // verified reads the plaintext of an object and reports damage.

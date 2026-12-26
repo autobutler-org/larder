@@ -7,10 +7,10 @@ A small, self-hosted artifact registry, meant to replace JFrog Artifactory.
 - OCI images and artifacts
 - Post-quantum encryption of stored artifacts
 
-Larder is at the start of development. Today it pulls container images through and caches them in an
-S3-compatible bucket, encrypted, with the metadata in Postgres. Any number of servers can share both. Every request
-needs a token, and CI jobs and pods can trade their own for one. Images younger than a minimum age are refused. Do not deploy it
-yet. The
+Larder is at the start of development. Today it pulls container images and Go modules through and caches them, and hosts
+the images and charts you push. All of it goes into an S3-compatible bucket, encrypted, with the metadata in Postgres. Any
+number of servers can share both. Every request needs a token, and CI jobs and pods can trade their own for one. Upstream
+images and modules younger than a minimum age are refused. Do not deploy it yet. The
 [issues](https://github.com/autobutler-org/larder/issues) hold the build order, and [docs/design.md](docs/design.md) has
 the plan.
 

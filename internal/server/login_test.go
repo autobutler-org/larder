@@ -173,6 +173,10 @@ func TestEverythingButTheProbesNeedsALogin(t *testing.T) {
 			if strings.HasPrefix(path, "/v2") {
 				want = `Bearer realm="` + l.URL + `/token",service="larder"`
 			}
+			// Clients ask for the access the challenge names.
+			if strings.HasPrefix(path, "/v2/a.io/r/") {
+				want += `,scope="repository:a.io/r:pull"`
+			}
 			if got := resp.Header.Get("WWW-Authenticate"); got != want {
 				t.Errorf("%s: challenge %q, want %q", path, got, want)
 			}

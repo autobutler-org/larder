@@ -33,16 +33,17 @@ const (
 func serveCommand() command {
 	return command{
 		name:    "serve",
-		summary: "Serve images from the configured upstreams.",
-		about: `Serve images from the configured upstreams until interrupted, for example
-docker pull localhost:8080/docker.io/library/alpine:3.22.
+		summary: "Serve images and Go modules from the configured upstreams, and hosted images.",
+		about: `Serve images and modules from the configured upstreams until interrupted, for example
+docker pull localhost:8080/docker.io/library/alpine:3.22. Clients can push to the
+prefixes in oci.hosted.
 
 Run larder migrate first; an older database schema is refused. Any number of
 servers can share one database and one bucket.
 
 Every request needs a token, except /healthz and /readyz. Create one with larder
 token create. A listen address that is not loopback needs a certificate in tls.
-Images younger than age_gate.min_age are refused. SIGHUP reloads the exceptions
+Images and modules younger than age_gate.min_age are refused. SIGHUP reloads the exceptions
 file; every other change needs a restart.
 
 Telemetry is exported as the standard OTEL_* environment variables say, and

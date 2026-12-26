@@ -296,7 +296,7 @@ func (l *larder) goCommand(t *testing.T, f *fakeGo, fallback string) (run func(a
 	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module main.test\n\ngo 1.21\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	env := append(os.Environ(), "GOPROXY="+front.URL+"/go"+fallback, "GOSUMDB="+f.verifier, "GOMODCACHE="+filepath.Join(dir, "cache"),
+	env := append(os.Environ(), "GOPROXY="+front.URL+"/go"+fallback, "GOSUMDB="+f.verifier, "GOPATH="+filepath.Join(dir, "gopath"), "GOMODCACHE="+filepath.Join(dir, "cache"),
 		"GOFLAGS=-modcacherw", "GONOSUMDB=", "GONOPROXY=", "GOPRIVATE=", "GOTOOLCHAIN=local", "GOWORK=off", "GOENV=off", "GO111MODULE=on")
 	return func(args ...string) (string, error) {
 		cmd := exec.CommandContext(t.Context(), "go", args...)

@@ -26,6 +26,10 @@ oci:
     docker.io: {url: https://registry-1.docker.io}
     ghcr.io: {url: https://ghcr.io}
   trusted: [ghcr.io/autobutler-org/]
+  hosted: [autobutler/]
+go:
+  url: https://proxy.golang.org
+  private: [github.com/autobutler-org/private-*]
 ```
 
 | Key | Default | Meaning |
@@ -41,15 +45,20 @@ oci:
 | `encryption.root_key_files` | none, at least one | Absolute paths of files with one root key each. Every key opens what is stored, and the first one encrypts new data keys |
 | `encryption.recovery_recipient` | none | The public half of a key kept offline, which can open the data keys too. It starts with `age1pq1` |
 | `age_gate.mode` | `enforce` | `enforce` refuses what is too young. `observe` serves it, and logs and counts what it would refuse |
-| `age_gate.min_age` | `7d` | How long ago larder must have seen an image first, such as `7d` or `12h` |
+| `age_gate.min_age` | `7d` | How old a release must be, such as `7d` or `12h`. For an image that is the time since larder first saw it |
 | `age_gate.exceptions_file` | none | Absolute path of the [exceptions file](#exceptions) |
 | `oci.trusted` | none | Images that need no age: prefixes that end in a slash, or full names, each starting with a name from `oci.upstreams` |
 | `oci.fresh_for` | `5m` | How long a tag is served before larder asks its upstream again, at most `7d` |
-| `oci.upstreams` | none, at least one | Registries to cache, by the first path segment clients use |
+| `oci.upstreams` | none | Registries to cache, by the first path segment clients use. There must be an upstream or a hosted prefix |
 | `oci.upstreams.<name>.url` | none, required | The registry's `https` or `http` address, with no path and no credentials |
 | `oci.upstreams.<name>.credentials_file` | none | Absolute path of a file with one line, `username:password`. Without it larder pulls anonymously |
 | `oci.upstreams.<name>.trace` | `false` | Send the W3C `traceparent` header to this upstream. Only for registries you run |
 | `oci.upstreams.<name>.max_fetches` | `16` | The most fetches from it at once, for each server. More wait. Each can hold 16 MiB in memory |
+| `oci.hosted` | none | Prefixes of the repositories clients push to, such as `autobutler/`. Each ends in a slash, and none may start with the name of an upstream; see [below](#pushing) |
+| `go.url` | none, required under `go` | The module mirror to cache, such as `https://proxy.golang.org`; see [below](#go-modules). Without `go`, larder serves no modules |
+| `go.index` | `https://index.golang.org` | The index that says when the mirror first had each version |
+| `go.sumdb` | `sum.golang.org` | The checksum database to pass on: a name, and an address after a space if it is not `https://` and the name |
+| `go.private` | none | Patterns, as in `GOPRIVATE`, of modules larder never asks anyone for |
 | `auth.issuers`, `auth.rules` | none | Logins from GitHub Actions and Kubernetes; see [below](#logins-without-a-stored-token) |
 
 No secret goes in this file. Each `_file` setting names a file the platform provides, such as a mounted Kubernetes
@@ -64,7 +73,7 @@ Larder keeps nothing on local disk. Any number of servers can share one database
 another cached. A server that is killed while it stores something can leave an object nothing uses; larder does not
 remove those yet. Set a lifecycle rule on the bucket that aborts unfinished multipart uploads after a day.
 
-Each upload holds up to 16 MiB in memory.
+Each upload holds up to 16 MiB in memory. That goes for what clients push and for what larder fetches.
 
 ## Encryption keys
 
@@ -87,7 +96,9 @@ On its first start larder creates a data key in the database. Objects are encryp
 root key. A server whose root key does not open every data key refuses to start.
 
 An object that was changed in the bucket is refused with status 500, and `larder.integrity.failures{source="storage"}`
-rises. The log names the object. Remove it from the bucket and larder fetches the content again.
+rises. The log names the object. Remove a cached one from the bucket and larder fetches the content again. A hosted one
+has no other source: restore it, or delete its row in `objects` and push it again. Larder reports a hosted object that is
+missing from the bucket the same way.
 
 To read an object without larder, save the `wrapped` column of its `data_keys` row to a file, then use the `age` tool:
 
@@ -116,7 +127,9 @@ A name in `--read`, `--push` or a rule is one of:
 - a prefix that ends in a slash, such as `docker.io/library/`
 - one full name, such as `docker.io/library/alpine`
 
-Access to push includes access to read. Larder does not accept pushes yet.
+The name of a Go module is `go/` and its path, such as `go/github.com/autobutler-org/`.
+
+Access to push includes access to read and to delete.
 
 ### Logins without a stored token
 
@@ -167,7 +180,8 @@ to a day. Without them, logins through it get 503. Everything else works. Signat
 
 Larder refuses an image until `age_gate.min_age` has passed since it first saw the digest in that repository, because
 registries give images no publish time that can be trusted. The answer is 403 `DENIED` and says when the image was first
-seen and when it becomes available.
+seen and when it becomes available. [Go modules](#go-modules) have a public index of release times, which larder uses
+instead.
 
 - **Everything is checked**: tags and digests, GET and HEAD, and what is already cached.
 - **A tag** resolves to the newest digest it was seen to point to that is old enough. When a tag moves, the previous
@@ -180,7 +194,7 @@ seen and when it becomes available.
 - **A lost record** starts the clock again. A record that something else than larder changed is ignored, which refuses the
   image and logs an error, until someone deletes the row.
 
-Larder starts with no records, so under `enforce` every image is refused at first. Run with `mode: observe` for one
+For images larder starts with no records, so under `enforce` every image is refused at first. Run with `mode: observe` for one
 `min_age` first. Then set `enforce` and restart the servers.
 
 ### Exceptions
@@ -193,14 +207,21 @@ allow:
     reason: CVE-2026-0000
     approved_by: alice
     expires: 2027-01-08
+  - protocol: go
+    name: golang.org/x/crypto
+    version: v0.99.1
+    reason: CVE-2026-0001
+    approved_by: alice
+    expires: 2027-01-08
 deny:
   - {protocol: oci, name: docker.io/evil/app, version: "*", reason: malware report}
   - {protocol: oci, name: docker.io/evil/other, digest: "sha256:…", reason: malware report}
+  - {protocol: go, name: example.com/evil, version: v1.2.3, reason: malware report}
 ```
 
-An allow entry needs every key shown. `expires` is a date, meaning its first moment in UTC, or a time such as
+An image is named by its digest, and a Go module by its version. An allow entry needs every key shown. `expires` is a date, meaning its first moment in UTC, or a time such as
 `2027-01-08T15:00:00Z`, at most 30 days away. The entry stops working then without a restart, and may stay in the file.
-A deny entry names one digest, or everything of a name with `version: "*"`. It beats an allow entry and `oci.trusted`, and
+A deny entry names one digest or Go version, or everything of a name with `version: "*"`. It beats an allow entry and `oci.trusted`, and
 holds in `observe` mode too. What a denied index or image names is denied as well, unless an allowed one names it.
 
 `larder config check` checks this file too. After a change, send SIGHUP to every server, which reloads this file and
@@ -212,6 +233,29 @@ larder doctor --config larder.yaml --wait-config
 
 `doctor` compares the two files it reads with what the running servers use, so it needs the same configuration file as
 they have. A server that was killed counts as running for one more minute.
+
+## Pushing
+
+Clients push images, charts and other OCI artifacts to repositories under a prefix from `oci.hosted`:
+
+```sh
+larder token create --config larder.yaml --name alice --push autobutler/
+docker login larder.example.com
+docker push larder.example.com/autobutler/quark/runner:v1
+helm push quark-1.0.0.tgz oci://larder.example.com/autobutler/charts
+cosign sign larder.example.com/autobutler/quark/runner@sha256:...
+```
+
+- The minimum age does not apply to hosted names.
+- Larder never looks a hosted name up anywhere else. One that does not exist is a 404.
+- A name under an upstream cannot be pushed to, whatever the token allows.
+- A manifest is accepted once its repository has every blob and manifest it names.
+- A tag can be moved at any time. Deleting a tag keeps its manifest, and deleting a manifest removes its tags.
+- Digests must be SHA-256.
+
+Each request of an upload may reach another server. When one fails, only that request's bytes are lost, and the client
+sends them again. Larder does not yet remove deleted content from the bucket, nor uploads that clients never finish
+([issue 13](https://github.com/autobutler-org/larder/issues/13)).
 
 ## Pulling
 
@@ -252,5 +296,55 @@ The upstream's own address in this file may be private. Credentials do not follo
 Larder reaches upstreams through `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` when they are set. The proxy
 then resolves the names, so it has to refuse redirects to private addresses itself. Telemetry has no settings
 here; see [observability.md](observability.md).
+
+## Go modules
+
+With a `go` section in the configuration, point the `go` command at larder:
+
+```sh
+go env -w GOPROXY=https://larder.example.com/go
+echo 'machine larder.example.com login me password <token>' >>~/.netrc
+```
+
+- **Do not add `,direct`.** Larder refuses with 403, which does not make `go` try the next entry. But it answers 404 for
+  what the mirror does not have, and with `,direct` the `go` command would then ask the module's own repository.
+- **Leave `GOSUMDB` on.** Larder passes the checksum database on, and `go` checks what larder sends against it. Larder
+  itself does not check a module's contents.
+- **Private modules** come from their own repositories, not from larder. Set `GOPRIVATE` on the clients. List them in
+  `go.private` as well: larder then refuses them with 403 and tells no upstream their names, also when a client lacks
+  `GOPRIVATE`.
+- `go` sends the password in `.netrc` only over `https`.
+
+A version's age counts from when the mirror first had it, according to the Go index, or from its commit if that is later.
+A tag with an old commit date gains nothing. A version that is too new is left out of version lists, `@latest` answers with
+the newest one that is old enough, and `.info` and `.zip` are refused. `.mod` files are not, since they only say what a
+module needs.
+
+- **The first read of the index** takes about 20 minutes with the default `min_age` of 7 days, and fills about 200 MB in
+  Postgres. Until then every module request gets 503 with `Retry-After`, in `observe` mode too. The same happens after
+  `min_age` was raised.
+- **A version larder never saw** is refused until larder has read the index past that moment, which takes one to three
+  minutes. So the first download of a project may need to be repeated.
+- **When the index is down,** versions larder already allowed keep working and new ones are refused.
+  `larder.job.last_success.age{job="go_index"}` shows for how long.
+
+### An urgent Go release
+
+The `go` command downloads toolchains as versions of the module `golang.org/toolchain`, so the minimum age holds back a
+security release of Go too. To let one in, add an entry to the [exceptions file](#exceptions) for each platform that
+needs it. The version is `v0.0.1-go<release>.<os>-<arch>`:
+
+```yaml
+allow:
+  - protocol: go
+    name: golang.org/toolchain
+    version: v0.0.1-go1.99.1.linux-amd64
+    reason: CVE-2026-0002
+    approved_by: alice
+    expires: 2027-01-08
+```
+
+Then send SIGHUP to every server and wait with `larder doctor --wait-config`, as [above](#exceptions). Go installed from
+an archive or a container image does not come through here; allow an image by its digest.
 
 [design.md](design.md) shows the settings planned for v1. They are rejected as unknown keys until the feature exists.

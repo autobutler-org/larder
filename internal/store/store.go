@@ -1,7 +1,7 @@
-// Package store keeps fetched content: objects in an S3-compatible bucket, and
-// Postgres rows that say which repository each belongs to. It holds nothing in
-// memory or on disk that another server would need, so any number of servers
-// can share one database and one bucket.
+// Package store keeps fetched and pushed content: objects in an S3-compatible
+// bucket, and Postgres rows that say which repository each belongs to. It holds
+// nothing in memory or on disk that another server would need, so any number of
+// servers can share one database and one bucket.
 //
 // A server claims an item before it fetches it (fetches.go), so one download
 // serves all of them. Save writes in a fixed order: a row in state "writing",
@@ -9,6 +9,9 @@
 // still holds. Get only sees ready objects, so a
 // server killed at any point leaves nothing that can be served, and a row that
 // names what it left. Nothing removes such leftovers yet (issue 13).
+//
+// Pushed content belongs to a hosted repository (hosted.go). A client may send
+// a blob in several requests, each to another server (uploads.go).
 //
 // Objects are encrypted before they leave the process, as age files (object.go)
 // to a data key that internal/keys opens with the root key. The package knows
@@ -45,6 +48,10 @@ const (
 	KindManifest = "manifest"
 	KindBlob     = "blob"
 )
+
+// Hosted is the Upstream of a Key in a hosted repository. No upstream has this
+// name.
+const Hosted = ""
 
 const (
 	// opTimeout bounds each operation but moving an object's bytes, so a
@@ -132,10 +139,18 @@ func Open(ctx context.Context, cfg config.Config, tel *telemetry.Telemetry) (_ *
 	if !found {
 		return nil, fmt.Errorf("%s has no bucket %s; create it, or correct storage.bucket", cfg.Storage.Endpoint, cfg.Storage.Bucket)
 	}
-	if err := tel.WatchStorage(db.New(pool).TotalSize, pool, maxBucketRequests); err != nil {
+	if err := tel.WatchStorage(usage(pool), pool, maxBucketRequests); err != nil {
 		return nil, err
 	}
 	return &Store{pool: pool, client: client, bucket: cfg.Storage.Bucket, root: root, tel: tel}, nil
+}
+
+// usage measures the objects that can be fetched again, and the hosted ones.
+func usage(pool *pgxpool.Pool) func(context.Context) (cached, hosted int64, err error) {
+	return func(ctx context.Context) (cached, hosted int64, err error) {
+		row, err := db.New(pool).TotalSize(ctx)
+		return row.Cached, row.Hosted, err
+	}
 }
 
 // prepareDataKeys checks that root opens every data key, creates one if there
@@ -245,14 +260,21 @@ func (s *Store) Health(ctx context.Context) (database, bucket error) {
 	return database, bucket
 }
 
-// query runs one database operation within opTimeout. A row that is not there
-// is an answer, not a failure of the database.
+// isAnswer reports whether err is something the database said, and not a
+// failure of it.
+func isAnswer(err error) bool {
+	_, offset := errors.AsType[*OffsetError](err)
+	_, key := errors.AsType[keyError](err)
+	return offset || key || errors.Is(err, ErrLeaseLost) || errors.Is(err, pgx.ErrNoRows) || errors.Is(err, ErrNotFound) || errors.Is(err, ErrMissingReference) || errors.Is(err, ErrDamaged)
+}
+
+// query runs one database operation within opTimeout.
 func (s *Store) query(ctx context.Context, operation string, do func(context.Context, *db.Queries) error) error {
 	ctx, cancel := context.WithTimeout(ctx, opTimeout)
 	defer cancel()
 	done := s.tel.StorageOperation(ctx, telemetry.BackendPostgres, operation)
 	err := do(ctx, db.New(s.pool))
-	if errors.Is(err, pgx.ErrNoRows) {
+	if isAnswer(err) {
 		done(nil)
 		return err
 	}
@@ -287,31 +309,65 @@ func (s *Store) Get(ctx context.Context, key Key) (*Content, error) {
 		return nil, s.forged(ctx, key)
 	}
 
+	content, err := s.open(ctx, row.Name, row.Size, row.HeaderSha256, dataKey)
+	if errors.Is(err, errGone) {
+		return nil, s.gone(ctx, row.Name)
+	}
+	if err != nil {
+		return nil, err
+	}
+	content.Digest, content.MediaType = key.Digest, row.MediaType
+	return content, nil
+}
+
+// errGone means the bucket does not have an object it should have.
+var errGone = errors.New("the bucket does not have it")
+
+// gone returns ErrNotFound for an object someone removed, and forgets it, so it
+// is fetched again. One that a hosted repository needs has no other source. It
+// is never forgotten: the bucket may be the wrong one, or be restored.
+func (s *Store) gone(ctx context.Context, name string) error {
+	hosted := false
+	if err := s.query(ctx, "forget", func(ctx context.Context, q *db.Queries) (err error) {
+		if err := q.ForgetCached(ctx, name); err != nil {
+			return err
+		}
+		hosted, err = q.ObjectExists(ctx, name)
+		return err
+	}); err != nil {
+		return err
+	}
+	if !hosted {
+		return ErrNotFound
+	}
+	s.tel.IntegrityFailure(ctx, telemetry.SourceStorage)
+	return fmt.Errorf("%w: the bucket has no object %s, which a hosted repository needs; restore it, or delete its row in objects and push again", ErrDamaged, name)
+}
+
+// open opens an object for reading, decrypted. The error is errGone when the
+// bucket does not have it.
+func (s *Store) open(ctx context.Context, name string, size int64, header []byte, key *keys.DataKey) (*Content, error) {
 	opening, cancel := context.WithTimeout(ctx, opTimeout)
 	defer cancel()
 	done := s.tel.StorageOperation(ctx, telemetry.BackendBucket, "open")
-	sealed, err := s.openObject(opening, row.Name)
+	sealed, err := s.openObject(opening, name)
 	switch minio.ToErrorResponse(err).Code {
 	case minio.NoSuchKey:
 		done(nil)
-		// Someone removed the object. Forget it, so it is fetched again.
-		if err := s.forget(ctx, row.Name); err != nil {
-			return nil, err
-		}
-		return nil, ErrNotFound
+		return nil, errGone
 	case minio.InvalidRange:
 		// The object is empty. Larder writes no such object.
 		done(nil)
-		return nil, (&object{ctx: ctx, store: s, name: row.Name}).damaged(errors.New("it is empty"))
+		return nil, (&object{ctx: ctx, store: s, name: name}).damaged(errors.New("it is empty"))
 	}
 	if err != nil {
 		done(err)
-		return nil, fmt.Errorf("%w: open %s: %w", ErrBucket, row.Name, err)
+		return nil, fmt.Errorf("%w: open %s: %w", ErrBucket, name, err)
 	}
-	plain, size, err := unseal(sealed, row.HeaderSha256, dataKey)
+	plain, got, err := unseal(sealed, header, key)
 	done(sealed.err)
-	if err == nil && size != row.Size {
-		err = fmt.Errorf("it holds %d bytes, want %d", size, row.Size)
+	if err == nil && got != size {
+		err = fmt.Errorf("it holds %d bytes, want %d", got, size)
 	}
 	if err != nil {
 		_ = sealed.Close()
@@ -319,10 +375,7 @@ func (s *Store) Get(ctx context.Context, key Key) (*Content, error) {
 	}
 	_ = sealed.Close()
 	sealed.ctx = ctx
-	return &Content{
-		ReadSeekCloser: plaintext{io.NewSectionReader(verified{plain, sealed}, 0, size), sealed},
-		Digest:         key.Digest, MediaType: row.MediaType, Size: size,
-	}, nil
+	return &Content{ReadSeekCloser: plaintext{io.NewSectionReader(verified{plain, sealed}, 0, size), sealed}, Size: size}, nil
 }
 
 // Save reads content to its end, stores it as what the leased item is, and ends
@@ -331,22 +384,62 @@ func (s *Store) Get(ctx context.Context, key Key) (*Content, error) {
 // number of bytes r will give, or -1. When it fails it stores nothing: with
 // ErrDigestMismatch if the bytes do not have the digest, with ErrLeaseLost if
 // the lease ran out, and with a *SourceError if reading from r failed. Only
-// ErrLeaseLost and ErrDamaged end the lease.
+// ErrLeaseLost ends the lease.
 func (l *Lease) Save(ctx context.Context, digest, mediaType string, size int64, r io.Reader) error {
-	s := l.store
+	w, err := l.store.write(ctx, digest, size, r)
+	if err != nil {
+		return err
+	}
+	return l.store.commit(context.WithoutCancel(ctx), w, l.Item.Key(w.digest), mediaType, func(ctx context.Context, q *db.Queries, _ *keys.DataKey) error {
+		// From here to the commit nobody else can claim the item.
+		if err := held(q.EndFetch(ctx, l.fence)); err != nil {
+			return err
+		}
+		return l.point(ctx, q, w.digest)
+	})
+}
+
+// save reads r to its end and stores it under key. It fails as write does. also
+// may be nil.
+func (s *Store) save(ctx context.Context, key Key, mediaType string, size int64, r io.Reader, also also) error {
+	w, err := s.write(ctx, key.Digest, size, r)
+	if err != nil {
+		return err
+	}
+	return s.commit(context.WithoutCancel(ctx), w, key, mediaType, also)
+}
+
+// written is an object that is complete in the bucket and not ready.
+type written struct {
+	name, digest string
+	size         int64
+	header       []byte
+	key          *keys.DataKey
+	// state is what its row says: "writing", or "segment".
+	state string
+}
+
+func (w written) mac() []byte {
+	return w.key.Sign(objectFields(w.name, w.digest, w.size, w.header)...)
+}
+
+// write encrypts r into a new object, whose row says the digest wanted, or
+// nothing if that is empty. It leaves nothing behind when it fails: with
+// ErrDigestMismatch if the bytes do not have the digest wanted, and with a
+// *SourceError if reading from r failed. ctx only ends the reading. The writes
+// that follow must be able to finish or to clean up.
+func (s *Store) write(ctx context.Context, wanted string, size int64, r io.Reader) (written, error) {
 	name := "o/" + rand.Text()
 	var current db.CurrentDataKeyRow
 	if err := s.query(ctx, "begin", func(ctx context.Context, q *db.Queries) (err error) {
 		if current, err = q.CurrentDataKey(ctx); err != nil {
 			return err
 		}
-		return q.BeginObject(ctx, db.BeginObjectParams{Name: name, Digest: digest, DataKey: current.ID})
+		return q.BeginObject(ctx, db.BeginObjectParams{Name: name, Digest: wanted, DataKey: current.ID})
 	}); err != nil {
-		return err
+		return written{}, err
 	}
 
-	// From here on ctx only ends the reading. The writes that follow must be
-	// able to finish or to clean up.
 	ctx = context.WithoutCancel(ctx)
 	hash := sha256.New()
 	src := &source{r: io.TeeReader(r, hash)}
@@ -354,9 +447,9 @@ func (l *Lease) Save(ctx context.Context, digest, mediaType string, size int64, 
 	if err != nil {
 		s.discard(ctx, name)
 		if src.err != nil {
-			return &SourceError{src.err}
+			return written{}, &SourceError{src.err}
 		}
-		return err
+		return written{}, err
 	}
 	done := s.tel.StorageOperation(ctx, telemetry.BackendBucket, "write")
 	_, err = s.client.PutObject(ctx, s.bucket, name, sealed, sealedSize, minio.PutObjectOptions{
@@ -367,37 +460,47 @@ func (l *Lease) Save(ctx context.Context, digest, mediaType string, size int64, 
 	})
 	if src.err != nil {
 		s.discard(ctx, name)
-		return &SourceError{src.err}
+		return written{}, &SourceError{src.err}
 	}
 	done(err)
 	if err != nil {
 		s.discard(ctx, name)
-		return fmt.Errorf("%w: write %s: %w", ErrBucket, name, err)
+		return written{}, fmt.Errorf("%w: write %s: %w", ErrBucket, name, err)
 	}
-	got := "sha256:" + hex.EncodeToString(hash.Sum(nil))
-	if digest == "" {
-		digest = got
-	}
-	if got != digest {
+	digest := "sha256:" + hex.EncodeToString(hash.Sum(nil))
+	if wanted != "" && digest != wanted {
 		s.discard(ctx, name)
-		return ErrDigestMismatch
+		return written{}, ErrDigestMismatch
 	}
-	key := l.Item.Key(digest)
+	return written{name, digest, src.n, header[:], dataKey, "writing"}, nil
+}
 
+// also is what commit does in the same transaction once the content is
+// recorded. signer is the data key of its object. An error undoes everything.
+type also func(ctx context.Context, q *db.Queries, signer *keys.DataKey) error
+
+// commit makes w ready and records it under key. If the digest has a ready
+// object already, that one is used and w is removed.
+func (s *Store) commit(ctx context.Context, w written, key Key, mediaType string, also also) error {
+	if key.Upstream == Hosted {
+		if err := s.checkReady(ctx, key.Digest); err != nil {
+			// A segment stays, so the client can try to finish again.
+			if w.state == "writing" {
+				s.discard(ctx, w.name)
+			}
+			return err
+		}
+	}
 	var kept string
 	forged := false
-	err = l.query(ctx, "finish", func(ctx context.Context, _ *db.Queries) error {
+	err := s.query(ctx, "finish", func(ctx context.Context, _ *db.Queries) error {
 		// Read committed, so what follows the lock sees what its last holder did.
 		return pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
 			q := db.New(tx)
 			if err := q.LockDigest(ctx, key.Digest); err != nil {
 				return err
 			}
-			// From here to the commit nobody else can claim the item.
-			if err := held(q.EndFetch(ctx, l.fence)); err != nil {
-				return err
-			}
-			if err := q.FinishObject(ctx, db.FinishObjectParams{Name: name, Digest: key.Digest, Size: src.n, HeaderSha256: header[:], Mac: dataKey.Sign(objectFields(name, key.Digest, src.n, header[:])...)}); err != nil {
+			if err := q.FinishObject(ctx, db.FinishObjectParams{Name: w.name, Digest: w.digest, State: w.state, Size: w.size, HeaderSha256: w.header, Mac: w.mac()}); err != nil {
 				return err
 			}
 			ready, err := q.ReadyObject(ctx, key.Digest)
@@ -412,35 +515,41 @@ func (l *Lease) Save(ctx context.Context, digest, mediaType string, size int64, 
 				forged = true
 				return nil
 			}
-			if err := q.UpsertContent(ctx, db.UpsertContentParams{
-				Upstream: key.Upstream, Repository: key.Repository, Kind: key.Kind, Digest: key.Digest, Object: kept, MediaType: mediaType,
-				Mac: signer.Sign(contentFields(key, kept, mediaType)...),
-			}); err != nil {
+			if err := record(ctx, q, key, kept, mediaType, signer); err != nil || also == nil {
 				return err
 			}
-			return l.point(ctx, q, digest)
+			return also(ctx, q, signer)
 		})
 	})
-	if errors.Is(err, ErrLeaseLost) {
-		s.discard(ctx, name)
-		return err
-	}
 	if errors.Is(err, pgx.ErrNoRows) {
-		return fmt.Errorf("%w: the row of %s was removed during the write", ErrDatabase, name)
+		return fmt.Errorf("%w: the row of %s was removed during the write", ErrDatabase, w.name)
+	}
+	if isAnswer(err) {
+		// Undone, so the object belongs to nothing.
+		s.discard(ctx, w.name)
+		return err
 	}
 	if err != nil {
 		// The commit may have happened even so. Deleting the object now could
 		// leave a ready row that names nothing.
 		return err
 	}
-	if kept != name {
+	if kept != w.name {
 		// Another server, or another repository, stored the same bytes first.
-		s.discard(ctx, name)
+		s.discard(ctx, w.name)
 	}
 	if forged {
 		return s.forged(ctx, key)
 	}
 	return nil
+}
+
+// record says that a repository has an object. signer is its data key.
+func record(ctx context.Context, q *db.Queries, key Key, object, mediaType string, signer *keys.DataKey) error {
+	return q.UpsertContent(ctx, db.UpsertContentParams{
+		Upstream: key.Upstream, Repository: key.Repository, Kind: key.Kind, Digest: key.Digest, Object: object, MediaType: mediaType,
+		Mac: signer.Sign(contentFields(key, object, mediaType)...),
+	})
 }
 
 // objectFields is what an object's row says, for its signature.

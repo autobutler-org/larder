@@ -18,9 +18,10 @@ SELECT pg_advisory_xact_lock(hashtextextended('larder digest ' || sqlc.arg(diges
 
 -- name: FinishObject :exec
 -- Does nothing when the digest already has a ready object. Call it after
--- LockDigest. The digest may have been unknown until now.
+-- LockDigest. The state it must be in is 'writing', or 'segment' for one that
+-- turned out to be a whole blob. The digest may have been unknown until now.
 UPDATE objects SET state = 'ready', digest = sqlc.arg(digest)::text, size = sqlc.arg(size)::bigint, header_sha256 = sqlc.arg(header_sha256)::bytea, mac = sqlc.arg(mac)::bytea
-WHERE objects.name = sqlc.arg(name) AND objects.state = 'writing'
+WHERE objects.name = sqlc.arg(name) AND objects.state = sqlc.arg(state)
     AND NOT EXISTS (SELECT 1 FROM objects AS other WHERE other.digest = sqlc.arg(digest)::text AND other.state = 'ready');
 
 -- name: ReadyObject :one
@@ -38,5 +39,19 @@ ON CONFLICT (upstream, repository, kind, digest) DO UPDATE SET object = excluded
 -- name: DeleteObject :exec
 DELETE FROM objects WHERE name = $1;
 
+-- name: ForgetCached :exec
+-- Forgets an object the bucket does not have, unless a hosted repository needs
+-- it: that one cannot be fetched again.
+DELETE FROM objects WHERE name = $1
+    AND NOT EXISTS (SELECT 1 FROM contents WHERE contents.object = objects.name AND contents.upstream = '');
+
+-- name: ObjectExists :one
+SELECT EXISTS (SELECT 1 FROM objects WHERE name = $1);
+
 -- name: TotalSize :one
-SELECT coalesce(sum(size), 0)::bigint FROM objects WHERE state = 'ready';
+-- What a hosted repository needs, or an upload may still become, is hosted.
+SELECT coalesce(sum(size) FILTER (WHERE NOT hosted), 0)::bigint AS cached, coalesce(sum(size) FILTER (WHERE hosted), 0)::bigint AS hosted
+FROM (
+    SELECT size, state = 'segment' OR EXISTS (SELECT 1 FROM contents WHERE contents.object = objects.name AND contents.upstream = '') AS hosted
+    FROM objects WHERE state <> 'writing'
+) AS sized;
