@@ -87,10 +87,16 @@ services/up: ## Start the test Postgres and S3 server from compose.yaml in the b
 services/down: ## Remove the test Postgres and S3 server with their data
 	docker compose down --volumes
 
+.PHONY: test/docker
+test/docker: ## Pull an image from Docker Hub through larder with the Docker CLI (Linux only, after make services/up; CI runs it)
+	[ "$$(uname)" = Linux ] || { echo "Docker Desktop cannot reach a loopback address on this machine. Run this on Linux; CI does."; exit 1; }
+	docker info >/dev/null 2>&1 || { echo "Docker is not running. Start the docker daemon, then try again."; exit 1; }
+	LARDER_TEST_DOCKER=1 LARDER_TEST_DATABASE_URL='$(TEST_DATABASE_URL)' LARDER_TEST_S3_URL='$(TEST_S3_URL)' $(GO) test -count=1 -run TestDockerPull ./internal/server
+
 ##@ Check
 
 .PHONY: check
-check: check/format check/tidy check/lint test ## Run every check but the vulnerability scan; changes no files
+check: check/format check/tidy check/generate check/lint test ## Run every check but the vulnerability scan; changes no files
 
 .PHONY: check/format
 check/format: ## Fail if any Go file is unformatted
@@ -99,6 +105,10 @@ check/format: ## Fail if any Go file is unformatted
 .PHONY: check/tidy
 check/tidy: ## Fail if go.mod or go.sum is not tidy
 	$(GO) mod tidy -diff || { echo "Run \`make tidy\` and commit the result."; exit 1; }
+
+.PHONY: check/generate
+check/generate: ## Fail if the generated database code is stale
+	$(GO) tool sqlc diff || { echo "Run \`make generate\` and commit the result."; exit 1; }
 
 .PHONY: check/lint
 check/lint: ## Lint
@@ -113,6 +123,10 @@ check/vuln: ## Scan for known vulnerabilities (needs the network)
 .PHONY: format
 format: ## Format the Go files
 	$(GO) tool golangci-lint fmt
+
+.PHONY: generate
+generate: ## Generate the database code from the SQL
+	$(GO) tool sqlc generate
 
 .PHONY: tidy
 tidy: ## Tidy go.mod and go.sum

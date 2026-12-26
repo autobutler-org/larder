@@ -1,0 +1,221 @@
+package server
+
+import (
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+
+	"github.com/autobutler-org/larder/internal/config"
+	"github.com/autobutler-org/larder/internal/db"
+	"github.com/autobutler-org/larder/internal/testenv"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// services are the database and the bucket servers share.
+type services struct {
+	databaseURL string
+	bucket      testenv.Bucket
+}
+
+func newServices(t *testing.T) services {
+	t.Helper()
+	s := services{testenv.Postgres(t), testenv.NewBucket(t)}
+	if _, _, err := db.Migrate(t.Context(), s.pool(t)); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func (s services) pool(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	pool, err := pgxpool.New(t.Context(), s.databaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	return pool
+}
+
+func (s services) config(t *testing.T, upstreams map[string]config.Upstream) config.Config {
+	t.Helper()
+	dir := t.TempDir()
+	database, credentials := filepath.Join(dir, "database-url"), filepath.Join(dir, "s3")
+	for path, text := range map[string]string{database: s.databaseURL, credentials: s.bucket.AccessKey + ":" + s.bucket.SecretKey} {
+		if err := os.WriteFile(path, []byte(text+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return config.Config{
+		Database: config.Database{URLFile: database},
+		Storage:  config.Storage{Endpoint: s.bucket.Endpoint, Region: "us-east-1", Bucket: s.bucket.Name, CredentialsFile: credentials},
+		OCI:      config.OCI{Upstreams: upstreams},
+	}
+}
+
+// names lists the objects Postgres knows in a state.
+func (s services) names(t *testing.T, state string) []string {
+	t.Helper()
+	rows, err := s.pool(t).Query(t.Context(), "SELECT name FROM objects WHERE state = $1", state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var names []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatal(err)
+		}
+		names = append(names, name)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return names
+}
+
+// links are one server's connections to the services, which a test can cut.
+// Cutting both looks to everyone else like killing the server.
+type links struct {
+	database, bucket *link
+}
+
+// link is one connection path. While it is down, every open connection is
+// closed and every new one refused.
+type link struct {
+	mu    sync.Mutex
+	down  bool
+	conns map[net.Conn]bool
+	// Set by hook.
+	before, after func(*http.Request)
+}
+
+func (l *link) set(down bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.down = down
+	if down {
+		for conn := range l.conns {
+			_ = conn.Close()
+		}
+		clear(l.conns)
+	}
+}
+
+// hook sets what sees each request to the bucket, before it is forwarded and
+// after it was answered.
+func (l *link) hook(before, after func(*http.Request)) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.before, l.after = before, after
+}
+
+func (l *link) hooks() (before, after func(*http.Request)) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.before, l.after
+}
+
+func (l *link) isDown() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.down
+}
+
+// track adds a connection, or closes it when the link is down.
+func (l *link) track(conn net.Conn) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.down {
+		_ = conn.Close()
+		return false
+	}
+	l.conns[conn] = true
+	return true
+}
+
+func (k links) cut() {
+	k.database.set(true)
+	k.bucket.set(true)
+}
+
+// linked returns the same services, reached through links.
+func (s services) linked(t *testing.T) (services, links) {
+	t.Helper()
+	k := links{&link{conns: map[net.Conn]bool{}}, &link{conns: map[net.Conn]bool{}}}
+
+	databaseURL, err := url.Parse(s.databaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := databaseURL.Host
+	listener, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	go func() {
+		for {
+			client, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			server, err := new(net.Dialer).DialContext(t.Context(), "tcp", target)
+			if err != nil {
+				_ = client.Close()
+				continue
+			}
+			if !k.database.track(client) || !k.database.track(server) {
+				_, _ = client.Close(), server.Close()
+				continue
+			}
+			pipe := func(to, from net.Conn) {
+				_, _ = io.Copy(to, from)
+				_, _ = to.Close(), from.Close()
+			}
+			go pipe(server, client)
+			go pipe(client, server)
+		}
+	}()
+	databaseURL.Host = listener.Addr().String()
+	s.databaseURL = databaseURL.String()
+
+	endpoint, err := url.Parse(s.bucket.Endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := &httputil.ReverseProxy{
+		// The signature covers the Host header, so it must stay as sent.
+		Rewrite: func(r *httputil.ProxyRequest) {
+			r.SetURL(endpoint)
+			r.Out.Host = r.In.Host
+		},
+		ErrorHandler: func(http.ResponseWriter, *http.Request, error) { panic(http.ErrAbortHandler) },
+	}
+	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		before, after := k.bucket.hooks()
+		if before != nil {
+			before(r)
+		}
+		if k.bucket.isDown() {
+			panic(http.ErrAbortHandler)
+		}
+		proxy.ServeHTTP(w, r)
+		if after != nil {
+			after(r)
+		}
+		if k.bucket.isDown() {
+			panic(http.ErrAbortHandler)
+		}
+	}))
+	t.Cleanup(front.Close)
+	s.bucket.Endpoint = front.URL
+	return s, k
+}

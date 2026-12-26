@@ -25,7 +25,7 @@ func writeConfig(t *testing.T, text string) string {
 }
 
 func TestDispatch(t *testing.T) {
-	good := writeConfig(t, "oci:\n  upstreams:\n    docker.io: {url: https://registry-1.docker.io}\n")
+	good := writeConfig(t, "database: {url_file: /d}\nstorage: {endpoint: https://s3, bucket: b, credentials_file: /s}\noci:\n  upstreams:\n    docker.io: {url: https://registry-1.docker.io}\n")
 	unknown := writeConfig(t, "listen_on: x\n")
 	tests := []struct {
 		name           string
@@ -44,6 +44,8 @@ func TestDispatch(t *testing.T) {
 		{"version", []string{"version"}, 0, "larder dev (commit none", ""},
 		{"good config", []string{"config", "check", "--config", good}, 0, "is valid", ""},
 		{"unknown key", []string{"config", "check", "--config", unknown}, 1, "", `unknown key "listen_on"`},
+		{"migrate help", []string{"migrate", "--help"}, 0, "database.url_file", ""},
+		{"migrate without a database", []string{"migrate", "--config", good}, 1, "", "read database.url_file"},
 		{"missing file", []string{"config", "check", "--config", good + ".missing"}, 1, "", "--config"},
 	}
 	for _, tt := range tests {

@@ -1,0 +1,412 @@
+// Package store keeps fetched content: objects in an S3-compatible bucket, and
+// Postgres rows that say which repository each belongs to. It holds nothing in
+// memory or on disk that another server would need, so any number of servers
+// can share one database and one bucket.
+//
+// Save writes in a fixed order: a row in state "writing", the object, then the
+// state "ready" once the digest matched. Get only sees ready objects, so a
+// server killed at any point leaves nothing that can be served, and a row that
+// names what it left. Nothing removes such leftovers yet (issue 13).
+//
+// Objects are not encrypted yet (issue 4), so the server must not be reachable
+// from other machines. The package knows nothing about registries or HTTP.
+package store
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"sync"
+	"time"
+
+	"github.com/autobutler-org/larder/internal/config"
+	"github.com/autobutler-org/larder/internal/db"
+	"github.com/autobutler-org/larder/internal/telemetry"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/minio/minio-go/v7"
+	"github.com/minio/minio-go/v7/pkg/credentials"
+)
+
+// Kinds of content.
+const (
+	KindManifest = "manifest"
+	KindBlob     = "blob"
+)
+
+const (
+	// opTimeout bounds each operation but moving an object's bytes, so a
+	// dependency that does not answer fails the request instead of hanging it.
+	opTimeout = 10 * time.Second
+	// partSize is how much of an object is held in memory per upload.
+	partSize = 16 << 20
+	// maxBucketRequests is the most requests to the bucket at once. More wait.
+	maxBucketRequests = 256
+)
+
+var (
+	// ErrNotFound means the repository has no such content.
+	ErrNotFound = errors.New("not stored")
+	// ErrDigestMismatch means the bytes read do not have the digest wanted.
+	ErrDigestMismatch = errors.New("the content does not match its digest")
+	// ErrDatabase means Postgres did not do what was asked.
+	ErrDatabase = errors.New("the database is unavailable")
+	// ErrBucket means the bucket did not do what was asked.
+	ErrBucket = errors.New("the bucket is unavailable")
+)
+
+// SourceError is a failure of the reader given to Save, not of the store.
+type SourceError struct{ Err error }
+
+func (e *SourceError) Error() string { return e.Err.Error() }
+func (e *SourceError) Unwrap() error { return e.Err }
+
+// Key names one piece of content in one repository.
+type Key struct {
+	Upstream, Repository, Kind, Digest string
+}
+
+// Content is stored content, open for reading.
+type Content struct {
+	io.ReadSeekCloser
+	Digest, MediaType string
+	Size              int64
+}
+
+// Store is one database and one bucket.
+type Store struct {
+	pool   *pgxpool.Pool
+	client *minio.Client
+	bucket string
+	tel    *telemetry.Telemetry
+}
+
+// Open connects to the database and the bucket cfg names. It fails when either
+// cannot be used, and when the database's schema is too old. It changes
+// neither.
+func Open(ctx context.Context, cfg config.Config, tel *telemetry.Telemetry) (_ *Store, err error) {
+	ctx, cancel := context.WithTimeout(ctx, 3*opTimeout)
+	defer cancel()
+	pool, err := db.Open(ctx, cfg.Database.URLFile)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			pool.Close()
+		}
+	}()
+	if err := db.CheckSchema(ctx, pool); err != nil {
+		return nil, err
+	}
+	client, err := newClient(cfg.Storage, tel)
+	if err != nil {
+		return nil, err
+	}
+	found, err := client.BucketExists(ctx, cfg.Storage.Bucket)
+	if err != nil {
+		return nil, fmt.Errorf("reach the bucket %s: %w\nCheck storage.endpoint, storage.region and storage.credentials_file", cfg.Storage.Bucket, err)
+	}
+	if !found {
+		return nil, fmt.Errorf("%s has no bucket %s; create it, or correct storage.bucket", cfg.Storage.Endpoint, cfg.Storage.Bucket)
+	}
+	if err := tel.WatchStorage(db.New(pool).TotalSize, pool, maxBucketRequests); err != nil {
+		return nil, err
+	}
+	return &Store{pool: pool, client: client, bucket: cfg.Storage.Bucket, tel: tel}, nil
+}
+
+func newClient(cfg config.Storage, tel *telemetry.Telemetry) (*minio.Client, error) {
+	endpoint, err := url.Parse(cfg.Endpoint)
+	if err != nil {
+		return nil, errors.New("storage.endpoint is not a valid URL")
+	}
+	access, secret, err := config.ReadPair(cfg.CredentialsFile)
+	if err != nil {
+		return nil, fmt.Errorf("storage.credentials_file: %w", err)
+	}
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	client, err := minio.New(endpoint.Host, &minio.Options{
+		Creds:  credentials.NewStaticV4(access, secret, ""),
+		Secure: endpoint.Scheme == "https",
+		Region: cfg.Region,
+		// The default of 10 would hold a request for many seconds in an outage.
+		MaxRetries: 3,
+		Transport: tel.BucketTransport(&http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			DialContext:           dialer.DialContext,
+			MaxConnsPerHost:       maxBucketRequests,
+			MaxIdleConnsPerHost:   64,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: 30 * time.Second,
+			DisableCompression:    true,
+		}),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("set up the bucket client: %w", err)
+	}
+	return client, nil
+}
+
+// Close closes the database connections.
+func (s *Store) Close() { s.pool.Close() }
+
+// Health makes one round trip to the database and one to the bucket, and
+// returns what each answered.
+func (s *Store) Health(ctx context.Context) (database, bucket error) {
+	ctx, cancel := context.WithTimeout(ctx, opTimeout)
+	defer cancel()
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		if err := s.pool.Ping(ctx); err != nil {
+			database = fmt.Errorf("%w: %w", ErrDatabase, err)
+		}
+	})
+	wg.Go(func() {
+		found, err := s.client.BucketExists(ctx, s.bucket)
+		if err == nil && !found {
+			err = errors.New("it does not exist")
+		}
+		if err != nil {
+			bucket = fmt.Errorf("%w: %w", ErrBucket, err)
+		}
+	})
+	wg.Wait()
+	return database, bucket
+}
+
+// query runs one database operation within opTimeout. A row that is not there
+// is an answer, not a failure of the database.
+func (s *Store) query(ctx context.Context, operation string, do func(context.Context, *db.Queries) error) error {
+	ctx, cancel := context.WithTimeout(ctx, opTimeout)
+	defer cancel()
+	done := s.tel.StorageOperation(ctx, telemetry.BackendPostgres, operation)
+	err := do(ctx, db.New(s.pool))
+	if errors.Is(err, pgx.ErrNoRows) {
+		done(nil)
+		return err
+	}
+	done(err)
+	if err != nil {
+		return fmt.Errorf("%w: %s: %w", ErrDatabase, operation, err)
+	}
+	return nil
+}
+
+// Get opens stored content, or returns ErrNotFound. The content is read from
+// the bucket with ctx, and the caller closes it.
+func (s *Store) Get(ctx context.Context, key Key) (*Content, error) {
+	var row db.FindContentRow
+	err := s.query(ctx, "find", func(ctx context.Context, q *db.Queries) (err error) {
+		row, err = q.FindContent(ctx, db.FindContentParams{Upstream: key.Upstream, Repository: key.Repository, Kind: key.Kind, Digest: key.Digest})
+		return err
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	stat, cancel := context.WithTimeout(ctx, opTimeout)
+	defer cancel()
+	done := s.tel.StorageOperation(ctx, telemetry.BackendBucket, "open")
+	info, err := s.client.StatObject(stat, s.bucket, row.Name, minio.StatObjectOptions{})
+	if minio.ToErrorResponse(err).Code == minio.NoSuchKey {
+		done(nil)
+		// Someone removed the object. Forget it, so it is fetched again.
+		if err := s.forget(ctx, row.Name); err != nil {
+			return nil, err
+		}
+		return nil, ErrNotFound
+	}
+	done(err)
+	if err != nil {
+		return nil, fmt.Errorf("%w: open %s: %w", ErrBucket, row.Name, err)
+	}
+	if info.Size != row.Size {
+		s.tel.IntegrityFailure(ctx, telemetry.SourceStorage)
+		return nil, fmt.Errorf("the stored copy of %s is damaged: object %s has %d bytes, want %d; remove the object and larder fetches it again",
+			key.Digest, row.Name, info.Size, row.Size)
+	}
+	return &Content{
+		ReadSeekCloser: &object{ctx: ctx, store: s, name: row.Name, etag: info.ETag, size: row.Size},
+		Digest:         key.Digest, MediaType: row.MediaType, Size: row.Size,
+	}, nil
+}
+
+// Save reads content to its end and stores it under key. size is the number of
+// bytes r will give, or -1. It returns ErrDigestMismatch, and stores nothing,
+// when the bytes do not have key's digest, and a *SourceError when reading
+// from r failed.
+func (s *Store) Save(ctx context.Context, key Key, mediaType string, size int64, r io.Reader) error {
+	name := "o/" + rand.Text()
+	if err := s.query(ctx, "begin", func(ctx context.Context, q *db.Queries) error {
+		return q.BeginObject(ctx, db.BeginObjectParams{Name: name, Digest: key.Digest})
+	}); err != nil {
+		return err
+	}
+
+	// From here on ctx only ends the reading. The writes that follow must be
+	// able to finish or to clean up.
+	ctx = context.WithoutCancel(ctx)
+	hash := sha256.New()
+	src := &source{r: io.TeeReader(r, hash)}
+	done := s.tel.StorageOperation(ctx, telemetry.BackendBucket, "write")
+	info, err := s.client.PutObject(ctx, s.bucket, name, src, size, minio.PutObjectOptions{
+		ContentType: "application/octet-stream", PartSize: partSize,
+		// Buffers each part, so a failed one can be sent again, and lets the
+		// bucket refuse bytes damaged on the way.
+		SendContentMd5: true,
+	})
+	if src.err != nil {
+		s.discard(ctx, name)
+		return &SourceError{src.err}
+	}
+	done(err)
+	if err != nil {
+		s.discard(ctx, name)
+		return fmt.Errorf("%w: write %s: %w", ErrBucket, name, err)
+	}
+	if "sha256:"+hex.EncodeToString(hash.Sum(nil)) != key.Digest {
+		s.discard(ctx, name)
+		return ErrDigestMismatch
+	}
+
+	var kept string
+	err = s.query(ctx, "finish", func(ctx context.Context, _ *db.Queries) error {
+		// Read committed, so what follows the lock sees what its last holder did.
+		return pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) (err error) {
+			q := db.New(tx)
+			if err := q.LockDigest(ctx, key.Digest); err != nil {
+				return err
+			}
+			if err := q.FinishObject(ctx, db.FinishObjectParams{Name: name, Size: info.Size}); err != nil {
+				return err
+			}
+			if kept, err = q.ReadyObject(ctx, key.Digest); err != nil {
+				return err
+			}
+			return q.UpsertContent(ctx, db.UpsertContentParams{
+				Upstream: key.Upstream, Repository: key.Repository, Kind: key.Kind, Digest: key.Digest, Object: kept, MediaType: mediaType,
+			})
+		})
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("%w: the row of %s was removed during the write", ErrDatabase, name)
+	}
+	if err != nil {
+		// The commit may have happened even so. Deleting the object now could
+		// leave a ready row that names nothing.
+		return err
+	}
+	if kept != name {
+		// Another server, or another repository, stored the same bytes first.
+		s.discard(ctx, name)
+	}
+	return nil
+}
+
+// discard removes an object that never became ready. The row goes last, so it
+// names the object for as long as there may be one.
+func (s *Store) discard(ctx context.Context, name string) {
+	limited, cancel := context.WithTimeout(ctx, opTimeout)
+	defer cancel()
+	done := s.tel.StorageOperation(ctx, telemetry.BackendBucket, "delete")
+	err := s.client.RemoveObject(limited, s.bucket, name, minio.RemoveObjectOptions{})
+	done(err)
+	if err == nil {
+		err = s.forget(ctx, name)
+	}
+	if err != nil {
+		s.tel.Logger().WarnContext(ctx, "an unfinished object was left behind", "object", name, "err", err)
+	}
+}
+
+func (s *Store) forget(ctx context.Context, name string) error {
+	return s.query(ctx, "forget", func(ctx context.Context, q *db.Queries) error { return q.DeleteObject(ctx, name) })
+}
+
+// object reads one object of the bucket. It asks for the bytes from the
+// current offset on at the first Read after opening or seeking.
+type object struct {
+	ctx        context.Context
+	store      *Store
+	name, etag string
+	size, off  int64
+	body       io.ReadCloser
+}
+
+func (o *object) Read(p []byte) (int, error) {
+	if o.off >= o.size {
+		return 0, io.EOF
+	}
+	if o.body == nil {
+		opts := minio.GetObjectOptions{}
+		err := opts.SetMatchETag(o.etag)
+		if err == nil && o.off > 0 {
+			err = opts.SetRange(o.off, 0)
+		}
+		if err == nil {
+			o.body, _, _, err = minio.Core{Client: o.store.client}.GetObject(o.ctx, o.store.bucket, o.name, opts)
+		}
+		if err != nil {
+			return 0, fmt.Errorf("%w: read %s: %w", ErrBucket, o.name, err)
+		}
+	}
+	n, err := o.body.Read(p)
+	o.off += int64(n)
+	if err != nil && (!errors.Is(err, io.EOF) || o.off < o.size) {
+		return n, fmt.Errorf("%w: read %s: %w", ErrBucket, o.name, err)
+	}
+	return n, err
+}
+
+func (o *object) Seek(offset int64, whence int) (int64, error) {
+	switch whence {
+	case io.SeekCurrent:
+		offset += o.off
+	case io.SeekEnd:
+		offset += o.size
+	}
+	if offset < 0 {
+		return 0, errors.New("seek before the start of the object")
+	}
+	if offset != o.off {
+		_ = o.Close()
+		o.off = offset
+	}
+	return offset, nil
+}
+
+func (o *object) Close() error {
+	if o.body == nil {
+		return nil
+	}
+	err := o.body.Close()
+	o.body = nil
+	return err
+}
+
+// source remembers the error of the reader it wraps, which an upload does not
+// tell apart from its own.
+type source struct {
+	r   io.Reader
+	err error
+}
+
+func (s *source) Read(p []byte) (int, error) {
+	n, err := s.r.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) {
+		s.err = err
+	}
+	return n, err
+}

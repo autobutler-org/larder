@@ -1,0 +1,175 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/autobutler-org/larder/internal/testenv"
+)
+
+func serveConfig(t *testing.T, listen, databaseURL string, bucket testenv.Bucket) string {
+	t.Helper()
+	return writeConfig(t, fmt.Sprintf(`
+listen: %s
+database: {url_file: %s}
+storage: {endpoint: "%s", bucket: %s, credentials_file: %s}
+oci: {upstreams: {a.io: {url: https://a.io}}}
+`, listen, writeConfig(t, databaseURL), bucket.Endpoint, bucket.Name, writeConfig(t, bucket.AccessKey+":"+bucket.SecretKey)))
+}
+
+func TestServe(t *testing.T) {
+	for _, kv := range os.Environ() {
+		if name, _, _ := strings.Cut(kv, "="); strings.HasPrefix(name, "OTEL_") {
+			t.Setenv(name, "")
+		}
+	}
+	path := serveConfig(t, "127.0.0.1:0", testenv.Postgres(t), testenv.NewBucket(t))
+	if code, _, stderr := runCLI(t, "serve", "--config", path); code != 1 || !strings.Contains(stderr, "run `larder migrate`") {
+		t.Fatalf("on an empty database: exit code %d, stderr %q; want it refused with the command to run", code, stderr)
+	}
+	for _, want := range []string{"applied 1 migrations", "applied 0 migrations"} {
+		if code, stdout, stderr := runCLI(t, "migrate", "--config", path); code != 0 || !strings.Contains(stdout, want) {
+			t.Fatalf("migrate: exit code %d, %q, %q; want %q", code, stdout, stderr, want)
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	logs, stderr := io.Pipe()
+	code := make(chan int, 1)
+	go func() {
+		code <- dispatch(ctx, []string{"serve", "--config", path}, io.Discard, stderr)
+		_ = stderr.Close()
+	}()
+
+	lines := bufio.NewScanner(logs)
+	if !lines.Scan() {
+		t.Fatal("larder logged nothing")
+	}
+	var started struct{ Msg, Addr string }
+	if err := json.Unmarshal(lines.Bytes(), &started); err != nil || started.Msg != "listening" {
+		t.Fatalf("first log line %q, %v; want listening", lines.Text(), err)
+	}
+	go func() {
+		// Keep reading, so logging never blocks.
+		_, _ = io.Copy(io.Discard, logs)
+	}()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+started.Addr+"/readyz", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("/readyz: %d", resp.StatusCode)
+	}
+	cancel()
+	if got := <-code; got != 0 {
+		t.Errorf("exit code %d after an interrupt, want 0", got)
+	}
+}
+
+func TestServeSaysWhenTheAddressIsTaken(t *testing.T) {
+	taken, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer taken.Close()
+	// Fails before it needs either service.
+	path := serveConfig(t, taken.Addr().String(), "postgres://unused", testenv.Bucket{Name: "unused", Endpoint: "http://unused"})
+	code, _, stderr := runCLI(t, "serve", "--config", path)
+	if code != 1 || !strings.Contains(stderr, "another listen address") {
+		t.Errorf("exit code %d, stderr %q", code, stderr)
+	}
+}
+
+// A client that announces a body and never sends it must not hold its
+// connection open.
+func TestMissingBodyEndsTheRequest(t *testing.T) {
+	const limit = 200 * time.Millisecond
+	for name, handler := range map[string]http.HandlerFunc{
+		"ignored": func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) },
+		"read":    func(_ http.ResponseWriter, r *http.Request) { _, _ = io.Copy(io.Discard, r.Body) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			listener, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			web := newWebServer(handler, limit)
+			go func() { _ = web.Serve(listener) }()
+			defer web.Close()
+			conn, err := new(net.Dialer).DialContext(t.Context(), "tcp", listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			begin := time.Now()
+			_ = conn.SetDeadline(begin.Add(5 * time.Second))
+			if _, err := io.WriteString(conn, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.Copy(io.Discard, conn); err != nil {
+				t.Errorf("still open after %s: %v", time.Since(begin), err)
+			}
+		})
+	}
+}
+
+// The limit must not end a slow answer to a request without a body, nor an
+// upload whose handler moves the deadline as bytes arrive.
+func TestSlowTransfersAreNotCut(t *testing.T) {
+	const limit = 200 * time.Millisecond
+	web := newWebServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(time.Minute))
+			_, _ = io.Copy(io.Discard, r.Body)
+		} else {
+			time.Sleep(3 * limit)
+		}
+		if err := r.Context().Err(); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		_, _ = io.WriteString(w, "done")
+	}), limit)
+	srv := httptest.NewUnstartedServer(web.Handler)
+	srv.Config = web
+	srv.Start()
+	defer srv.Close()
+	slow, send := io.Pipe()
+	go func() {
+		for range 4 {
+			_, _ = io.WriteString(send, "x")
+			time.Sleep(limit)
+		}
+		_ = send.Close()
+	}()
+	for method, body := range map[string]io.Reader{http.MethodGet: nil, http.MethodPut: slow} {
+		req, err := http.NewRequestWithContext(t.Context(), method, srv.URL, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil || string(got) != "done" {
+			t.Errorf("%s: %d %q, %v", method, resp.StatusCode, got, err)
+		}
+	}
+}

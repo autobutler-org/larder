@@ -1,0 +1,82 @@
+# Observability
+
+larder exports traces, metrics and logs through OpenTelemetry, set up only by the
+[standard `OTEL_*` variables](https://opentelemetry.io/docs/languages/sdk-configuration/). There are no larder settings
+for it.
+
+| To | Set |
+| --- | --- |
+| Send everything to a collector | `OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4318` |
+| Use gRPC instead of HTTP | also `OTEL_EXPORTER_OTLP_PROTOCOL=grpc` |
+| Offer metrics for Prometheus to scrape | `OTEL_METRICS_EXPORTER=prometheus`, with `OTEL_EXPORTER_PROMETHEUS_HOST` and `_PORT` |
+| Turn one signal off | `OTEL_TRACES_EXPORTER=none`, or `METRICS` or `LOGS` |
+
+A signal with no endpoint and no exporter set is not exported: no connection, no warning. A collector that is slow or
+down never delays a request; larder drops data and logs a warning. JSON logs go to standard error in every case, with
+`trace_id` and `span_id`.
+
+## Metrics
+
+`internal/server`'s `TestCatalog` fails when this table and the code disagree.
+
+| Metric | Type | Labels | Meaning |
+| --- | --- | --- | --- |
+| `http.server.request.duration` | histogram | `http.request.method`, `http.response.status_code`, `http.route`, `url.scheme` | Latency: whole requests, in seconds |
+| `larder.request.time_to_first_byte` | histogram | `protocol`, `cache`, `outcome` | Latency: until the answer starts, in seconds |
+| `http.client.request.duration` | histogram | `upstream`, `http.request.method`, `http.response.status_code`, `error.type` | Latency: requests to upstreams with their bodies, in seconds. Logins count too |
+| `larder.storage.operation.duration` | histogram | `backend`, `operation`, `result` | Latency: `backend` is `postgres` (`find`, `begin`, `finish`, `forget`, `measure`) or `bucket` (`open`, `write`, `delete`). `write` includes waiting for the upstream. `result` is `ok`, `error` or `canceled`, in seconds |
+| `larder.requests` | counter | `protocol`, `operation`, `cache`, `outcome` | Traffic and errors: registry requests by how they ended |
+| `larder.transfer` | counter | `protocol`, `direction` | Traffic: bytes `to_client` and `from_upstream` |
+| `larder.integrity.failures` | counter | `source` | Errors: content that did not match its digest, from `upstream` or `storage` |
+| `http.server.active_requests` | updowncounter | `http.request.method`, `url.scheme` | Saturation: requests in progress |
+| `larder.fetches.active` | updowncounter | `upstream` | Saturation: fetches in progress |
+| `larder.storage.usage` | gauge | `kind` | Saturation: bytes of `cache` objects in the bucket. Every server reports the same number, so take the maximum and never the sum |
+| `larder.bucket.requests.active` | updowncounter | | Saturation: requests to the bucket in progress or waiting for a connection |
+| `larder.bucket.requests.limit` | updowncounter | | Saturation: the most requests to the bucket at once. More than this wait |
+| `db.client.connection.count` | updowncounter | `db.client.connection.pool.name`, `db.client.connection.state` | Saturation: database connections, `used` or `idle` |
+| `db.client.connection.max` | updowncounter | `db.client.connection.pool.name` | Saturation: the most connections allowed |
+| `go.memory.used` | updowncounter | `go.memory.type` | Saturation: memory the Go runtime uses |
+| `go.memory.allocated` | counter | | Bytes allocated on the heap |
+| `go.memory.allocations` | counter | | Heap allocations |
+| `go.memory.gc.goal` | updowncounter | | Heap size the garbage collector aims for |
+| `go.goroutine.count` | updowncounter | | Saturation: live goroutines |
+| `go.processor.limit` | updowncounter | | Threads that can run Go code at once |
+| `go.config.gogc` | updowncounter | | The garbage collector's `GOGC` setting |
+
+`go.memory.limit` appears as well when `GOMEMLIMIT` is set.
+
+`cache` is `hit`, `miss` or `none`. `outcome` says whose fault a failure is:
+
+| `outcome` | Meaning | Uses error budget |
+| --- | --- | --- |
+| `ok` | Served | No |
+| `policy_denied` | Refused by the age gate, once there is one | No |
+| `client_error` | Bad request, not found, or the client left | No |
+| `upstream_error` | The upstream failed or sent content that does not match its digest | No |
+| `server_error` | larder's fault: Postgres or the bucket is down, damaged data or a bug | Yes |
+
+While Postgres or the bucket is down, requests get 503 with `Retry-After` and count as `server_error`.
+
+Health checks are in `http.server.request.duration` only.
+
+Label values come from fixed lists or the configuration file. Image names, tags, digests, paths and client addresses
+are never labels. They are on spans and log lines, where they help to trace one failure.
+
+## What is never recorded
+
+Credentials, cookies, any other request header, query strings, and the caller's baggage and tracestate. Upstream
+redirects carry signatures in their query strings, so those are removed from spans and from error texts. The body of an
+upstream's error is dropped unread, since a redirect can lead anywhere. An upstream
+gets `traceparent` only when its `trace` setting is on.
+
+## Objectives
+
+Proposed, over 28 days:
+
+1. **Availability, 99.9%.** `1 - server_error / (all - client_error)`, counted in `larder.requests`.
+2. **Latency, 99% of cache hits start within 250 ms.** `larder.request.time_to_first_byte` with `cache="hit"`.
+
+A server that is down counts nothing, so an outside probe has to cover that. `/healthz` and `/readyz` answer while the
+process serves, also when Postgres or the bucket is down: every server shares those, so taking servers out of rotation
+would help nobody. `/v1/larder/health` makes one round trip to each and answers 200 or 503, with
+`{"bucket":"ok","database":"unavailable"}` as the body. Point an alert at it, never a liveness or readiness probe.
