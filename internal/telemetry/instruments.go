@@ -42,6 +42,9 @@ type instruments struct {
 	activeRequests  metric.Int64UpDownCounter
 	activeFetches   metric.Int64UpDownCounter
 	activeUploads   metric.Int64UpDownCounter
+	waitingFetches  metric.Int64UpDownCounter
+	fetchLimit      metric.Int64UpDownCounter
+	leasesLost      metric.Int64Counter
 	bucketRequests  metric.Int64UpDownCounter
 }
 
@@ -76,6 +79,9 @@ func newInstruments(m metric.Meter) (*instruments, error) {
 		activeRequests:  active("http.server.active_requests", "{request}", "HTTP server requests in progress."),
 		activeFetches:   active("larder.fetches.active", "{fetch}", "Fetches from upstreams in progress."),
 		activeUploads:   active("larder.uploads.active", "{upload}", "Blobs, or chunks of them, being received from clients."),
+		waitingFetches:  active("larder.fetches.waiting", "{fetch}", "Fetches that wait for others from the same upstream to end."),
+		fetchLimit:      active("larder.fetches.limit", "{fetch}", "The most fetches from an upstream at once."),
+		leasesLost:      counter("larder.lease.lost", "{lease}", "Fetches whose lease ran out before they were done."),
 		bucketRequests:  active("larder.bucket.requests.active", "{request}", "Requests to the bucket in progress or waiting for a connection."),
 	}
 	if err := errors.Join(errs...); err != nil {
@@ -134,6 +140,30 @@ func (t *Telemetry) Upload(ctx context.Context) func() {
 	ctx = context.WithoutCancel(ctx)
 	t.instruments.activeUploads.Add(ctx, 1)
 	return func() { t.instruments.activeUploads.Add(ctx, -1) }
+}
+
+// FetchWaiting marks a fetch from upstream as waiting for its turn until the
+// result is called.
+func (t *Telemetry) FetchWaiting(ctx context.Context, upstream string) func() {
+	attrs := metric.WithAttributes(attribute.String("upstream", upstream))
+	ctx = context.WithoutCancel(ctx)
+	t.instruments.waitingFetches.Add(ctx, 1, attrs)
+	return func() { t.instruments.waitingFetches.Add(ctx, -1, attrs) }
+}
+
+// FetchLimit reports the most fetches from upstream at once. Call it once per
+// upstream. It also makes the counts that are still 0 visible.
+func (t *Telemetry) FetchLimit(ctx context.Context, upstream string, limit int) {
+	attrs := metric.WithAttributes(attribute.String("upstream", upstream))
+	t.instruments.fetchLimit.Add(ctx, int64(limit), attrs)
+	t.instruments.activeFetches.Add(ctx, 0, attrs)
+	t.instruments.waitingFetches.Add(ctx, 0, attrs)
+	t.instruments.leasesLost.Add(ctx, 0, attrs)
+}
+
+// LeaseLost counts a fetch whose lease ran out before it was done.
+func (t *Telemetry) LeaseLost(ctx context.Context, upstream string) {
+	t.instruments.leasesLost.Add(context.WithoutCancel(ctx), 1, metric.WithAttributes(attribute.String("upstream", upstream)))
 }
 
 // BucketTransport counts the requests to the bucket from their start until

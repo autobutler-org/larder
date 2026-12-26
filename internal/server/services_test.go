@@ -33,6 +33,8 @@ type services struct {
 	// auth and hosted go into the configuration.
 	auth   config.Auth
 	hosted []string
+	// freshFor is how long a tag is not checked again. 0 checks every time.
+	freshFor time.Duration
 	// ageGate goes into the configuration too. Without a mode it observes, so
 	// a test about something else can pull at once.
 	ageGate config.AgeGate
@@ -103,7 +105,7 @@ func (s services) config(t *testing.T, upstreams map[string]config.Upstream) con
 		Storage:    config.Storage{Endpoint: s.bucket.Endpoint, Region: "us-east-1", Bucket: s.bucket.Name, CredentialsFile: credentials},
 		Encryption: config.Encryption{RootKeyFiles: []string{s.rootKey}},
 		AgeGate:    s.ageGate,
-		OCI:        config.OCI{Upstreams: upstreams, Trusted: s.trusted, Hosted: s.hosted},
+		OCI:        config.OCI{Upstreams: upstreams, Trusted: s.trusted, Hosted: s.hosted, FreshFor: config.Duration(s.freshFor)},
 		Auth:       s.auth,
 	}
 }
@@ -302,4 +304,13 @@ func (s services) rootKeyText(t *testing.T) string {
 	}
 	_, key, _ := strings.Cut(string(raw), "\n")
 	return key
+}
+
+// endLeases lets the time of every claim and every remembered failure run out,
+// as if this test had waited.
+func (s services) endLeases(t *testing.T) {
+	t.Helper()
+	if _, err := s.pool(t).Exec(t.Context(), "UPDATE fetches SET until = clock_timestamp()"); err != nil {
+		t.Fatal(err)
+	}
 }

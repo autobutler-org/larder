@@ -26,7 +26,7 @@ func randomBytes(n int) []byte {
 func save(t testing.TB, s *Store, content []byte) Key {
 	t.Helper()
 	key := Key{Upstream: "a.io", Repository: "r", Kind: KindBlob, Digest: fmt.Sprintf("sha256:%x", sha256.Sum256(content))}
-	if err := s.Save(t.Context(), key, "", int64(len(content)), bytes.NewReader(content)); err != nil {
+	if err := put(t, t.Context(), s, key, "", int64(len(content)), bytes.NewReader(content)); err != nil {
 		t.Fatal(err)
 	}
 	return key
@@ -239,7 +239,7 @@ func BenchmarkGiB(b *testing.B) {
 	b.Run("save", func(b *testing.B) {
 		b.SetBytes(gibibyte)
 		for b.Loop() {
-			if err := s.Save(b.Context(), content, "", gibibyte, io.LimitReader(zeros{}, gibibyte)); err != nil {
+			if err := put(b, b.Context(), s, content, "", gibibyte, io.LimitReader(zeros{}, gibibyte)); err != nil {
 				b.Fatal(err)
 			}
 		}

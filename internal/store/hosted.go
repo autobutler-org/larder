@@ -125,9 +125,9 @@ func (s *Store) Mount(ctx context.Context, from, to, digest string) error {
 	return err
 }
 
-// Tag returns the digest a tag of a hosted repository points to, or
+// HostedTag returns the digest a tag of a hosted repository points to, or
 // ErrNotFound.
-func (s *Store) Tag(ctx context.Context, repository, tag string) (digest string, err error) {
+func (s *Store) HostedTag(ctx context.Context, repository, tag string) (digest string, err error) {
 	var row db.FindTagRow
 	if err := s.query(ctx, "find", func(ctx context.Context, q *db.Queries) (err error) {
 		row, err = q.FindTag(ctx, db.FindTagParams{Repository: repository, Tag: tag})

@@ -49,7 +49,7 @@ func (r *Registry) HostedManifest(ctx context.Context, repository, reference str
 	digest := reference
 	if !strings.Contains(reference, ":") {
 		var err error
-		if digest, err = r.store.Tag(ctx, repository, reference); err != nil {
+		if digest, err = r.store.HostedTag(ctx, repository, reference); err != nil {
 			return nil, missing(err)
 		}
 	}

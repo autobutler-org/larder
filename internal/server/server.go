@@ -175,8 +175,12 @@ func health(st *store.Store) http.HandlerFunc {
 	}
 }
 
-// Close closes the database connections. Call it once no request is running
-// and telemetry is shut down, which reads the connection counts once more.
+// StopFetches ends the fetches that go on after their callers left, so another
+// server can start them again at once. Call it once no request is running.
+func (s *Server) StopFetches() { s.reg.Close() }
+
+// Close closes the database connections. Call it after StopFetches and once
+// telemetry is shut down, which reads the connection counts once more.
 func (s *Server) Close() {
 	s.stop()
 	<-s.done

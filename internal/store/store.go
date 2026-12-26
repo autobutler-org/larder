@@ -1,10 +1,12 @@
 // Package store keeps fetched and pushed content: objects in an S3-compatible
-// bucket, and Postgres rows that say which repository each belongs to. It holds nothing in
-// memory or on disk that another server would need, so any number of servers
-// can share one database and one bucket.
+// bucket, and Postgres rows that say which repository each belongs to. It holds
+// nothing in memory or on disk that another server would need, so any number of
+// servers can share one database and one bucket.
 //
-// Save writes in a fixed order: a row in state "writing", the object, then the
-// state "ready" once the digest matched. Get only sees ready objects, so a
+// A server claims an item before it fetches it (fetches.go), so one download
+// serves all of them. Save writes in a fixed order: a row in state "writing",
+// the object, then the state "ready" once the digest matched, if the claim
+// still holds. Get only sees ready objects, so a
 // server killed at any point leaves nothing that can be served, and a row that
 // names what it left. Nothing removes such leftovers yet (issue 13).
 //
@@ -262,7 +264,8 @@ func (s *Store) Health(ctx context.Context) (database, bucket error) {
 // failure of it.
 func isAnswer(err error) bool {
 	_, offset := errors.AsType[*OffsetError](err)
-	return offset || errors.Is(err, pgx.ErrNoRows) || errors.Is(err, ErrNotFound) || errors.Is(err, ErrMissingReference) || errors.Is(err, ErrDamaged)
+	_, key := errors.AsType[keyError](err)
+	return offset || key || errors.Is(err, ErrLeaseLost) || errors.Is(err, pgx.ErrNoRows) || errors.Is(err, ErrNotFound) || errors.Is(err, ErrMissingReference) || errors.Is(err, ErrDamaged)
 }
 
 // query runs one database operation within opTimeout.
@@ -375,14 +378,25 @@ func (s *Store) open(ctx context.Context, name string, size int64, header []byte
 	return &Content{ReadSeekCloser: plaintext{io.NewSectionReader(verified{plain, sealed}, 0, size), sealed}, Size: size}, nil
 }
 
-// Save reads content to its end and stores it under key. size is the number of
-// bytes r will give, or -1. It returns ErrDigestMismatch, and stores nothing,
-// when the bytes do not have key's digest, and a *SourceError when reading
-// from r failed.
-func (s *Store) Save(ctx context.Context, key Key, mediaType string, size int64, r io.Reader) error {
-	return s.save(ctx, key, mediaType, size, r, nil)
+// Save reads content to its end, stores it as what the leased item is, and ends
+// the lease. digest is the item's own, or what its tag points to. size is the
+// number of bytes r will give, or -1. When it fails it stores nothing: with
+// ErrDigestMismatch if the bytes do not have the digest, with ErrLeaseLost if
+// the lease ran out, and with a *SourceError if reading from r failed. Only
+// ErrLeaseLost ends the lease.
+func (l *Lease) Save(ctx context.Context, digest, mediaType string, size int64, r io.Reader) error {
+	return l.store.save(ctx, l.Item.Key(digest), mediaType, size, r, func(ctx context.Context, q *db.Queries, _ *keys.DataKey) error {
+		// From here to the commit nobody else can claim the item.
+		if err := held(q.EndFetch(ctx, l.fence)); err != nil {
+			return err
+		}
+		return l.point(ctx, q, digest)
+	})
 }
 
+// save reads r to its end and stores it under key. It returns
+// ErrDigestMismatch, and stores nothing, when the bytes do not have key's
+// digest, and a *SourceError when reading from r failed. also may be nil.
 func (s *Store) save(ctx context.Context, key Key, mediaType string, size int64, r io.Reader, also also) error {
 	w, err := s.write(ctx, key.Digest, size, r)
 	if err != nil {

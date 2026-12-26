@@ -155,12 +155,27 @@ Parsing is strict, and unknown keys are errors. `larder config check` validates 
 3. For a listing or tag, use the cached copy if it is fresh (5 minutes by default). Otherwise revalidate with the upstream. Docker Hub tags are checked with HEAD, which does not count as a pull.
 4. Ask the age gate.
 5. For a file, serve the stored object if present.
-6. On a miss, start one fetch per item. Other callers of the same replica wait for it. It continues if the first caller disconnects, up to a time limit. Two replicas may fetch the same item at once. Both succeed and one object is kept. [Issue 6](https://github.com/autobutler-org/larder/issues/6) covers sharing a fetch between replicas.
+6. On a miss, start one fetch per item over all replicas. The one that fetches holds a claim in Postgres, as [Claims](#claims) describes. Other callers wait. The fetch continues if the first caller disconnects, up to a time limit.
 7. Encrypt the stream into the bucket while hashing the plaintext, in the order [Objects](#objects) describes. Compare the digest or checksum with the metadata. On a match, mark the object ready, then serve it. A mismatch is discarded and reported.
 
-Serving only after verification means no client gets unverified bytes, and nothing touches the disk. The cost is a delay on the first pull of a large layer. A 2 GiB test decides whether v1 needs streaming.
+Serving only after verification means no client gets unverified bytes, and nothing touches the disk. The cost is a delay on the first pull of a large layer.
 
-**When an upstream fails:** stale listings are served for up to 7 days, with a `Warning` header and a log line, and stored files keep working. Upstream 429 responses are honored with `Retry-After`. A confirmed 404 is remembered for one minute.
+`make test/large-pull` measures that delay: an uncached 2 GiB layer from an upstream limited to 6 MB/s. Results from 2026-12-26:
+
+| Client | Result |
+| --- | --- |
+| Docker 29.4.2 | Waited, and finished after 6 minutes 28 seconds |
+| containerd 2.4.3, with `ctr` | Failed after 32 seconds. It waits 30 seconds for response headers |
+
+So v1 needs streaming, which [issue 27](https://github.com/autobutler-org/larder/issues/27) adds. Until then the containerd half of that test fails. The Kubernetes side of containerd was not measured. By default it also cancels a pull that makes no progress for 5 minutes.
+
+**When an upstream fails:** stale tags and listings are served for up to 7 days, with a `Warning` header and a log line, and stored files keep working. A caller waits at most 5 seconds when there is a stale copy. Upstream 429 responses are honored with `Retry-After`, by every replica and for the whole upstream. A confirmed 404 is remembered for one minute and ends a tag, and any other failure for 10 seconds.
+
+#### Claims
+
+A row in `fetches` says that one replica is fetching an item. It has a lease of 30 seconds, renewed every 10, and a fence: a number no other claim ever gets. Every later step names the fence and works only while the lease lasts, by the clock of Postgres. The transaction that makes an object ready also deletes the claim. A replica that was paused past its lease therefore cannot finish, whether or not another has taken over, and removes its object. The row of a failed fetch stays until the failure is forgotten.
+
+What a tag points to is the latest entry of its history, which the age gate also uses and which carries an HMAC. When the upstream was last asked is a row of its own without one: someone who can write to the database can make larder ask too often, or serve an older entry of that history for longer, but cannot point a tag at anything it never pointed to.
 
 **When a version disappears upstream** before it reached the minimum age, it never becomes available. This matters because removed malware is the case the gate exists for. A version already allowed stays available. A `deny` entry in the exceptions file removes one by hand.
 
@@ -272,7 +287,7 @@ An object is a standard age v1 file with one `mlkem768x25519` recipient. The pay
 | A CI job poisons the cache | Yes. Clients cannot write to cached names |
 | Upstream registry itself compromised | No, beyond the delay |
 
-Fetches go only to configured hosts. Redirects are followed with a limit, never to private addresses, and credentials are not sent to a different host. An upstream configured with an `https` address is never asked over `http`, which covers its token endpoint and every redirect. Blocking private addresses is still to come with [issue 6](https://github.com/autobutler-org/larder/issues/6).
+Fetches go only to configured hosts. Redirects are followed with a limit, never to private addresses, and credentials are not sent to a different host. An upstream configured with an `https` address is never asked over `http`, which covers its token endpoint and every redirect. The address is checked after the name was resolved, at the moment of connecting, so DNS cannot get around it. Behind an HTTP proxy the proxy resolves names and has to do this.
 
 ## Authentication
 

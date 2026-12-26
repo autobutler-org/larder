@@ -8,9 +8,11 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -186,12 +188,12 @@ func (h handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-type lookup func(ctx context.Context, upstreamName, repository, reference string) (*store.Content, bool, error)
+type lookup func(ctx context.Context, upstreamName, repository, reference string) (*registry.Answer, error)
 
 // serve answers with what find returns for a repository of an upstream.
 func serve(w http.ResponseWriter, r *http.Request, upstreamName, repository, reference, unknown string, find lookup) {
 	info := telemetry.Describe(r.Context())
-	content, cached, err := find(r.Context(), upstreamName, repository, reference)
+	answer, err := find(r.Context(), upstreamName, repository, reference)
 	if errors.Is(err, registry.ErrUnknownUpstream) {
 		login.Fail(w, http.StatusNotFound, "NAME_UNKNOWN", "larder has no upstream of that name; the first path segment must be one from oci.upstreams")
 		return
@@ -201,12 +203,10 @@ func serve(w http.ResponseWriter, r *http.Request, upstreamName, repository, ref
 		login.Fail(w, http.StatusForbidden, "DENIED", refused.Message())
 		return
 	}
-	info.Cache = telemetry.CacheMiss
-	if cached {
-		info.Cache = telemetry.CacheHit
-	}
+	info.Cache, info.Upstream = telemetry.CacheMiss, upstreamName
 	if err != nil {
 		info.Err = err
+		limit, limited := errors.AsType[*upstream.LimitedError](err)
 		switch {
 		case r.Context().Err() != nil:
 			// The client left while larder worked. Nobody reads this answer.
@@ -215,6 +215,10 @@ func serve(w http.ResponseWriter, r *http.Request, upstreamName, repository, ref
 		case unavailable(w, info, err):
 		case errors.Is(err, registry.ErrNotFound):
 			login.Fail(w, http.StatusNotFound, unknown, "the upstream does not have it")
+		case limited:
+			info.Outcome = telemetry.OutcomeUpstreamError
+			w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(limit.Wait.Seconds()))))
+			login.Fail(w, http.StatusServiceUnavailable, "UNAVAILABLE", "the upstream limits larder's requests and there is no copy; try again after the time in Retry-After")
 		case errors.Is(err, context.DeadlineExceeded):
 			info.Outcome = telemetry.OutcomeUpstreamError
 			login.Fail(w, http.StatusGatewayTimeout, "UNKNOWN", "the upstream took too long")
@@ -230,7 +234,12 @@ func serve(w http.ResponseWriter, r *http.Request, upstreamName, repository, ref
 		}
 		return
 	}
-	send(w, r, content)
+	info.Cache = answer.Cache
+	if answer.Stale != nil {
+		info.Err = answer.Stale
+		w.Header().Set("Warning", `110 larder "the upstream did not confirm this tag, which may have moved since"`)
+	}
+	send(w, r, answer.Content)
 }
 
 // unavailable answers when err says that the database or the bucket is down.

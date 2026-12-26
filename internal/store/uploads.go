@@ -136,7 +136,7 @@ func segmentFields(repository, upload string, start int64, object string) []stri
 // ErrDigestMismatch and a *SourceError as Save does.
 func (s *Store) PutBlob(ctx context.Context, repository, digest string, size int64, r io.Reader) error {
 	defer s.tel.Upload(ctx)()
-	return s.Save(ctx, Key{Upstream: Hosted, Repository: repository, Kind: KindBlob, Digest: digest}, blobType, size, r)
+	return s.save(ctx, Key{Upstream: Hosted, Repository: repository, Kind: KindBlob, Digest: digest}, blobType, size, r, nil)
 }
 
 // FinishUpload adds the last chunk, which may be empty, and turns the upload
@@ -203,7 +203,7 @@ func (s *Store) join(ctx context.Context, key Key, id string, size int64) error 
 	}
 	reader := &joined{ctx: ctx, store: s, segments: segments}
 	defer reader.close()
-	err := s.Save(ctx, key, blobType, end, reader)
+	err := s.save(ctx, key, blobType, end, reader, nil)
 	if se, ok := errors.AsType[*SourceError](err); ok {
 		// The source is the bucket, not a client.
 		return se.Err

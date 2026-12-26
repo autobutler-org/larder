@@ -48,7 +48,7 @@ func TestPlantedDataKeyIsRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	content := []byte("private")
-	if err := s.Save(t.Context(), keyFor("r", "private"), "", int64(len(content)), bytes.NewReader(content)); err == nil {
+	if err := put(t, t.Context(), s, keyFor("r", "private"), "", int64(len(content)), bytes.NewReader(content)); err == nil {
 		t.Error("larder encrypted an object to a planted key")
 	}
 	if _, err := open(t, cfg); err == nil {
@@ -82,13 +82,13 @@ func TestRepositoryCannotBeMappedToAnothersContent(t *testing.T) {
 		"the private object, given the digest of something larder is about to store": {func(t *testing.T, s *Store, exec func(string, ...any), _ func(string, string)) {
 			exec(`UPDATE objects SET digest = $1 WHERE name = (SELECT object FROM contents WHERE repository = 'private')`, keyFor("mine", "new").Digest)
 			// larder finds a ready object of that digest and uses it.
-			_ = s.Save(t.Context(), keyFor("mine", "new"), "", 3, bytes.NewReader([]byte("new")))
+			_ = put(t, t.Context(), s, keyFor("mine", "new"), "", 3, bytes.NewReader([]byte("new")))
 		}, "new"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s, bucket := newStore(t)
 			for repository, content := range map[string]string{"private": secret, "mine": public} {
-				if err := s.Save(t.Context(), keyFor(repository, content), "", int64(len(content)), bytes.NewReader([]byte(content))); err != nil {
+				if err := put(t, t.Context(), s, keyFor(repository, content), "", int64(len(content)), bytes.NewReader([]byte(content))); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -166,13 +166,13 @@ func TestForgedUploadsAndTagsAreRefused(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if got, err := s.Tag(t.Context(), "r", "prod"); err != nil || got != digest(secret) {
+		if got, err := s.HostedTag(t.Context(), "r", "prod"); err != nil || got != digest(secret) {
 			t.Fatalf("%s, %v", got, err)
 		}
 		if _, err := s.pool.Exec(t.Context(), `UPDATE hosted_tags SET (digest, mac) = (SELECT digest, mac FROM hosted_tags WHERE tag = 'dev') WHERE tag = 'prod'`); err != nil {
 			t.Fatal(err)
 		}
-		if got, err := s.Tag(t.Context(), "r", "prod"); !errors.Is(err, ErrDamaged) {
+		if got, err := s.HostedTag(t.Context(), "r", "prod"); !errors.Is(err, ErrDamaged) {
 			t.Errorf("%s, %v; want ErrDamaged", got, err)
 		}
 	})

@@ -30,6 +30,16 @@ type DataKey struct {
 	CreatedAt         time.Time
 }
 
+type Fetch struct {
+	Upstream   string
+	Repository string
+	Kind       string
+	Reference  string
+	Fence      int64
+	Failure    pgtype.Text
+	Until      time.Time
+}
+
 type HostedReferrer struct {
 	Repository string
 	Subject    string
@@ -72,6 +82,11 @@ type Object struct {
 	Mac          []byte
 }
 
+type Pause struct {
+	Upstream string
+	Until    time.Time
+}
+
 type Server struct {
 	ID     string
 	Config string
@@ -86,6 +101,13 @@ type Tag struct {
 	PointedAt  time.Time
 	DataKey    int64
 	Mac        []byte
+}
+
+type TagCheck struct {
+	Upstream   string
+	Repository string
+	Tag        string
+	CheckedAt  time.Time
 }
 
 type Token struct {
