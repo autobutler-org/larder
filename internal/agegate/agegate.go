@@ -14,9 +14,13 @@ import (
 	"github.com/autobutler-org/larder/internal/config"
 )
 
-// Protocols. A version of a container image is a digest.
+// The protocols. Their values are metric labels.
 const (
+	// OCI is for container images. A version of one is a digest.
 	OCI = "oci"
+	// Go is for Go modules, named by their path.
+	Go = "go"
+	// NPM is for packages of an npm registry.
 	NPM = "npm"
 )
 
@@ -120,13 +124,16 @@ func (d Decision) Message() string {
 	switch {
 	case d.Verdict == Reject:
 		return what + " is denied by the exceptions file: " + d.Reason
+	case d.Released.IsZero() && d.Protocol == Go:
+		return what + " is new to larder, which serves it once the Go index shows that it is old enough (minimum age " + age(d.MinAge) +
+			"). Try again in a few minutes." + urgent
 	case d.Released.IsZero() && d.Protocol == NPM:
 		return what + " is refused: the registry gives no time it was published." + urgent
 	case d.Released.IsZero():
 		return what + " has no known release: larder has not seen an allowed manifest that names it, or cannot trust its record. Pull the image by its tag or by the digest of its manifest." + urgent
 	}
 	released := " was first seen "
-	if d.Protocol == NPM {
+	if d.Protocol != OCI {
 		released = " was published "
 	}
 	if d.Unconfirmed {

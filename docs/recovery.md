@@ -37,7 +37,8 @@ The bucket is still there, or it is lost as well. The steps are the same.
    backup bucket. Delete the old folder by hand when you no longer need it.
 
 Cached content is fetched again when someone asks for it. Images first seen after the snapshot start their minimum age
-again.
+again. The Go index is not in the snapshot. Larder reads it again, and answers requests for Go modules with 503 until it
+is done, which takes about 20 minutes for a minimum age of 7 days.
 
 If only the bucket is lost, do the same with a new database: the old one names objects that are gone.
 

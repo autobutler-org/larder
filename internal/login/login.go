@@ -73,6 +73,10 @@ func (g *Gate) RequireScope(scope func(*http.Request) string, next http.Handler)
 			info := telemetry.Describe(r.Context())
 			info.Protocol, info.Operation, info.Route = "npm", "login", "/npm/{other}"
 		}
+		if strings.HasPrefix(r.URL.Path, "/go/") {
+			info := telemetry.Describe(r.Context())
+			info.Protocol, info.Operation, info.Route = "go", "login", "/go/{other}"
+		}
 		caller, ok := g.check(w, r, challenge)
 		if !ok {
 			return

@@ -40,6 +40,7 @@ type services struct {
 	ageGate config.AgeGate
 	trusted []string
 	npm     config.NPM
+	golang  *config.Go
 	bucket  testenv.Bucket
 	// backups is the backup bucket, or nil for none.
 	backups *testenv.Bucket
@@ -115,6 +116,7 @@ func (s services) config(t *testing.T, upstreams map[string]config.Upstream) con
 		Encryption: config.Encryption{RootKeyFiles: s.rootKeys, RecoveryRecipient: s.recovery},
 		AgeGate:    s.ageGate,
 		OCI:        config.OCI{Upstreams: upstreams, Trusted: s.trusted, Hosted: s.hosted, FreshFor: config.Duration(s.freshFor)},
+		Go:         s.golang,
 		NPM:        s.npm,
 		Auth:       s.auth,
 	}

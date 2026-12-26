@@ -118,6 +118,12 @@ test/large-pull: ## Pull an uncached 2 GiB layer from a slow upstream with Docke
 	docker info >/dev/null 2>&1 || { echo "Docker is not running. Start the docker daemon, then try again."; exit 1; }
 	LARDER_TEST_LARGE_PULL_RATE='$(LARGE_PULL_RATE)' LARDER_TEST_DATABASE_URL='$(TEST_DATABASE_URL)' LARDER_TEST_S3_URL='$(TEST_S3_URL)' $(GO) test -v -count=1 -timeout 30m -run TestLargePull ./internal/server
 
+PROJECT ?= .
+.PHONY: test/go
+test/go: ## Download the modules of PROJECT=<directory> from the public servers through larder (first: make services/up)
+	LARDER_TEST_GO_PROJECT='$(abspath $(PROJECT))' LARDER_TEST_DATABASE_URL='$(TEST_DATABASE_URL)' LARDER_TEST_S3_URL='$(TEST_S3_URL)' \
+		$(GO) test -count=1 -timeout=15m -v -run '^TestGoProject$$' ./internal/server
+
 ##@ Check
 
 .PHONY: check

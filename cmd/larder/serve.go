@@ -34,7 +34,7 @@ func serveCommand() command {
 	return command{
 		name:    "serve",
 		summary: "Serve images and packages from the configured upstreams, and hosted images.",
-		about: `Serve images and npm packages from the configured upstreams until interrupted,
+		about: `Serve images and packages from the configured upstreams until interrupted,
 for example docker pull localhost:8080/docker.io/library/alpine:3.22, or
 npm install left-pad --registry=http://localhost:8080/npm/. Clients can push
 images to the prefixes in oci.hosted.

@@ -21,7 +21,7 @@ import (
 // A snapshot is an age file. Inside are lines of JSON and the tables as COPY
 // writes them:
 //
-//	{"format":1,"schema":8,"taken":"…"}
+//	{"format":1,"schema":9,"taken":"…"}
 //	{"table":"data_keys","columns":["id",…]}
 //	<length><bytes> … <length 0>
 //	… more tables …
@@ -57,6 +57,7 @@ func tables() []table {
 		{"tag_checks", ""},
 		{"hosted_tags", ""},
 		{"hosted_referrers", ""},
+		{"go_versions", ""},
 	}
 }
 
@@ -67,6 +68,8 @@ func leftOut() map[string]string {
 		"uploads":           "unfinished pushes start over",
 		"upload_segments":   "unfinished pushes start over",
 		"fetches":           "claims of servers that ran then",
+		"go_index":          "larder reads the index again, and it is large",
+		"go_index_state":    "it is about the table that is left out",
 		"pauses":            "what upstreams asked for then",
 		"servers":           "the servers that ran then",
 		"jobs":              "claims of servers that ran then",

@@ -101,6 +101,13 @@ func TestParseRejects(t *testing.T) {
 		{"trust everything", "oci: {trusted: ['*'], upstreams: {a.io: {url: https://a.io}}}\n", "oci.trusted"},
 		{"trust a whole word", "oci: {trusted: [a.io], upstreams: {a.io: {url: https://a.io}}}\n", "oci.trusted"},
 		{"trust an unknown upstream", "oci: {trusted: [b.io/x/], upstreams: {a.io: {url: https://a.io}}}\n", "oci.trusted"},
+		{"upstream named like Go's", "oci: {upstreams: {go: {url: https://a.io}}}\n", "taken by Go modules"},
+		{"hosted prefix named like Go's", minimal + "  hosted: [go/team/]\n", "taken by Go modules"},
+		{"go without a mirror", minimal + "go: {sumdb: sum.golang.org}\n", "go.url"},
+		{"checksum database without a name", minimal + "go: {url: https://a.io, sumdb: 'https://sum.golang.org'}\n", "go.sumdb must be the name"},
+		{"checksum database at a path", minimal + "go: {url: https://a.io, sumdb: 'sum.golang.org https://a.io/x'}\n", "go.sumdb must have no path"},
+		{"bad private pattern", minimal + "go: {url: https://a.io, private: ['a.io/[']}\n", "go.private"},
+		{"two private patterns in one", minimal + "go: {url: https://a.io, private: ['a.io/x,a.io/y']}\n", "go.private"},
 		{"hosted prefix without a slash", minimal + "  hosted: [autobutler]\n", "ends in a slash"},
 		{"hosted prefix for everything", minimal + "  hosted: ['*']\n", "ends in a slash"},
 		{"hosted prefix with capitals", minimal + "  hosted: [Autobutler/]\n", "ends in a slash"},
@@ -231,5 +238,20 @@ func TestReadPair(t *testing.T) {
 	}
 	if _, _, err := ReadPair(path + ".missing"); err == nil {
 		t.Error("a missing file was accepted")
+	}
+}
+
+func TestGoDefaults(t *testing.T) {
+	cfg, err := Parse([]byte(minimal + "go: {url: https://proxy.golang.org}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if name, address := cfg.Go.Checksums(); name != "sum.golang.org" || address != "https://sum.golang.org" || cfg.Go.Index != "https://index.golang.org" {
+		t.Errorf("the checksum database is %s at %s and the index %s", name, address, cfg.Go.Index)
+	}
+	for name, ok := range map[string]bool{"go/": true, "go/github.com/BurntSushi/": true, "go/github.com/BurntSushi/toml": true, "go/*": false, "docker.io/Library/": false} {
+		if err := CheckAccess(name); (err == nil) != ok {
+			t.Errorf("access to %s: %v", name, err)
+		}
 	}
 }

@@ -107,8 +107,8 @@ deny:
 		{"unknown protocol", "{protocol: oci", "{protocol: maven", "allow[0]: protocol"},
 		{"an image as a package", "{protocol: oci", "{protocol: npm", "allow[0]: name"},
 		{"unknown key", "approved_by: alice", "approved: alice", "approved"},
-		{"deny without a digest", `version: "*", `, "", "deny[0]: set digest"},
-		{"deny a tag", `version: "*"`, "version: latest", "deny[0]: set digest"},
+		{"deny without a digest", `version: "*", `, "", "deny[0]: digest"},
+		{"deny a tag", `version: "*"`, "version: latest", "deny[0]: digest"},
 		{"deny without a reason", `"*", reason: malware report`, `"*"`, "deny[0]: reason"},
 		{"two documents", "\ndeny:", "\n---\ndeny:", "more than one"},
 	} {
@@ -121,6 +121,51 @@ deny:
 				t.Errorf("got %v, want it to contain %q", err, tt.want)
 			}
 		})
+	}
+}
+
+func TestGoModules(t *testing.T) {
+	const good = `
+allow:
+  - {protocol: go, name: golang.org/toolchain, version: v0.0.1-go1.27.9.linux-amd64, reason: CVE-2026-0000, approved_by: alice, expires: 2027-01-08}
+deny:
+  - {protocol: go, name: github.com/Evil/lib, version: v1.2.3, reason: malware report}
+  - {protocol: go, name: github.com/evil/all, version: "*", reason: malware report}
+`
+	e, err := ParseExceptions([]byte(good), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Trusted names are images, whatever a module is called.
+	p := Policy{Mode: Enforce, MinAge: 7 * day, Trusted: []string{"github.com/ours/"}, Exceptions: e}
+	for _, tt := range []struct {
+		name, version string
+		released      time.Time
+		want          Verdict
+	}{
+		{"golang.org/toolchain", "v0.0.1-go1.27.9.linux-amd64", now, Exception},
+		{"golang.org/toolchain", "v0.0.1-go1.27.9.darwin-arm64", now, Refuse},
+		{"github.com/Evil/lib", "v1.2.3", now.Add(-30 * day), Reject},
+		{"github.com/Evil/lib", "v1.2.4", now.Add(-30 * day), Accept},
+		{"github.com/evil/all", "v9.0.0", now.Add(-30 * day), Reject},
+		{"github.com/ours/lib", "v1.0.0", time.Time{}, Refuse},
+	} {
+		if d := p.Decide(now, Item{Protocol: Go, Name: tt.name, Version: tt.version, Released: tt.released}); d.Verdict != tt.want {
+			t.Errorf("%s %s: %s, want %s", tt.name, tt.version, d.Verdict, tt.want)
+		}
+	}
+	for _, tt := range []struct{ name, old, replacement, want string }{
+		{"any version", "v0.0.1-go1.27.9.linux-amd64", "'*'", "allow[0]: version"},
+		{"no version", "version: v0.0.1-go1.27.9.linux-amd64, ", "", "allow[0]: version"},
+		{"short version", "v0.0.1-go1.27.9.linux-amd64", "v1.2", "allow[0]: version"},
+		{"digest too", "version: v1.2.3", "version: v1.2.3, digest: '" + digest + "'", "deny[0]: version"},
+		{"another major version", "v1.2.3", "v2.0.0", "deny[0]: version"},
+		{"no module path", "github.com/evil/all", "evil", "deny[1]: name"},
+	} {
+		text := strings.Replace(good, tt.old, tt.replacement, 1)
+		if _, err := ParseExceptions([]byte(text), now); err == nil || !strings.Contains(err.Error(), tt.want) {
+			t.Errorf("%s: got %v, want it to contain %q", tt.name, err, tt.want)
+		}
 	}
 }
 

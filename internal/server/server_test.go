@@ -432,8 +432,12 @@ func TestCatalog(t *testing.T) {
 	img := randomImage(t)
 	up.push(t, "r", img)
 	digest, _ := firstLayer(t, img)
-	l := newBackups(t).start(t, map[string]config.Upstream{"a.io": {URL: up.URL}})
+	s, modules := newBackups(t), newGo(t)
+	s.golang = modules.config()
+	l := s.start(t, map[string]config.Upstream{"a.io": {URL: up.URL}})
 	l.pull(t, "a.io/r:latest")
+	l.readTo(t, modules)
+	l.get(t, "/go/example.test/x/@v/list")
 	l.get(t, "/v2/a.io/r/manifests/nope")
 	up.intercept = func(w http.ResponseWriter, _ *http.Request) bool {
 		_, _ = io.WriteString(w, "not it")
@@ -528,6 +532,7 @@ func TestSecretsAreNotExported(t *testing.T) {
 		"registry token":   "canary-registry-token",
 		"signed url":       "canary-signed-url",
 		"signed url, down": "canary-signed-down",
+		"upstream error":   "canary-body-of-an-error",
 		"root key":         strings.TrimSpace(backing.rootKeyText(t)),
 		"any age key":      "AGE-SECRET-KEY-",
 	}
@@ -569,10 +574,21 @@ func TestSecretsAreNotExported(t *testing.T) {
 	if err := os.WriteFile(credentials, []byte(secrets["registry user"]+":"+secrets["registry pass"]+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	modules := newGo(t)
+	modules.release(t, "example.test/lib", "v1.0.0", time.Now())
+	modules.intercept = func(w http.ResponseWriter, r *http.Request) bool {
+		if strings.HasSuffix(r.URL.Path, ".zip") {
+			http.Redirect(w, r, down.URL+"/zip?sig="+secrets["signed url, down"], http.StatusFound)
+			return true
+		}
+		return false
+	}
+	backing.golang = modules.config()
 	packages := newNPMRegistry(t)
 	packages.publish("r", "1.0.0", 30*day)
 	backing.npm = config.NPM{URL: packages.URL}
 	l := backing.start(t, map[string]config.Upstream{"a.io": {URL: up.URL, CredentialsFile: credentials}})
+	l.readTo(t, modules)
 	header := []string{
 		"Authorization", "Basic " + base64.StdEncoding.EncodeToString([]byte("dana:"+secrets["static token"])),
 		"Cookie", "session=" + secrets["client cookie"], "X-Api-Key", secrets["client header"],
@@ -582,11 +598,17 @@ func TestSecretsAreNotExported(t *testing.T) {
 	}
 	suffix := "?token=" + secrets["client query"]
 	for path, status := range map[string]int{
-		"/v2/a.io/r/manifests/latest":          200,
-		"/v2/a.io/r/blobs/" + digest:           200,
-		"/v2/a.io/r/blobs/" + unknownDigest:    502,
-		"/v2/a.io/r/manifests/missing":         404,
-		"/v2/b.io/r/manifests/latest":          404,
+		"/v2/a.io/r/manifests/latest":                      200,
+		"/v2/a.io/r/blobs/" + digest:                       200,
+		"/v2/a.io/r/blobs/" + unknownDigest:                502,
+		"/v2/a.io/r/manifests/missing":                     404,
+		"/v2/b.io/r/manifests/latest":                      404,
+		"/go/example.test/lib/@v/list":                     200,
+		"/go/example.test/lib/@latest":                     200,
+		"/go/example.test/lib/@v/v1.0.0.mod":               200,
+		"/go/example.test/lib/@v/v1.0.0.zip":               502,
+		"/go/example.test/none/@v/list":                    404,
+		"/go/sumdb/sums.test/lookup/example.test/x@v1.0.0": 404,
 		"/npm/r":                               200,
 		"/npm/r/1.0.0":                         200,
 		"/npm/r/-/r-1.0.0.tgz":                 200,
