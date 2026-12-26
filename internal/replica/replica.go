@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/autobutler-org/larder/internal/agegate"
@@ -35,12 +36,13 @@ func Hash(cfg config.Config, exceptions agegate.Exceptions) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// Announce records that the server id runs and uses the configuration hash.
-func Announce(ctx context.Context, pool *pgxpool.Pool, id, hash string) error {
+// Announce records that the server id runs, and which configuration hash and
+// root keys it uses.
+func Announce(ctx context.Context, pool *pgxpool.Pool, id, hash string, rootKeys []string) error {
 	ctx, cancel := context.WithTimeout(ctx, opTimeout)
 	defer cancel()
 	q := db.New(pool)
-	err := q.AnnounceServer(ctx, db.AnnounceServerParams{ID: id, Config: hash})
+	err := q.AnnounceServer(ctx, db.AnnounceServerParams{ID: id, Config: hash, RootKeys: rootKeys})
 	if err == nil {
 		err = q.RemoveDeadServers(ctx)
 	}
@@ -85,6 +87,32 @@ func Check(ctx context.Context, pool *pgxpool.Pool, hash string) (Status, error)
 		}
 	}
 	return s, nil
+}
+
+// CheckRootKey makes sure that every running server accepts the root key name,
+// and if first is set, that it encrypts to it. It is an error if one does not.
+func CheckRootKey(ctx context.Context, pool *pgxpool.Pool, name string, first bool) error {
+	ctx, cancel := context.WithTimeout(ctx, opTimeout)
+	defer cancel()
+	servers, err := db.New(pool).RunningServers(ctx)
+	if err != nil {
+		return fmt.Errorf("list the running servers: %w", err)
+	}
+	missing := 0
+	for _, server := range servers {
+		if at := slices.Index(server.RootKeys, name); at < 0 || first && at > 0 {
+			missing++
+		}
+	}
+	if missing == 0 {
+		return nil
+	}
+	how := "accept"
+	if first {
+		how = "encrypt to"
+	}
+	return fmt.Errorf("%d of %d running servers do not %s the first key in encryption.root_key_files\n"+
+		"Give them the same list and restart them. One that was killed counts for another minute", missing, len(servers), how)
 }
 
 // Wait checks until every running server uses the configuration hash or ctx

@@ -10,6 +10,21 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+type BackupDrop struct {
+	Name  string
+	Since time.Time
+}
+
+type BackupSet struct {
+	ID        string
+	CreatedAt time.Time
+}
+
+type CleanupHold struct {
+	Reason string
+	Since  time.Time
+}
+
 type Content struct {
 	// Empty for a hosted repository, whose whole name is in repository.
 	Upstream   string
@@ -58,6 +73,15 @@ type HostedTag struct {
 	Kind       string
 }
 
+type Job struct {
+	Name          string
+	Fence         int64
+	Until         pgtype.Timestamptz
+	DueAt         time.Time
+	LastSuccessAt pgtype.Timestamptz
+	CreatedAt     time.Time
+}
+
 type Manifest struct {
 	Upstream   string
 	Repository string
@@ -82,6 +106,7 @@ type Object struct {
 	Mac          []byte
 	UploadID     pgtype.Text
 	UploadSeenAt pgtype.Timestamptz
+	ReplacedAt   pgtype.Timestamptz
 }
 
 type Pause struct {
@@ -90,9 +115,10 @@ type Pause struct {
 }
 
 type Server struct {
-	ID     string
-	Config string
-	SeenAt time.Time
+	ID       string
+	Config   string
+	SeenAt   time.Time
+	RootKeys []string
 }
 
 type Tag struct {

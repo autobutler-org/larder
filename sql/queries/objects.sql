@@ -49,10 +49,11 @@ DELETE FROM objects WHERE name = $1
 SELECT EXISTS (SELECT 1 FROM objects WHERE name = $1);
 
 -- name: TotalSize :one
--- What a hosted repository needs, or an upload may still become, is hosted.
+-- What a hosted repository needs or needed, or an upload may still become, is
+-- hosted.
 SELECT coalesce(sum(size) FILTER (WHERE NOT hosted), 0)::bigint AS cached, coalesce(sum(size) FILTER (WHERE hosted), 0)::bigint AS hosted
 FROM (
-    SELECT size, state = 'segment' OR EXISTS (SELECT 1 FROM contents WHERE contents.object = objects.name AND contents.upstream = '') AS hosted
+    SELECT size, state <> 'ready' OR EXISTS (SELECT 1 FROM contents WHERE contents.object = objects.name AND contents.upstream = '') AS hosted
     FROM objects WHERE state <> 'writing'
 ) AS sized;
 
@@ -60,11 +61,14 @@ FROM (
 -- Records the multipart upload of an object, and later that it goes on.
 UPDATE objects SET upload_id = sqlc.arg(upload_id)::text, upload_seen_at = now() WHERE name = sqlc.arg(name) AND state = 'writing';
 
--- name: AbandonedUpload :one
--- Locks the row, so its writer can no longer finish, and skips one that another
+-- name: AbandonedObject :one
+-- An unfinished multipart upload, or an object that was replaced so long ago
+-- that nobody reads it and every snapshot that names it is gone.
+-- Locks the row, so a writer can no longer finish, and skips one that another
 -- server is removing. A fetch ends after 30 minutes. A client that pushes one part
 -- for longer than an hour has to send it again.
-SELECT name, upload_id::text AS upload_id FROM objects
+SELECT name, coalesce(upload_id, '')::text AS upload_id FROM objects
 WHERE state = 'writing' AND upload_id IS NOT NULL AND upload_seen_at < now() - interval '1 hour'
-ORDER BY upload_seen_at LIMIT 1
+    OR state = 'replaced' AND replaced_at < now() - interval '8 days'
+ORDER BY name LIMIT 1
 FOR UPDATE SKIP LOCKED;

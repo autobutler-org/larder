@@ -9,24 +9,27 @@ import (
 	"context"
 )
 
-const abandonedUpload = `-- name: AbandonedUpload :one
-SELECT name, upload_id::text AS upload_id FROM objects
+const abandonedObject = `-- name: AbandonedObject :one
+SELECT name, coalesce(upload_id, '')::text AS upload_id FROM objects
 WHERE state = 'writing' AND upload_id IS NOT NULL AND upload_seen_at < now() - interval '1 hour'
-ORDER BY upload_seen_at LIMIT 1
+    OR state = 'replaced' AND replaced_at < now() - interval '8 days'
+ORDER BY name LIMIT 1
 FOR UPDATE SKIP LOCKED
 `
 
-type AbandonedUploadRow struct {
+type AbandonedObjectRow struct {
 	Name     string
 	UploadID string
 }
 
-// Locks the row, so its writer can no longer finish, and skips one that another
+// An unfinished multipart upload, or an object that was replaced so long ago
+// that nobody reads it and every snapshot that names it is gone.
+// Locks the row, so a writer can no longer finish, and skips one that another
 // server is removing. A fetch ends after 30 minutes. A client that pushes one part
 // for longer than an hour has to send it again.
-func (q *Queries) AbandonedUpload(ctx context.Context) (AbandonedUploadRow, error) {
-	row := q.db.QueryRow(ctx, abandonedUpload)
-	var i AbandonedUploadRow
+func (q *Queries) AbandonedObject(ctx context.Context) (AbandonedObjectRow, error) {
+	row := q.db.QueryRow(ctx, abandonedObject)
+	var i AbandonedObjectRow
 	err := row.Scan(&i.Name, &i.UploadID)
 	return i, err
 }
@@ -224,7 +227,7 @@ func (q *Queries) ReadyObject(ctx context.Context, digest string) (ReadyObjectRo
 const totalSize = `-- name: TotalSize :one
 SELECT coalesce(sum(size) FILTER (WHERE NOT hosted), 0)::bigint AS cached, coalesce(sum(size) FILTER (WHERE hosted), 0)::bigint AS hosted
 FROM (
-    SELECT size, state = 'segment' OR EXISTS (SELECT 1 FROM contents WHERE contents.object = objects.name AND contents.upstream = '') AS hosted
+    SELECT size, state <> 'ready' OR EXISTS (SELECT 1 FROM contents WHERE contents.object = objects.name AND contents.upstream = '') AS hosted
     FROM objects WHERE state <> 'writing'
 ) AS sized
 `
@@ -234,7 +237,8 @@ type TotalSizeRow struct {
 	Hosted int64
 }
 
-// What a hosted repository needs, or an upload may still become, is hosted.
+// What a hosted repository needs or needed, or an upload may still become, is
+// hosted.
 func (q *Queries) TotalSize(ctx context.Context) (TotalSizeRow, error) {
 	row := q.db.QueryRow(ctx, totalSize)
 	var i TotalSizeRow

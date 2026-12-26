@@ -30,10 +30,12 @@ type Config struct {
 	Listen string `yaml:"listen"`
 	// PublicURL is the address clients use. It may be empty when listen is a
 	// loopback address.
-	PublicURL  string     `yaml:"public_url"`
-	TLS        TLS        `yaml:"tls"`
-	Database   Database   `yaml:"database"`
-	Storage    Storage    `yaml:"storage"`
+	PublicURL string   `yaml:"public_url"`
+	TLS       TLS      `yaml:"tls"`
+	Database  Database `yaml:"database"`
+	Storage   Storage  `yaml:"storage"`
+	// Backup is a second bucket, for backups, or nil for none.
+	Backup     *Storage   `yaml:"backup"`
 	Encryption Encryption `yaml:"encryption"`
 	AgeGate    AgeGate    `yaml:"age_gate"`
 	OCI        OCI        `yaml:"oci"`
@@ -178,6 +180,9 @@ type Upstream struct {
 // hold 16 MiB in memory.
 const DefaultMaxFetches = 16
 
+// defaultRegion is what S3-compatible services without regions expect.
+const defaultRegion = "us-east-1"
+
 // MaxStale is how long a tag is served without word from its upstream.
 const MaxStale = 7 * 24 * time.Hour
 
@@ -190,7 +195,7 @@ var (
 // Parse reads and validates a configuration file's contents. The error lists
 // every problem found.
 func Parse(raw []byte) (Config, error) {
-	cfg := Config{Listen: "127.0.0.1:8080", Storage: Storage{Region: "us-east-1"}, AgeGate: AgeGate{Mode: Enforce, MinAge: Duration(7 * 24 * time.Hour)}, OCI: OCI{FreshFor: Duration(5 * time.Minute)}}
+	cfg := Config{Listen: "127.0.0.1:8080", Storage: Storage{Region: defaultRegion}, AgeGate: AgeGate{Mode: Enforce, MinAge: Duration(7 * 24 * time.Hour)}, OCI: OCI{FreshFor: Duration(5 * time.Minute)}}
 	dec := yaml.NewDecoder(bytes.NewReader(raw))
 	dec.KnownFields(true)
 	if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
@@ -206,6 +211,9 @@ func Parse(raw []byte) (Config, error) {
 	if err := dec.Decode(new(yaml.Node)); !errors.Is(err, io.EOF) {
 		return Config{}, errors.New("the file holds more than one YAML document; keep one")
 	}
+	if cfg.Backup != nil && cfg.Backup.Region == "" {
+		cfg.Backup.Region = defaultRegion
+	}
 	if err := cfg.validate(); err != nil {
 		return Config{}, err
 	}
@@ -216,10 +224,12 @@ func (c Config) validate() error {
 	var errs []error
 	errs = append(errs, c.checkAddresses(), c.Auth.validate())
 	errs = append(errs, checkFile("database.url_file", c.Database.URLFile),
-		checkURL("storage.endpoint", c.Storage.Endpoint, "https://nyc3.digitaloceanspaces.com"),
-		checkFile("storage.credentials_file", c.Storage.CredentialsFile))
-	if c.Storage.Bucket == "" {
-		errs = append(errs, errors.New("storage.bucket is required"))
+		c.Storage.validate("storage"))
+	if c.Backup != nil {
+		errs = append(errs, c.Backup.validate("backup"))
+		if c.Backup.Endpoint == c.Storage.Endpoint && c.Backup.Bucket == c.Storage.Bucket {
+			errs = append(errs, errors.New("backup.bucket must be another bucket than storage.bucket, best at another provider"))
+		}
 	}
 	if len(c.Encryption.RootKeyFiles) == 0 {
 		errs = append(errs, errors.New("encryption.root_key_files is required; create a key with: larder key generate --out /etc/larder/root.key"))
@@ -260,6 +270,17 @@ func (c Config) validate() error {
 		if err := c.OCI.Upstreams[name].validate(); err != nil {
 			errs = append(errs, fmt.Errorf("oci.upstreams: %s: %w", name, err))
 		}
+	}
+	return errors.Join(errs...)
+}
+
+func (s Storage) validate(section string) error {
+	errs := []error{
+		checkURL(section+".endpoint", s.Endpoint, "https://nyc3.digitaloceanspaces.com"),
+		checkFile(section+".credentials_file", s.CredentialsFile),
+	}
+	if s.Bucket == "" {
+		errs = append(errs, errors.New(section+".bucket is required"))
 	}
 	return errors.Join(errs...)
 }

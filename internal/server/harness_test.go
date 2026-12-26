@@ -210,6 +210,15 @@ func (s services) startWith(t *testing.T, cfg config.Config) *larder {
 	return l
 }
 
+func quietTelemetry(t *testing.T) *telemetry.Telemetry {
+	t.Helper()
+	tel, err := telemetry.New(t.Context(), "test", io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tel
+}
+
 func (l *larder) get(t *testing.T, path string, header ...string) (*http.Response, []byte) {
 	t.Helper()
 	return l.do(t, http.MethodGet, path, header...)

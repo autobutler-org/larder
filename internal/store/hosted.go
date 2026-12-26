@@ -67,7 +67,8 @@ func hostedTagFields(repository, tag, digest string) []string {
 }
 
 // checkReady makes sure that a digest's ready object, if there is one, is in
-// the bucket. A push is about to rely on it and to drop its own copy.
+// the bucket. A push or a fetch is about to rely on it and to drop its own copy.
+// After a restore, rows name cached objects that the bucket may not have.
 func (s *Store) checkReady(ctx context.Context, digest string) error {
 	var name string
 	err := s.query(ctx, "find", func(ctx context.Context, q *db.Queries) error {
@@ -106,18 +107,26 @@ func (s *Store) Mount(ctx context.Context, from, to, digest string) error {
 	target := source
 	target.Repository = to
 	forged := false
-	err := s.query(ctx, "mount", func(ctx context.Context, q *db.Queries) error {
-		row, err := q.FindContent(ctx, db.FindContentParams{Upstream: source.Upstream, Repository: source.Repository, Kind: source.Kind, Digest: source.Digest})
-		if err != nil {
-			return notFound(err)
-		}
-		dataKey, err := s.root.DataKey(keys.Wrapped{ID: row.KeyID, Sealed: row.Wrapped, MAC: row.KeyMac})
-		if err != nil || !dataKey.Signed(row.ObjectMac, objectFields(row.Name, digest, row.Size, row.HeaderSha256)...) ||
-			!dataKey.Signed(row.Mac, contentFields(source, row.Name, row.MediaType)...) {
-			forged = true
-			return nil
-		}
-		return record(ctx, q, target, row.Name, row.MediaType, dataKey)
+	err := s.query(ctx, "mount", func(ctx context.Context, _ *db.Queries) error {
+		// Read committed, so what follows the lock sees what its last holder did.
+		return pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+			q := db.New(tx)
+			// Or the object could be replaced before the new row names it.
+			if err := q.LockDigest(ctx, digest); err != nil {
+				return err
+			}
+			row, err := q.FindContent(ctx, db.FindContentParams{Upstream: source.Upstream, Repository: source.Repository, Kind: source.Kind, Digest: source.Digest})
+			if err != nil {
+				return notFound(err)
+			}
+			dataKey, err := s.root.DataKey(keys.Wrapped{ID: row.KeyID, Sealed: row.Wrapped, MAC: row.KeyMac})
+			if err != nil || !dataKey.Signed(row.ObjectMac, objectFields(row.Name, digest, row.Size, row.HeaderSha256)...) ||
+				!dataKey.Signed(row.Mac, contentFields(source, row.Name, row.MediaType)...) {
+				forged = true
+				return nil
+			}
+			return record(ctx, q, target, row.Name, row.MediaType, dataKey)
+		})
 	})
 	if forged {
 		return s.forged(ctx, source)

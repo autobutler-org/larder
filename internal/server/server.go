@@ -14,6 +14,7 @@ import (
 
 	"github.com/autobutler-org/larder/internal/agegate"
 	"github.com/autobutler-org/larder/internal/auth"
+	"github.com/autobutler-org/larder/internal/backup"
 	"github.com/autobutler-org/larder/internal/config"
 	"github.com/autobutler-org/larder/internal/db"
 	"github.com/autobutler-org/larder/internal/login"
@@ -26,6 +27,9 @@ import (
 
 // abortInterval is how often a server looks for uploads others left unfinished.
 const abortInterval = 10 * time.Minute
+
+// backupInterval is how often a server looks whether a backup is due.
+const backupInterval = time.Minute
 
 // Server is a ready http.Handler and what it must close.
 type Server struct {
@@ -93,6 +97,10 @@ func New(ctx context.Context, cfg config.Config, tel *telemetry.Telemetry) (*Ser
 	if err == nil {
 		err = tel.WatchReplicas(db.New(st.Database()).CountConfigs)
 	}
+	var backups *backup.Backup
+	if err == nil && cfg.Backup != nil {
+		backups, err = watchBackups(ctx, cfg, st, tel)
+	}
 	if err != nil {
 		st.Close()
 		return nil, err
@@ -101,7 +109,24 @@ func New(ctx context.Context, cfg config.Config, tel *telemetry.Telemetry) (*Ser
 	s.stop = stop
 	s.done.Go(func() { s.keepAnnouncing(running) })
 	s.done.Go(func() { s.keepAborting(running) })
+	if backups != nil {
+		s.done.Go(func() { s.keepBackingUp(running, backups) })
+	}
 	return s, nil
+}
+
+// watchBackups sets backups up and reports how old the last one is.
+func watchBackups(ctx context.Context, cfg config.Config, st *store.Store, tel *telemetry.Telemetry) (*backup.Backup, error) {
+	b, err := backup.New(cfg, st.Database(), st.Root())
+	if err != nil {
+		return nil, err
+	}
+	if err := b.Prepare(ctx); err != nil {
+		return nil, err
+	}
+	return b, tel.WatchJob(telemetry.JobBackup, func(ctx context.Context) (float64, error) {
+		return db.New(st.Database()).JobAge(ctx, telemetry.JobBackup)
+	})
 }
 
 // loadRules reads the exceptions file and returns the age gate's rules, and
@@ -143,7 +168,7 @@ func (s *Server) announce(ctx context.Context, hash string) error {
 	if hash != "" {
 		s.hash = hash
 	}
-	return replica.Announce(ctx, s.store.Database(), s.id, s.hash)
+	return replica.Announce(ctx, s.store.Database(), s.id, s.hash, s.store.Root().Names())
 }
 
 func (s *Server) keepAnnouncing(ctx context.Context) {
@@ -161,14 +186,42 @@ func (s *Server) keepAnnouncing(ctx context.Context) {
 	}
 }
 
-// keepAborting removes the uploads other servers left unfinished.
+// keepBackingUp takes the backups that are due, unless another server does.
+func (s *Server) keepBackingUp(ctx context.Context, b *backup.Backup) {
+	ticker := time.NewTicker(backupInterval)
+	defer ticker.Stop()
+	for {
+		done, err := b.Run(ctx, false)
+		switch {
+		case err == nil:
+			s.tel.Logger().InfoContext(ctx, "took a backup", "snapshot", done.Snapshot, "copied", done.Copied)
+			if done.Cleanup != nil {
+				s.tel.Logger().WarnContext(ctx, "old backups were not deleted; larder tries again after the next one", "err", done.Cleanup)
+			}
+		case errors.Is(err, backup.ErrNotDue), ctx.Err() != nil:
+		case errors.Is(err, backup.ErrNewerSchema):
+			s.tel.Logger().InfoContext(ctx, "no backup from this server", "err", err)
+		default:
+			s.tel.JobFailed(ctx, telemetry.JobBackup)
+			s.tel.Logger().ErrorContext(ctx, "the backup failed; larder tries again shortly", "err", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+// keepAborting removes the uploads other servers left unfinished, and objects
+// that were replaced long ago.
 func (s *Server) keepAborting(ctx context.Context) {
 	ticker := time.NewTicker(abortInterval)
 	defer ticker.Stop()
 	for {
 		n, err := s.store.AbortAbandoned(ctx)
 		if n > 0 {
-			s.tel.Logger().InfoContext(ctx, "aborted uploads a killed server left", "uploads", n)
+			s.tel.Logger().InfoContext(ctx, "removed unfinished uploads and replaced objects", "objects", n)
 		}
 		if err != nil && ctx.Err() == nil {
 			s.tel.Logger().WarnContext(ctx, "larder tries again later", "err", err)

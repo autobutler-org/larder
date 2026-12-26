@@ -217,7 +217,7 @@ func TestCheckBucketNamesThePermission(t *testing.T) {
 				}
 				return false
 			})
-			err := CheckBucket(t.Context(), configFor(t, bucket).Storage)
+			err := CheckBucket(t.Context(), "storage", configFor(t, bucket).Storage)
 			if err == nil || !strings.Contains(err.Error(), tt.want) || strings.Count(err.Error(), "s3:") != 1 {
 				t.Errorf("got %v, want only %s named", err, tt.want)
 			}
@@ -225,17 +225,17 @@ func TestCheckBucketNamesThePermission(t *testing.T) {
 	}
 	cfg := configFor(t, real).Storage
 	before := len(real.Objects(t))
-	if err := CheckBucket(t.Context(), cfg); err != nil || len(real.Objects(t)) != before {
+	if err := CheckBucket(t.Context(), "storage", cfg); err != nil || len(real.Objects(t)) != before {
 		t.Errorf("%v, and %d objects where %d were", err, len(real.Objects(t)), before)
 	}
 	wrong := cfg
 	wrong.CredentialsFile = write(t, real.AccessKey+":hunter2")
-	if err := CheckBucket(t.Context(), wrong); err == nil || !strings.Contains(err.Error(), "storage.credentials_file") || strings.Contains(err.Error(), "s3:") || strings.Contains(err.Error(), "hunter2") {
+	if err := CheckBucket(t.Context(), "storage", wrong); err == nil || !strings.Contains(err.Error(), "storage.credentials_file") || strings.Contains(err.Error(), "s3:") || strings.Contains(err.Error(), "hunter2") {
 		t.Errorf("a wrong key gave %v", err)
 	}
 	missing := cfg
 	missing.Bucket += "-no"
-	if err := CheckBucket(t.Context(), missing); err == nil || !strings.Contains(err.Error(), "storage.bucket") {
+	if err := CheckBucket(t.Context(), "storage", missing); err == nil || !strings.Contains(err.Error(), "storage.bucket") {
 		t.Errorf("a missing bucket gave %v", err)
 	}
 }

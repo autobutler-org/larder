@@ -14,6 +14,7 @@ import (
 	"github.com/autobutler-org/larder/internal/config"
 	"github.com/autobutler-org/larder/internal/db"
 	"github.com/autobutler-org/larder/internal/keys"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func tokenCreateCommand() command {
@@ -125,12 +126,37 @@ func tokenRevokeCommand() command {
 
 // withTokens runs do with the tokens of the configured database.
 func withTokens(ctx context.Context, path string, stderr io.Writer, do func(*auth.Tokens) error) int {
+	return withDatabase(ctx, path, "", stderr, func(cfg config.Config, pool *pgxpool.Pool, root *keys.Root) error {
+		tokens, err := auth.Open(ctx, pool, root, cfg.Encryption.RecoveryRecipient)
+		if err != nil {
+			return err
+		}
+		return do(tokens)
+	})
+}
+
+// withDatabase runs do with the configured database, whose schema must not be
+// too old, and the root key. recoveryKey is a file, or empty.
+func withDatabase(ctx context.Context, path, recoveryKey string, stderr io.Writer, do func(config.Config, *pgxpool.Pool, *keys.Root) error) int {
+	return withKeys(ctx, path, recoveryKey, stderr, func(cfg config.Config, pool *pgxpool.Pool, root *keys.Root) error {
+		if err := db.CheckSchema(ctx, pool); err != nil {
+			return err
+		}
+		return do(cfg, pool, root)
+	})
+}
+
+// withKeys is withDatabase for a database that may be empty.
+func withKeys(ctx context.Context, path, recoveryKey string, stderr io.Writer, do func(config.Config, *pgxpool.Pool, *keys.Root) error) int {
 	err := func() error {
 		cfg, err := loadConfig(path)
 		if err != nil {
 			return err
 		}
 		root, err := keys.Load(cfg.Encryption.RootKeyFiles, cfg.Encryption.RecoveryRecipient)
+		if err == nil && recoveryKey != "" {
+			root, err = root.WithRecovery(recoveryKey)
+		}
 		if err != nil {
 			return err
 		}
@@ -139,14 +165,7 @@ func withTokens(ctx context.Context, path string, stderr io.Writer, do func(*aut
 			return err
 		}
 		defer pool.Close()
-		if err := db.CheckSchema(ctx, pool); err != nil {
-			return err
-		}
-		tokens, err := auth.Open(ctx, pool, root, cfg.Encryption.RecoveryRecipient)
-		if err != nil {
-			return err
-		}
-		return do(tokens)
+		return do(cfg, pool, root)
 	}()
 	if err != nil {
 		fmt.Fprintf(stderr, "larder: %v\n", err)

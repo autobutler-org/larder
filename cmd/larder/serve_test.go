@@ -53,7 +53,7 @@ func TestServe(t *testing.T) {
 	if code, _, stderr := runCLI(t, "serve", "--config", path); code != 1 || !strings.Contains(stderr, "run `larder migrate`") {
 		t.Fatalf("on an empty database: exit code %d, stderr %q; want it refused with the command to run", code, stderr)
 	}
-	for _, want := range []string{"applied 7 migrations", "applied 0 migrations"} {
+	for _, want := range []string{"applied 8 migrations", "applied 0 migrations"} {
 		if code, stdout, stderr := runCLI(t, "migrate", "--config", path); code != 0 || !strings.Contains(stdout, want) {
 			t.Fatalf("migrate: exit code %d, %q, %q; want %q", code, stdout, stderr, want)
 		}

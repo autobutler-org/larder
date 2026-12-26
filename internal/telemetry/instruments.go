@@ -23,6 +23,9 @@ const (
 	BackendBucket   = "bucket"
 )
 
+// JobBackup is the job that takes backups.
+const JobBackup = "backup"
+
 // seconds are the histogram bounds of the HTTP semantic conventions, with
 // more above 10 s for large layers.
 var seconds = metric.WithExplicitBucketBoundaries(0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10, 30, 60, 300, 900)
@@ -45,6 +48,7 @@ type instruments struct {
 	waitingFetches  metric.Int64UpDownCounter
 	fetchLimit      metric.Int64UpDownCounter
 	leasesLost      metric.Int64Counter
+	jobFailures     metric.Int64Counter
 }
 
 func newInstruments(m metric.Meter) (*instruments, error) {
@@ -82,6 +86,7 @@ func newInstruments(m metric.Meter) (*instruments, error) {
 		waitingFetches:  active("larder.fetches.waiting", "{fetch}", "Fetches that wait for others from the same upstream to end."),
 		fetchLimit:      active("larder.fetches.limit", "{fetch}", "The most fetches from an upstream at once."),
 		leasesLost:      counter("larder.lease.lost", "{lease}", "Fetches whose lease ran out before they were done."),
+		jobFailures:     counter("larder.job.failures", "{failure}", "Runs of a background job that failed."),
 	}
 	if err := errors.Join(errs...); err != nil {
 		return nil, fmt.Errorf("create the instruments: %w", err)
@@ -265,4 +270,35 @@ func (t *Telemetry) WatchReplicas(configs func(context.Context) (int64, error)) 
 		return fmt.Errorf("create the replica gauge: %w", err)
 	}
 	return nil
+}
+
+// WatchJob reports, at each collection, the seconds since a background job last
+// succeeded on any server.
+func (t *Telemetry) WatchJob(name string, age func(context.Context) (float64, error)) error {
+	gauge, err := t.instruments.meter.Float64ObservableGauge("larder.job.last_success.age", metric.WithUnit("s"), metric.WithDescription("Time since a background job last succeeded."))
+	attrs := metric.WithAttributes(attribute.String("job", name))
+	if err == nil {
+		_, err = t.instruments.meter.RegisterCallback(func(ctx context.Context, o metric.Observer) error {
+			ctx, cancel := context.WithTimeout(ctx, watchTimeout)
+			defer cancel()
+			done := t.StorageOperation(ctx, BackendPostgres, "measure")
+			seconds, err := age(ctx)
+			done(err)
+			if err == nil {
+				o.ObserveFloat64(gauge, seconds, attrs)
+			}
+			// Not returned, as in WatchStorage.
+			return nil
+		}, gauge)
+	}
+	if err != nil {
+		return fmt.Errorf("create the job gauge: %w", err)
+	}
+	t.instruments.jobFailures.Add(context.Background(), 0, attrs)
+	return nil
+}
+
+// JobFailed counts a run of a background job that failed.
+func (t *Telemetry) JobFailed(ctx context.Context, name string) {
+	t.instruments.jobFailures.Add(context.WithoutCancel(ctx), 1, metric.WithAttributes(attribute.String("job", name)))
 }

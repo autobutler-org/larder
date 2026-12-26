@@ -40,6 +40,11 @@ type services struct {
 	ageGate config.AgeGate
 	trusted []string
 	bucket  testenv.Bucket
+	// backups is the backup bucket, or nil for none.
+	backups *testenv.Bucket
+	// rootKeys replaces rootKey in the configuration, if it is set.
+	rootKeys []string
+	recovery string
 }
 
 func newServices(t *testing.T) services {
@@ -100,14 +105,21 @@ func (s services) config(t *testing.T, upstreams map[string]config.Upstream) con
 	if s.ageGate.Mode == "" {
 		s.ageGate = config.AgeGate{Mode: config.Observe, MinAge: week}
 	}
-	return config.Config{
+	if s.rootKeys == nil {
+		s.rootKeys = []string{s.rootKey}
+	}
+	cfg := config.Config{
 		Database:   config.Database{URLFile: database},
 		Storage:    config.Storage{Endpoint: s.bucket.Endpoint, Region: "us-east-1", Bucket: s.bucket.Name, CredentialsFile: credentials},
-		Encryption: config.Encryption{RootKeyFiles: []string{s.rootKey}},
+		Encryption: config.Encryption{RootKeyFiles: s.rootKeys, RecoveryRecipient: s.recovery},
 		AgeGate:    s.ageGate,
 		OCI:        config.OCI{Upstreams: upstreams, Trusted: s.trusted, Hosted: s.hosted, FreshFor: config.Duration(s.freshFor)},
 		Auth:       s.auth,
 	}
+	if s.backups != nil {
+		cfg.Backup = &config.Storage{Endpoint: s.backups.Endpoint, Region: "us-east-1", Bucket: s.backups.Name, CredentialsFile: credentials}
+	}
+	return cfg
 }
 
 // names lists the objects Postgres knows in a state.

@@ -18,10 +18,10 @@ import (
 func doctorCommand() command {
 	return command{
 		name:    "doctor",
-		summary: "Check the bucket, and that every running server uses this configuration.",
-		about: `Check the configuration file, the exceptions file, the database and the bucket,
-and that every running server uses exactly these two files. The exit code is 1
-if not. In the bucket doctor lists, writes, reads and deletes an object of its
+		summary: "Check the buckets, and that every running server uses this configuration.",
+		about: `Check the configuration file, the exceptions file, the database, the bucket
+and the backup bucket, and that every running server uses exactly these two
+files. The exit code is 1 if not. In each bucket doctor lists, writes, reads and deletes an object of its
 own, and names the permission that is missing.
 
 After a change to the exceptions file, send SIGHUP to each server and run larder
@@ -39,7 +39,7 @@ that finds the file invalid keeps its previous rules and logs why.`,
 				cfg, err := loadConfig(*path)
 				if err == nil {
 					// Both, so that one run shows everything there is to fix.
-					err = errors.Join(checkBucket(ctx, cfg, stdout), checkServers(ctx, cfg, limit, stdout))
+					err = errors.Join(checkBuckets(ctx, cfg, stdout), checkServers(ctx, cfg, limit, stdout))
 				}
 				if err != nil {
 					fmt.Fprintf(stderr, "larder: %v\n", err)
@@ -51,12 +51,19 @@ that finds the file invalid keeps its previous rules and logs why.`,
 	}
 }
 
-func checkBucket(ctx context.Context, cfg config.Config, stdout io.Writer) error {
-	if err := store.CheckBucket(ctx, cfg.Storage); err != nil {
-		return err
+func checkBuckets(ctx context.Context, cfg config.Config, stdout io.Writer) error {
+	check := func(section string, bucket config.Storage) error {
+		if err := store.CheckBucket(ctx, section, bucket); err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "the bucket %s can be listed, written, read and deleted from\n", bucket.Bucket)
+		return nil
 	}
-	fmt.Fprintf(stdout, "the bucket %s can be listed, written, read and deleted from\n", cfg.Storage.Bucket)
-	return nil
+	err := check("storage", cfg.Storage)
+	if cfg.Backup != nil {
+		err = errors.Join(err, check("backup", *cfg.Backup))
+	}
+	return err
 }
 
 // checkServers compares the running servers with cfg and the exceptions file

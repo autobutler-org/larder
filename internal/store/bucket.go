@@ -140,14 +140,20 @@ func (b *heldBody) Close() error {
 	return b.ReadCloser.Close()
 }
 
-func newClient(cfg config.Storage, requests *limiter, throttled func(context.Context)) (*minio.Client, error) {
+// NewClient returns a client for a bucket that makes no more than most
+// requests at once. section is where the configuration has cfg, for errors.
+func NewClient(section string, cfg config.Storage, most int) (*minio.Client, error) {
+	return newClient(section, cfg, newLimiter(most), func(context.Context) {})
+}
+
+func newClient(section string, cfg config.Storage, requests *limiter, throttled func(context.Context)) (*minio.Client, error) {
 	endpoint, err := url.Parse(cfg.Endpoint)
 	if err != nil {
-		return nil, errors.New("storage.endpoint is not a valid URL")
+		return nil, fmt.Errorf("%s.endpoint is not a valid URL", section)
 	}
 	access, secret, err := config.ReadPair(cfg.CredentialsFile)
 	if err != nil {
-		return nil, fmt.Errorf("storage.credentials_file: %w", err)
+		return nil, fmt.Errorf("%s.credentials_file: %w", section, err)
 	}
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
 	client, err := minio.New(endpoint.Host, &minio.Options{
@@ -274,8 +280,8 @@ func (s *Store) remove(ctx context.Context, name, uploadID string) (err error) {
 }
 
 // AbortAbandoned removes the multipart uploads that got no part for an hour,
-// because their server was killed or could not reach the bucket. It returns
-// how many. Any number of servers can do this at once.
+// because their server was killed or could not reach the bucket, and the objects
+// that Reencrypt replaced 8 days ago. It returns how many. Any number of servers can do this at once.
 func (s *Store) AbortAbandoned(ctx context.Context) (n int, err error) {
 	for {
 		found := false
@@ -284,7 +290,7 @@ func (s *Store) AbortAbandoned(ctx context.Context) (n int, err error) {
 		// is alive after all, cannot make the object ready in between.
 		err := pgx.BeginFunc(limited, s.pool, func(tx pgx.Tx) error {
 			q := db.New(tx)
-			row, err := q.AbandonedUpload(limited)
+			row, err := q.AbandonedObject(limited)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return nil
 			}
@@ -339,9 +345,10 @@ func (s *Store) List(ctx context.Context, prefix string) iter.Seq2[Stored, error
 }
 
 // CheckBucket does to the bucket cfg names everything larder does while it
-// runs, with an object of its own, and says which permission is missing.
-func CheckBucket(ctx context.Context, cfg config.Storage) error {
-	client, err := newClient(cfg, newLimiter(1), func(context.Context) {})
+// runs, with an object of its own, and says which permission is missing. section
+// is where the configuration has cfg.
+func CheckBucket(ctx context.Context, section string, cfg config.Storage) error {
+	client, err := NewClient(section, cfg, 1)
 	if err != nil {
 		return err
 	}
@@ -358,11 +365,11 @@ func CheckBucket(ctx context.Context, cfg config.Storage) error {
 		refused, _ := errors.AsType[minio.ErrorResponse](err)
 		switch {
 		case refused.Code == "SignatureDoesNotMatch" || refused.Code == "InvalidAccessKeyId":
-			return fmt.Errorf("the bucket %s refuses the key: %w\nCheck storage.credentials_file", cfg.Bucket, err)
+			return fmt.Errorf("the bucket %s refuses the key: %w\nCheck %s.credentials_file", cfg.Bucket, err, section)
 		case refused.StatusCode == http.StatusForbidden:
-			return fmt.Errorf("the key in storage.credentials_file may not %s the bucket %s: %w\nGive it the permission %s", what, cfg.Bucket, err, permission)
+			return fmt.Errorf("the key in %s.credentials_file may not %s the bucket %s: %w\nGive it the permission %s", section, what, cfg.Bucket, err, permission)
 		}
-		return fmt.Errorf("could not %s the bucket %s: %w\nCheck storage.endpoint, storage.region and storage.bucket", what, cfg.Bucket, err)
+		return fmt.Errorf("could not %s the bucket %s: %w\nCheck %[4]s.endpoint, %[4]s.region and %[4]s.bucket", what, cfg.Bucket, err, section)
 	}
 	if err := try("list", "s3:ListBucket", func(ctx context.Context) error {
 		for object := range client.ListObjectsIter(ctx, cfg.Bucket, minio.ListObjectsOptions{Prefix: name}) {
