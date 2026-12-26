@@ -372,7 +372,7 @@ A stored object that fails authentication is a `server_error` and an integrity f
 
 ### Label and privacy rules
 
-- Labels take values from fixed lists or the config file. Package names, versions, image names, digests, users, tokens, raw paths, redirect hosts and client addresses are never metric labels. The largest custom counter, `larder.requests`, has fewer than 30 pairs of protocol and operation × 5 cache states × 5 outcomes, or 750 series, and one more label only for `upstream_error`: the upstream's name from the config file.
+- Labels take values from fixed lists or the config file. Package names, versions, image names, digests, users, tokens, raw paths, redirect hosts and client addresses are never metric labels. The largest custom counter, `larder.requests`, has fewer than 40 pairs of protocol and operation × 5 cache states × 5 outcomes, or 1,000 series, and one more label only for `upstream_error`: the upstream's name from the config file.
 - `cache` is `hit`, `miss`, `stale`, `hosted` or `none`. The upstream's config name replaces `server.address`, because redirect targets are unbounded. The server's own `server.address` is a constant, because clients choose the Host header.
 - Names, versions and digests may appear on spans and in logs, where they are useful for tracing one failure.
 - No credentials anywhere. `Authorization`, cookies, tokens, OIDC claims beyond the matched rule and subject, and key material are never recorded. Query strings are removed from every recorded URL, since registries put signatures in them. `otelhttp` already hides some known signature parameters, which is not enough. A test sends marked secrets through every path and searches all exported telemetry for them.
