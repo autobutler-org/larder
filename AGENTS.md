@@ -45,8 +45,9 @@ Use the Makefile, not ad-hoc commands. `make help` lists the targets. Before pus
 - No mutable package-level state. The version variables are `var` only because `-ldflags -X` needs it.
 - Logs use `log/slog` with key-value pairs. Never log a credential, a token or a URL's query string.
 - The server is stateless. Nothing may live only in memory or on disk if another server would need it.
-- Cryptography comes from `filippo.io/age` and the standard library. Never print or log a key, not even the public half
-  of the root key or of a data key: whoever has one and can write to the database or bucket can forge what it protects.
+- Cryptography comes from `filippo.io/age` and the standard library. Never print or log a private key.
+  Public keys are not secrets, so a row that says who may read what, or holds a wrapped key, needs an HMAC that is
+  checked before the row is used.
 - The binary builds with `CGO_ENABLED=0`.
 - After changing `sql/queries` or a migration, run `make generate`. Never edit a merged migration; add one.
 - A new metric or label needs a row in `docs/observability.md`. Label values come from fixed lists or the

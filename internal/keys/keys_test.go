@@ -39,10 +39,6 @@ func TestGenerate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Whoever has the public half could plant a data key of their own.
-	if bytes.Contains(before, []byte("age1pq1")) {
-		t.Error("the file names the public half")
-	}
 	if err := Generate(path); err == nil || !strings.Contains(err.Error(), "exists") {
 		t.Errorf("a second key gave %v, want it refused", err)
 	}
@@ -88,7 +84,7 @@ func TestDataKeysOpenWithRootAndRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	first, second := generate(t), generate(t)
-	wrapped, err := load(t, recovery.Recipient().String(), first).NewDataKey()
+	wrapped, err := load(t, recovery.Recipient().String(), first).NewDataKey(1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,8 +99,16 @@ func TestDataKeysOpenWithRootAndRecovery(t *testing.T) {
 	if _, err := load(t, "", second).DataKey(wrapped); err == nil {
 		t.Error("another root key opened it")
 	}
+	// The recovery key's own server would have to trust what anyone can write.
+	path := filepath.Join(t.TempDir(), "recovery.key")
+	if err := os.WriteFile(path, []byte(recovery.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := load(t, "", path).DataKey(wrapped); err == nil || !strings.Contains(err.Error(), "recovery key cannot stand in") {
+		t.Errorf("a recovery key as the root key: %v", err)
+	}
 	// The stock format: the private half alone opens it, with any age tool.
-	r, err := age.Decrypt(bytes.NewReader(wrapped), recovery)
+	r, err := age.Decrypt(bytes.NewReader(wrapped.Sealed), recovery)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,15 +121,26 @@ func TestDataKeysOpenWithRootAndRecovery(t *testing.T) {
 	}
 }
 
-// Each secret is wrapped with what it is for, so a row moved to another place
-// in the database is refused.
-func TestSecretsAreBoundToTheirPurpose(t *testing.T) {
+// Each secret is signed with what it is for and its ID, so a row moved to
+// another place in the database is refused.
+func TestSecretsAreBoundToTheirPlace(t *testing.T) {
 	root := load(t, "", generate(t))
-	wrapped, err := root.wrap("something else", "x")
+	wrapped, err := root.wrap("something else", 1, "x")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := root.DataKey(wrapped); err == nil {
 		t.Error("another secret was taken for a data key")
+	}
+	good, err := root.NewDataKey(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := root.DataKey(good); err != nil {
+		t.Error(err)
+	}
+	good.ID = 2
+	if _, err := root.DataKey(good); err == nil {
+		t.Error("a data key was taken for another one")
 	}
 }

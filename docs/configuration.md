@@ -61,10 +61,11 @@ larder key generate --out /etc/larder/root.key
 ```
 
 The command never overwrites a file. **Keep a copy of the root key outside larder.** Without it, or the recovery key,
-nothing in the bucket can be read again. Do not publish the root key's public half either: with it, someone who can write
-to the database could plant a key of their own.
+nothing in the bucket can be read again.
 
-A recovery key is a second way in. Create it with `age-keygen -pq` (age 1.3 or later) on a machine that is not a larder
+A recovery key opens the same data keys by hand, as shown below. It cannot stand in for the root key: a server refuses to
+start with it, because larder signs what it stores with the root key. A command that moves everything to a new root key
+with the recovery key comes with [issue 14](https://github.com/autobutler-org/larder/issues/14). Create it with `age-keygen -pq` (age 1.3 or later) on a machine that is not a larder
 server, keep the file offline, and set `encryption.recovery_recipient` to the public key it prints. The next start of a
 server encrypts the existing data keys to it as well.
 

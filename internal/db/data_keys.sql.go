@@ -10,28 +10,30 @@ import (
 )
 
 const currentDataKey = `-- name: CurrentDataKey :one
-SELECT id, wrapped FROM data_keys ORDER BY id DESC LIMIT 1
+SELECT id, wrapped, mac FROM data_keys ORDER BY id DESC LIMIT 1
 `
 
 type CurrentDataKeyRow struct {
 	ID      int64
 	Wrapped []byte
+	Mac     []byte
 }
 
 func (q *Queries) CurrentDataKey(ctx context.Context) (CurrentDataKeyRow, error) {
 	row := q.db.QueryRow(ctx, currentDataKey)
 	var i CurrentDataKeyRow
-	err := row.Scan(&i.ID, &i.Wrapped)
+	err := row.Scan(&i.ID, &i.Wrapped, &i.Mac)
 	return i, err
 }
 
 const dataKeys = `-- name: DataKeys :many
-SELECT id, wrapped, recovery_recipient FROM data_keys ORDER BY id
+SELECT id, wrapped, mac, recovery_recipient FROM data_keys ORDER BY id
 `
 
 type DataKeysRow struct {
 	ID                int64
 	Wrapped           []byte
+	Mac               []byte
 	RecoveryRecipient string
 }
 
@@ -44,7 +46,12 @@ func (q *Queries) DataKeys(ctx context.Context) ([]DataKeysRow, error) {
 	var items []DataKeysRow
 	for rows.Next() {
 		var i DataKeysRow
-		if err := rows.Scan(&i.ID, &i.Wrapped, &i.RecoveryRecipient); err != nil {
+		if err := rows.Scan(
+			&i.ID,
+			&i.Wrapped,
+			&i.Mac,
+			&i.RecoveryRecipient,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -56,16 +63,23 @@ func (q *Queries) DataKeys(ctx context.Context) ([]DataKeysRow, error) {
 }
 
 const insertDataKey = `-- name: InsertDataKey :exec
-INSERT INTO data_keys (wrapped, recovery_recipient) VALUES ($1, $2)
+INSERT INTO data_keys (id, wrapped, mac, recovery_recipient) VALUES ($1, $2, $3, $4)
 `
 
 type InsertDataKeyParams struct {
+	ID                int64
 	Wrapped           []byte
+	Mac               []byte
 	RecoveryRecipient string
 }
 
 func (q *Queries) InsertDataKey(ctx context.Context, arg InsertDataKeyParams) error {
-	_, err := q.db.Exec(ctx, insertDataKey, arg.Wrapped, arg.RecoveryRecipient)
+	_, err := q.db.Exec(ctx, insertDataKey,
+		arg.ID,
+		arg.Wrapped,
+		arg.Mac,
+		arg.RecoveryRecipient,
+	)
 	return err
 }
 
@@ -80,16 +94,22 @@ func (q *Queries) LockDataKeys(ctx context.Context) error {
 }
 
 const rewrapDataKey = `-- name: RewrapDataKey :exec
-UPDATE data_keys SET wrapped = $2, recovery_recipient = $3 WHERE id = $1
+UPDATE data_keys SET wrapped = $2, mac = $3, recovery_recipient = $4 WHERE id = $1
 `
 
 type RewrapDataKeyParams struct {
 	ID                int64
 	Wrapped           []byte
+	Mac               []byte
 	RecoveryRecipient string
 }
 
 func (q *Queries) RewrapDataKey(ctx context.Context, arg RewrapDataKeyParams) error {
-	_, err := q.db.Exec(ctx, rewrapDataKey, arg.ID, arg.Wrapped, arg.RecoveryRecipient)
+	_, err := q.db.Exec(ctx, rewrapDataKey,
+		arg.ID,
+		arg.Wrapped,
+		arg.Mac,
+		arg.RecoveryRecipient,
+	)
 	return err
 }

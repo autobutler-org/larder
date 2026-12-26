@@ -3,19 +3,26 @@
 // Secrets in the database, such as the data keys objects are encrypted to, are
 // age files encrypted to it, and optionally to an offline recovery key.
 //
-// The public half of the root key is a secret as well: someone who can write
-// to the database and has it could plant a data key they know. Nothing here
-// prints or stores it.
+// Anyone can encrypt to a public key, so each wrapped secret also carries an
+// HMAC under a key derived from the root key's private half, and is refused
+// without a valid one. Data keys sign the rows of what they encrypt likewise.
 //
-// The package has no cryptography of its own, and does not touch the database.
+// The package puts together age, HKDF and HMAC and has no cryptography of its
+// own. It does not touch the database.
 package keys
 
 import (
 	"bytes"
+	"crypto/hkdf"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"slices"
+	"strconv"
 	"strings"
 
 	"filippo.io/age"
@@ -24,6 +31,10 @@ import (
 const (
 	keyFileComment = "# larder root key. Keep a copy outside larder: without it, nothing larder stored can be read.\n"
 	dataKeyPurpose = "larder data key"
+
+	// What a derived key signs.
+	signsWrapped = "larder wrapped secrets v1"
+	signsRows    = "larder object rows v1"
 )
 
 // Generate writes a new root key to path. It never overwrites a file.
@@ -49,6 +60,8 @@ func Generate(path string) (err error) {
 // Root is a loaded root key.
 type Root struct {
 	identities []age.Identity
+	// signers has the derived key of each identity. The first one signs.
+	signers    [][]byte
 	recipients []age.Recipient
 }
 
@@ -62,7 +75,11 @@ func Load(files []string, recovery string) (*Root, error) {
 		if err != nil {
 			return nil, fmt.Errorf("encryption.root_key_files: %w\nIf there is no root key yet, create one with: larder key generate --out %s", err, path)
 		}
-		root.identities = append(root.identities, key)
+		signer, err := derive(key, signsWrapped)
+		if err != nil {
+			return nil, err
+		}
+		root.identities, root.signers = append(root.identities, key), append(root.signers, signer)
 		if len(root.recipients) == 0 {
 			root.recipients = append(root.recipients, key.Recipient())
 		}
@@ -91,17 +108,59 @@ func readKey(path string) (*age.HybridIdentity, error) {
 	return nil, fmt.Errorf("%s must hold one post-quantum age key, which starts with AGE-SECRET-KEY-PQ-1", path)
 }
 
-// NewDataKey returns a new data key, wrapped for storage.
-func (r *Root) NewDataKey() (wrapped []byte, err error) {
+// derive returns the key for one use that only the holder of key's private half
+// can compute.
+func derive(key *age.HybridIdentity, use string) ([]byte, error) {
+	derived, err := hkdf.Key(sha256.New, []byte(key.String()), nil, use, sha256.Size)
+	if err != nil {
+		return nil, fmt.Errorf("derive a key: %w", err)
+	}
+	return derived, nil
+}
+
+// sign returns the HMAC of fields. Each goes with its length, so no two lists
+// give the same bytes.
+func sign(key []byte, fields ...string) []byte {
+	h := hmac.New(sha256.New, key)
+	for _, field := range fields {
+		_ = binary.Write(h, binary.BigEndian, uint64(len(field)))
+		_, _ = io.WriteString(h, field)
+	}
+	return h.Sum(nil)
+}
+
+// Wrapped is a secret as it is stored: an age file, and an HMAC of it, its
+// purpose and its ID.
+type Wrapped struct {
+	ID          int64
+	Sealed, MAC []byte
+}
+
+// DataKey encrypts objects and signs what the database says about them.
+type DataKey struct {
+	*age.HybridIdentity
+	signer []byte
+}
+
+// Sign returns an HMAC of fields, the first of which should say what they are.
+func (k *DataKey) Sign(fields ...string) []byte { return sign(k.signer, fields...) }
+
+// Signed reports whether mac is k's HMAC of fields.
+func (k *DataKey) Signed(mac []byte, fields ...string) bool {
+	return hmac.Equal(mac, sign(k.signer, fields...))
+}
+
+// NewDataKey returns a new data key to store under id.
+func (r *Root) NewDataKey(id int64) (Wrapped, error) {
 	key, err := age.GenerateHybridIdentity()
 	if err != nil {
-		return nil, fmt.Errorf("generate a data key: %w", err)
+		return Wrapped{}, fmt.Errorf("generate a data key: %w", err)
 	}
-	return r.wrap(dataKeyPurpose, key.String())
+	return r.wrap(dataKeyPurpose, id, key.String())
 }
 
 // DataKey opens a wrapped data key.
-func (r *Root) DataKey(wrapped []byte) (*age.HybridIdentity, error) {
+func (r *Root) DataKey(wrapped Wrapped) (*DataKey, error) {
 	text, err := r.unwrap(dataKeyPurpose, wrapped)
 	if err != nil {
 		return nil, err
@@ -110,21 +169,26 @@ func (r *Root) DataKey(wrapped []byte) (*age.HybridIdentity, error) {
 	if err != nil {
 		return nil, errors.New("a data key is not a post-quantum age key")
 	}
-	return key, nil
-}
-
-// Rewrap wraps a data key again, to the recipients of today.
-func (r *Root) Rewrap(wrapped []byte) ([]byte, error) {
-	key, err := r.DataKey(wrapped)
+	signer, err := derive(key, signsRows)
 	if err != nil {
 		return nil, err
 	}
-	return r.wrap(dataKeyPurpose, key.String())
+	return &DataKey{key, signer}, nil
 }
 
-// wrap encrypts one line of text. The purpose goes first as a comment, which
-// the age tool skips, so an unwrapped data key works as an identity file.
-func (r *Root) wrap(purpose, text string) ([]byte, error) {
+// Rewrap wraps a data key again, to the recipients of today.
+func (r *Root) Rewrap(wrapped Wrapped) (Wrapped, error) {
+	key, err := r.DataKey(wrapped)
+	if err != nil {
+		return Wrapped{}, err
+	}
+	return r.wrap(dataKeyPurpose, wrapped.ID, key.String())
+}
+
+// wrap encrypts one line of text and signs the result. The purpose goes first
+// as a comment, which the age tool skips, so an unwrapped data key works as an
+// identity file.
+func (r *Root) wrap(purpose string, id int64, text string) (Wrapped, error) {
 	var out bytes.Buffer
 	w, err := age.Encrypt(&out, r.recipients...)
 	if err == nil {
@@ -134,13 +198,24 @@ func (r *Root) wrap(purpose, text string) ([]byte, error) {
 		err = w.Close()
 	}
 	if err != nil {
-		return nil, fmt.Errorf("wrap the %s: %w", purpose, err)
+		return Wrapped{}, fmt.Errorf("wrap the %s: %w", purpose, err)
 	}
-	return out.Bytes(), nil
+	return Wrapped{id, out.Bytes(), signWrapped(r.signers[0], purpose, id, out.Bytes())}, nil
 }
 
-func (r *Root) unwrap(purpose string, wrapped []byte) (string, error) {
-	plain, err := age.Decrypt(bytes.NewReader(wrapped), r.identities...)
+func signWrapped(key []byte, purpose string, id int64, sealed []byte) []byte {
+	return sign(key, purpose, strconv.FormatInt(id, 10), string(sealed))
+}
+
+func (r *Root) unwrap(purpose string, wrapped Wrapped) (string, error) {
+	// Before decrypting, so a secret someone else encrypted is never used.
+	if !slices.ContainsFunc(r.signers, func(key []byte) bool {
+		return hmac.Equal(wrapped.MAC, signWrapped(key, purpose, wrapped.ID, wrapped.Sealed))
+	}) {
+		return "", fmt.Errorf("the %s in the database was not written with this root key. A recovery key cannot stand in for the root key here: "+
+			"it opens the secrets by hand, with the age tool", purpose)
+	}
+	plain, err := age.Decrypt(bytes.NewReader(wrapped.Sealed), r.identities...)
 	if err != nil {
 		return "", fmt.Errorf("the root key does not open the %s in the database: %w", purpose, err)
 	}
@@ -148,9 +223,5 @@ func (r *Root) unwrap(purpose string, wrapped []byte) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("the %s in the database is damaged: %w", purpose, err)
 	}
-	text, ok := strings.CutPrefix(string(raw), "# "+purpose+"\n")
-	if !ok {
-		return "", fmt.Errorf("a secret in the database is not a %s, though it is stored as one", purpose)
-	}
-	return strings.TrimSpace(text), nil
+	return strings.TrimSpace(strings.TrimPrefix(string(raw), "# "+purpose+"\n")), nil
 }

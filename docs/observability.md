@@ -27,7 +27,7 @@ down never delays a request; larder drops data and logs a warning. JSON logs go 
 | `larder.storage.operation.duration` | histogram | `backend`, `operation`, `result` | Latency: `backend` is `postgres` (`find`, `begin`, `finish`, `forget`, `measure`) or `bucket` (`open`, `write`, `delete`). `write` includes waiting for the upstream. `result` is `ok`, `error` or `canceled`, in seconds |
 | `larder.requests` | counter | `protocol`, `operation`, `cache`, `outcome` | Traffic and errors: registry requests by how they ended |
 | `larder.transfer` | counter | `protocol`, `direction` | Traffic: bytes `to_client` and `from_upstream` |
-| `larder.integrity.failures` | counter | `source` | Errors: content from `upstream` that did not match its digest, or an object from `storage` that is not what larder encrypted |
+| `larder.integrity.failures` | counter | `source` | Errors: content from `upstream` that did not match its digest, or an object from `storage` or its database row that is not what larder wrote |
 | `http.server.active_requests` | updowncounter | `http.request.method`, `url.scheme` | Saturation: requests in progress |
 | `larder.fetches.active` | updowncounter | `upstream` | Saturation: fetches in progress |
 | `larder.storage.usage` | gauge | `kind` | Saturation: bytes of `cache` objects in the bucket. Every server reports the same number, so take the maximum and never the sum |

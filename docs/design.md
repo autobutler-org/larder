@@ -225,11 +225,11 @@ root key        an age post-quantum identity, in a file outside the data
 - `larder key generate` writes the root key with mode 0600. Larder never creates one silently.
 - **The first data key** is created by the first server that starts, under a lock. Every server checks at startup that its root key opens all data keys. If the configured recovery key is not the one they are encrypted to, it encrypts them again.
 - **Never cached.** A wrapped data key is read in the same query as the object it opens and unwrapped for that request, so rotation and removal take effect at once.
-- **Public halves are secret too.** Encrypting to a public key does not prove who did it. Someone who can write to the database and knows the root key's public half could plant a data key, and someone who can write to both stores and knows a data key's public half could plant an object. Larder never prints or stores either one in the clear.
-- **Purpose.** Each secret wrapped to the root key starts with a line that says what it is for, so one cannot be stored in another's place.
+- **Signed, not only encrypted.** Anyone can encrypt to a public key, so a wrapped key counts only with a valid HMAC over its purpose, its ID and its bytes. The HMAC key is derived from the root key's private half with HKDF. It is checked before anything is decrypted.
+- **Rows are signed too.** Each object's row (name, digest, size, header hash) and each repository's row (repository, kind, digest, object, media type) carries an HMAC under a key derived from the object's data key. Changing the root key therefore does not touch them.
 - **Rotate the root key:** decrypt the data keys, encrypt them to the new root key, and commit in one transaction. No object changes. Take a new backup, then destroy the old key and the old backups.
 - **Rotate the data key:** new objects use a new key. Old objects stay readable under theirs. After a suspected leak, purge the cache and re-encrypt hosted objects. Changing only the root key does not help someone who already copied a data key.
-- The recovery key is why public-key wrapping is useful at all. The server can encrypt to it and cannot read its private half.
+- The recovery key is why public-key wrapping is useful at all. The server can encrypt to it and cannot read its private half. It cannot be used as the root key, whose signature it cannot make. Moving to a new root key with it takes an explicit offline command, which [issue 14](https://github.com/autobutler-org/larder/issues/14) adds.
 
 ### Object format
 
@@ -258,7 +258,7 @@ An object is a standard age v1 file with one `mlkem768x25519` recipient. The pay
 | --- | --- |
 | Bucket copied, now or stored for later quantum decryption | Yes for artifact contents |
 | Someone alters, truncates or swaps stored objects | Detected. They can still delete them |
-| Someone alters the database | They can point a digest at another stored object, or delete rows. They cannot plant contents of their own. Clients that pull by digest notice |
+| Someone alters the database | They can delete rows, or put back rows larder wrote before. They cannot give a repository another one's contents, or plant keys or contents of their own |
 | Database or its backup copied | Data keys stay wrapped. Package names, digests and access rules are exposed |
 | Bucket listing read | Sizes, counts and times are exposed. Sizes can identify some public images |
 | Recorded network traffic | Yes when the client negotiated the hybrid exchange |

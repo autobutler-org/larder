@@ -24,6 +24,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"sync"
 	"time"
 
@@ -150,25 +151,25 @@ func prepareDataKeys(ctx context.Context, pool *pgxpool.Pool, root *keys.Root, r
 			return err
 		}
 		for _, key := range stored {
-			wrapped, err := root.Rewrap(key.Wrapped)
+			wrapped, err := root.Rewrap(keys.Wrapped{ID: key.ID, Sealed: key.Wrapped, MAC: key.Mac})
 			if err != nil {
 				return fmt.Errorf("data key %d: %w\nCheck that encryption.root_key_files names the root key this database was created with", key.ID, err)
 			}
 			if key.RecoveryRecipient == recovery {
 				continue
 			}
-			if err := q.RewrapDataKey(ctx, db.RewrapDataKeyParams{ID: key.ID, Wrapped: wrapped, RecoveryRecipient: recovery}); err != nil {
+			if err := q.RewrapDataKey(ctx, db.RewrapDataKeyParams{ID: key.ID, Wrapped: wrapped.Sealed, Mac: wrapped.MAC, RecoveryRecipient: recovery}); err != nil {
 				return err
 			}
 		}
 		if len(stored) > 0 {
 			return nil
 		}
-		wrapped, err := root.NewDataKey()
+		wrapped, err := root.NewDataKey(1)
 		if err != nil {
 			return err
 		}
-		return q.InsertDataKey(ctx, db.InsertDataKeyParams{Wrapped: wrapped, RecoveryRecipient: recovery})
+		return q.InsertDataKey(ctx, db.InsertDataKeyParams{ID: wrapped.ID, Wrapped: wrapped.Sealed, Mac: wrapped.MAC, RecoveryRecipient: recovery})
 	})
 	if err != nil {
 		return fmt.Errorf("prepare the data keys: %w", err)
@@ -269,9 +270,13 @@ func (s *Store) Get(ctx context.Context, key Key) (*Content, error) {
 		return nil, err
 	}
 
-	dataKey, err := s.root.DataKey(row.Wrapped)
+	dataKey, err := s.root.DataKey(keys.Wrapped{ID: row.KeyID, Sealed: row.Wrapped, MAC: row.KeyMac})
 	if err != nil {
 		return nil, err
+	}
+	if !dataKey.Signed(row.ObjectMac, objectFields(row.Name, key.Digest, row.Size, row.HeaderSha256)...) ||
+		!dataKey.Signed(row.Mac, contentFields(key, row.Name, row.MediaType)...) {
+		return nil, s.forged(ctx, key)
 	}
 
 	opening, cancel := context.WithTimeout(ctx, opTimeout)
@@ -333,7 +338,7 @@ func (s *Store) Save(ctx context.Context, key Key, mediaType string, size int64,
 	ctx = context.WithoutCancel(ctx)
 	hash := sha256.New()
 	src := &source{r: io.TeeReader(r, hash)}
-	sealed, sealedSize, header, err := s.sealCurrent(src, size, current.Wrapped)
+	sealed, sealedSize, header, dataKey, err := s.sealCurrent(src, size, current)
 	if err != nil {
 		s.discard(ctx, name)
 		if src.err != nil {
@@ -363,21 +368,32 @@ func (s *Store) Save(ctx context.Context, key Key, mediaType string, size int64,
 	}
 
 	var kept string
+	forged := false
 	err = s.query(ctx, "finish", func(ctx context.Context, _ *db.Queries) error {
 		// Read committed, so what follows the lock sees what its last holder did.
-		return pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) (err error) {
+		return pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
 			q := db.New(tx)
 			if err := q.LockDigest(ctx, key.Digest); err != nil {
 				return err
 			}
-			if err := q.FinishObject(ctx, db.FinishObjectParams{Name: name, Size: src.n, HeaderSha256: header[:]}); err != nil {
+			if err := q.FinishObject(ctx, db.FinishObjectParams{Name: name, Size: src.n, HeaderSha256: header[:], Mac: dataKey.Sign(objectFields(name, key.Digest, src.n, header[:])...)}); err != nil {
 				return err
 			}
-			if kept, err = q.ReadyObject(ctx, key.Digest); err != nil {
+			ready, err := q.ReadyObject(ctx, key.Digest)
+			if err != nil {
 				return err
+			}
+			kept = ready.Name
+			// It may be one that was there before, and then larder vouches for
+			// it only if it is what larder stored for this digest.
+			signer, err := s.root.DataKey(keys.Wrapped{ID: ready.KeyID, Sealed: ready.Wrapped, MAC: ready.KeyMac})
+			if err != nil || !signer.Signed(ready.Mac, objectFields(kept, key.Digest, ready.Size, ready.HeaderSha256)...) {
+				forged = true
+				return nil
 			}
 			return q.UpsertContent(ctx, db.UpsertContentParams{
 				Upstream: key.Upstream, Repository: key.Repository, Kind: key.Kind, Digest: key.Digest, Object: kept, MediaType: mediaType,
+				Mac: signer.Sign(contentFields(key, kept, mediaType)...),
 			})
 		})
 	})
@@ -393,16 +409,37 @@ func (s *Store) Save(ctx context.Context, key Key, mediaType string, size int64,
 		// Another server, or another repository, stored the same bytes first.
 		s.discard(ctx, name)
 	}
+	if forged {
+		return s.forged(ctx, key)
+	}
 	return nil
 }
 
+// objectFields is what an object's row says, for its signature.
+func objectFields(name, digest string, size int64, header []byte) []string {
+	return []string{"object", name, digest, strconv.FormatInt(size, 10), string(header)}
+}
+
+// contentFields is what the row of a repository's content says.
+func contentFields(key Key, object, mediaType string) []string {
+	return []string{"content", key.Upstream, key.Repository, key.Kind, key.Digest, object, mediaType}
+}
+
+// forged counts and reports rows that larder did not write.
+func (s *Store) forged(ctx context.Context, key Key) error {
+	s.tel.IntegrityFailure(ctx, telemetry.SourceStorage)
+	return fmt.Errorf("%w: the database rows of %s in %s/%s were changed by something else than larder; find out how, then delete the row of that digest in objects",
+		ErrDamaged, key.Digest, key.Upstream, key.Repository)
+}
+
 // sealCurrent encrypts src to a data key as it is stored.
-func (s *Store) sealCurrent(src io.Reader, size int64, wrapped []byte) (io.Reader, int64, [sha256.Size]byte, error) {
-	key, err := s.root.DataKey(wrapped)
+func (s *Store) sealCurrent(src io.Reader, size int64, current db.CurrentDataKeyRow) (io.Reader, int64, [sha256.Size]byte, *keys.DataKey, error) {
+	key, err := s.root.DataKey(keys.Wrapped{ID: current.ID, Sealed: current.Wrapped, MAC: current.Mac})
 	if err != nil {
-		return nil, 0, [sha256.Size]byte{}, err
+		return nil, 0, [sha256.Size]byte{}, nil, err
 	}
-	return seal(src, size, key.Recipient())
+	sealed, sealedSize, header, err := seal(src, size, key.Recipient())
+	return sealed, sealedSize, header, key, err
 }
 
 // discard removes an object that never became ready. The row goes last, so it

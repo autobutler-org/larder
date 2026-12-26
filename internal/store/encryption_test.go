@@ -14,7 +14,6 @@ import (
 	"testing/iotest"
 
 	"filippo.io/age"
-	"github.com/autobutler-org/larder/internal/keys"
 	"github.com/minio/minio-go/v7"
 )
 
@@ -167,13 +166,15 @@ func TestRootKeyMustOpenTheDataKeys(t *testing.T) {
 	if err := s.pool.QueryRow(t.Context(), "SELECT count(*) OVER (), wrapped FROM data_keys").Scan(&count, &wrapped); err != nil || count != 1 {
 		t.Fatalf("%d data keys, %v; want 1", count, err)
 	}
-	path := write(t, recovery.String()+"\n")
-	offline, err := keys.Load([]string{path}, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := offline.DataKey(wrapped); err != nil {
+	if _, err := age.Decrypt(bytes.NewReader(wrapped), recovery); err != nil {
 		t.Errorf("the recovery key does not open the data key: %v", err)
+	}
+	// It is for opening things by hand, until there is a command to move to a
+	// new root key with it.
+	alone := cfg
+	alone.Encryption.RootKeyFiles = []string{write(t, recovery.String()+"\n")}
+	if _, err := open(t, alone); err == nil || !strings.Contains(err.Error(), "recovery key cannot stand in") {
+		t.Errorf("a recovery key as the root key gave %v, want it refused", err)
 	}
 	if opened, err := s.Get(t.Context(), key); err != nil {
 		t.Errorf("after the data key was wrapped again: %v", err)
