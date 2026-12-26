@@ -353,6 +353,9 @@ func TestWatchSurvivesAFailingUpstream(t *testing.T) {
 	if age, want := c.sum("larder.job.last_success.age", "job", "tag_watch"), (7*day + time.Minute).Seconds(); age < want-60 || age > want+60 {
 		t.Errorf("the last success was %v seconds ago, want about %v", age, want)
 	}
+	if n := c.sum("larder.job.failures", "job", "tag_watch"); n < 1 {
+		t.Errorf("the failed watch was counted %v times", n)
+	}
 	if n := c.sum("http.client.request.duration", "job", "tag_watch", "upstream", "a.io", "error.type", "502"); n < 2 {
 		t.Errorf("%v failed requests of the watch were measured, want 2 or more", n)
 	}

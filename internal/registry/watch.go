@@ -46,6 +46,7 @@ func (r *Registry) StartWatch() {
 				return
 			case <-ticker.C:
 				if err := r.WatchRound(r.closing); err != nil && r.closing.Err() == nil {
+					r.tel.JobFailed(r.closing, telemetry.JobTagWatch)
 					r.tel.Logger().WarnContext(r.closing, "the tag watch tries again shortly", "err", telemetry.Scrub(err.Error()))
 				}
 			}
@@ -100,6 +101,7 @@ func (r *Registry) watch(ctx context.Context, lease *store.Lease) error {
 		return err
 	}
 	if err != nil {
+		r.tel.JobFailed(job, telemetry.JobTagWatch)
 		r.tel.Logger().WarnContext(job, "a repository could not be watched, so its new tags are found later; larder tries again in an hour", "name", name, "err", telemetry.Scrub(err.Error()))
 	}
 	return lease.Watched(ctx, err == nil)

@@ -52,6 +52,7 @@ func (r *Reader) Run(ctx context.Context) {
 	for {
 		wait := Interval
 		if err := r.Read(ctx); err != nil && ctx.Err() == nil {
+			r.tel.JobFailed(ctx, "go_index")
 			if limit, ok := errors.AsType[*upstream.LimitedError](err); ok {
 				wait = max(wait, limit.Wait)
 			}

@@ -73,7 +73,8 @@ func hostedTagFields(repository, tag, digest string) []string {
 }
 
 // checkReady makes sure that a digest's ready object, if there is one, is in
-// the bucket. A push is about to rely on it and to drop its own copy.
+// the bucket. A push or a fetch is about to rely on it and to drop its own copy.
+// After a restore, rows name cached objects that the bucket may not have.
 func (s *Store) checkReady(ctx context.Context, digest string) error {
 	var name string
 	err := s.query(ctx, "find", func(ctx context.Context, q *db.Queries) error {
@@ -113,6 +114,10 @@ func (s *Store) Mount(ctx context.Context, from, to, digest string) error {
 	target.Repository = to
 	forged := false
 	err := s.tx(ctx, "mount", func(ctx context.Context, q *db.Queries) error {
+		// Or the object could be replaced before the new row names it.
+		if err := q.LockDigest(ctx, digest); err != nil {
+			return err
+		}
 		row, err := q.FindContent(ctx, db.FindContentParams{Upstream: source.Upstream, Repository: source.Repository, Kind: source.Kind, Digest: source.Digest})
 		if err != nil {
 			return notFound(err)

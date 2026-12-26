@@ -37,10 +37,16 @@ type runner func(ctx context.Context, stdout, stderr io.Writer) int
 // commands is the command table, in the order help lists it.
 func commands() []command {
 	return []command{
+		backupCommand(),
+		cleanupAllowCommand(),
 		configCheckCommand(),
 		doctorCommand(),
 		keyGenerateCommand(),
+		keyReencryptCommand(),
+		keyRotateDataCommand(),
+		keyRotateRootCommand(),
 		migrateCommand(),
+		restoreCommand(),
 		serveCommand(),
 		tokenCreateCommand(),
 		tokenListCommand(),
@@ -218,7 +224,7 @@ func groupUsage(table []command, group string) string {
 	b.WriteString("Commands:\n")
 	for _, c := range table {
 		if group == "" || strings.HasPrefix(c.name, group+" ") {
-			fmt.Fprintf(&b, "  %-14s %s\n", c.name, c.summary)
+			fmt.Fprintf(&b, "  %-16s %s\n", c.name, c.summary)
 		}
 	}
 	fmt.Fprintf(&b, "\nRun '%s' for a command's usage.\n", help)
@@ -256,7 +262,7 @@ func (c command) usage() string {
 	fs.VisitAll(func(f *flag.Flag) {
 		arg, text := flag.UnquoteUsage(f)
 		fmt.Fprintf(&flags, "  --%s %s\n      %s", f.Name, strings.ToUpper(arg), text)
-		if f.DefValue != "" {
+		if f.DefValue != "" && f.DefValue != "false" {
 			fmt.Fprintf(&flags, " (default %s)", f.DefValue)
 		}
 		flags.WriteByte('\n')

@@ -26,5 +26,6 @@ docker pull localhost:8080/docker.io/library/alpine:3.22
 ```
 
 [docs/configuration.md](docs/configuration.md) has an example configuration, and
-[docs/observability.md](docs/observability.md) covers metrics, traces and logs. [CONTRIBUTING.md](CONTRIBUTING.md) says
+[docs/observability.md](docs/observability.md) covers metrics, traces and logs. [docs/recovery.md](docs/recovery.md) is for
+backups, lost databases and changing keys. [CONTRIBUTING.md](CONTRIBUTING.md) says
 how to work on it.

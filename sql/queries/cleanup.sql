@@ -9,7 +9,8 @@ UPDATE jobs SET until = clock_timestamp() + make_interval(secs => sqlc.arg(secon
 WHERE name = $1;
 
 -- name: JobAges :many
-SELECT name, extract(epoch FROM clock_timestamp() - succeeded_at)::float8 AS seconds FROM jobs ORDER BY name;
+-- Without the backup, which only servers with a backup bucket report.
+SELECT name, extract(epoch FROM clock_timestamp() - succeeded_at)::float8 AS seconds FROM jobs WHERE name <> 'backup' ORDER BY name;
 
 -- name: AbandonedWrite :one
 -- Locks the row, so its writer can no longer finish, and skips one that another
@@ -108,7 +109,7 @@ INSERT INTO bucket_turns (name) VALUES ($1);
 DELETE FROM bucket_turns WHERE created_at < now() - interval '1 hour';
 
 -- name: HoldUnknown :exec
-UPDATE jobs SET hold_until = now() + interval '8 days' WHERE name = 'sweep';
+UPDATE jobs SET hold_until = greatest(hold_until, now() + interval '8 days') WHERE name = 'sweep';
 
 -- name: NoticeUnknown :exec
 -- An object's row is there before the object, so one without a row has lost it.

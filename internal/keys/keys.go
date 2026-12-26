@@ -19,8 +19,10 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"slices"
@@ -43,6 +45,7 @@ const (
 	// What a derived key signs.
 	signsWrapped = "larder wrapped secrets v1"
 	signsRows    = "larder object rows v1"
+	signsBackup  = "larder snapshots v1"
 )
 
 // Generate writes a new root key to path. It never overwrites a file.
@@ -73,6 +76,11 @@ type Root struct {
 	recipients []age.Recipient
 	// recovery is the recovery key among the recipients, or empty.
 	recovery string
+	// names and snapshots have one entry for each root key as well.
+	names     []string
+	snapshots [][]byte
+	// unsigned accepts secrets that no root key here signed.
+	unsigned bool
 }
 
 // Load reads the root keys in files. All of them open secrets, and the first
@@ -85,10 +93,13 @@ func Load(files []string, recovery string) (*Root, error) {
 		if err != nil {
 			return nil, fmt.Errorf("encryption.root_key_files: %w\nIf there is no root key yet, create one with: larder key generate --out %s", err, path)
 		}
-		signer, err := derive(key, signsWrapped)
-		if err != nil {
+		signer, err1 := derive(key, signsWrapped)
+		snapshot, err2 := derive(key, signsBackup)
+		if err := errors.Join(err1, err2); err != nil {
 			return nil, err
 		}
+		name := sha256.Sum256([]byte(key.Recipient().String()))
+		root.names, root.snapshots = append(root.names, hex.EncodeToString(name[:])), append(root.snapshots, snapshot)
 		root.identities, root.signers = append(root.identities, key), append(root.signers, signer)
 		if len(root.recipients) == 0 {
 			root.recipients = append(root.recipients, key.Recipient())
@@ -102,6 +113,57 @@ func Load(files []string, recovery string) (*Root, error) {
 		root.recipients = append(root.recipients, recipient)
 	}
 	return root, nil
+}
+
+// WithRecovery returns a copy of r that also opens what is encrypted to the
+// recovery key in the file at path. That key cannot check who wrote a secret,
+// so the copy takes every secret it can open for larder's. Use it only for the
+// commands an operator runs because the root key is lost.
+func (r *Root) WithRecovery(path string) (*Root, error) {
+	key, err := readKey(path)
+	if err != nil {
+		return nil, fmt.Errorf("the recovery key: %w", err)
+	}
+	with := *r
+	with.identities, with.unsigned = append(slices.Clone(r.identities), key), true
+	return &with, nil
+}
+
+// Names identifies the root keys by a hash of their public halves, in order.
+// They are not secret.
+func (r *Root) Names() []string { return r.names }
+
+// Seal returns a writer that encrypts to the first root key and to the recovery
+// key. The caller closes it.
+func (r *Root) Seal(w io.Writer) (io.WriteCloser, error) { return age.Encrypt(w, r.recipients...) }
+
+// Unseal decrypts what Seal wrote. Its end is checked only by reading up to it.
+func (r *Root) Unseal(sealed io.Reader) (io.Reader, error) {
+	plain, err := age.Decrypt(sealed, r.identities...)
+	if err != nil {
+		return nil, fmt.Errorf("no key given opens it: %w", err)
+	}
+	return plain, nil
+}
+
+// SnapshotMAC returns an HMAC for the contents of a snapshot, under the first
+// root key.
+func (r *Root) SnapshotMAC() hash.Hash { return hmac.New(sha256.New, r.snapshots[0]) }
+
+// SnapshotCheck returns a writer for the contents of a snapshot, and a function
+// that says whether mac is the HMAC of them under any root key. Anyone can
+// encrypt to a public key, so nothing else shows that larder wrote it. With
+// WithRecovery it is always true.
+func (r *Root) SnapshotCheck() (io.Writer, func(mac []byte) bool) {
+	var writers []io.Writer
+	var sums []hash.Hash
+	for _, key := range r.snapshots {
+		h := hmac.New(sha256.New, key)
+		writers, sums = append(writers, h), append(sums, h)
+	}
+	return io.MultiWriter(writers...), func(mac []byte) bool {
+		return r.unsigned || slices.ContainsFunc(sums, func(h hash.Hash) bool { return hmac.Equal(mac, h.Sum(nil)) })
+	}
 }
 
 func readKey(path string) (*age.HybridIdentity, error) {
@@ -186,23 +248,22 @@ func (r *Root) DataKey(wrapped Wrapped) (*DataKey, error) {
 	return &DataKey{key, signer}, nil
 }
 
-// Rewrap checks that r opens a data key, and wraps it again if it is not
-// encrypted to today's recovery key, or to one that is no longer set. changed
-// says whether it did.
-func (r *Root) Rewrap(wrapped Wrapped) (_ Wrapped, changed bool, err error) {
+// Rewrap wraps a data key again, to the recipients of today. stale reports
+// whether the recovery key it was encrypted to, if any, is not today's.
+func (r *Root) Rewrap(wrapped Wrapped) (_ Wrapped, stale bool, err error) {
 	if _, err := r.DataKey(wrapped); err != nil {
 		return Wrapped{}, false, err
 	}
 	return r.rewrap(dataKeyPurpose, wrapped)
 }
 
-func (r *Root) rewrap(purpose string, wrapped Wrapped) (_ Wrapped, changed bool, err error) {
+func (r *Root) rewrap(purpose string, wrapped Wrapped) (_ Wrapped, stale bool, err error) {
 	text, recovery, err := r.unwrap(purpose, wrapped)
-	if err != nil || recovery == r.recovery {
-		return wrapped, false, err
+	if err != nil {
+		return Wrapped{}, false, err
 	}
 	again, err := r.wrap(purpose, wrapped.ID, text)
-	return again, true, err
+	return again, recovery != r.recovery, err
 }
 
 // NewTokenKey returns a new key that signs tokens, to store under id.
@@ -228,7 +289,7 @@ func (r *Root) TokenKey(wrapped Wrapped) ([]byte, error) {
 }
 
 // RewrapTokenKey is Rewrap for a token key.
-func (r *Root) RewrapTokenKey(wrapped Wrapped) (_ Wrapped, changed bool, err error) {
+func (r *Root) RewrapTokenKey(wrapped Wrapped) (_ Wrapped, stale bool, err error) {
 	if _, err := r.TokenKey(wrapped); err != nil {
 		return Wrapped{}, false, err
 	}
@@ -265,11 +326,11 @@ func signWrapped(key []byte, purpose string, id int64, sealed []byte) []byte {
 // unwrap returns what wrap was given, and the recovery key it encrypted it to.
 func (r *Root) unwrap(purpose string, wrapped Wrapped) (text, recovery string, err error) {
 	// Before decrypting, so a secret someone else encrypted is never used.
-	if !slices.ContainsFunc(r.signers, func(key []byte) bool {
+	if !r.unsigned && !slices.ContainsFunc(r.signers, func(key []byte) bool {
 		return hmac.Equal(wrapped.MAC, signWrapped(key, purpose, wrapped.ID, wrapped.Sealed))
 	}) {
 		return "", "", fmt.Errorf("the %s in the database was not written with this root key. A recovery key cannot stand in for the root key here: "+
-			"it opens the secrets by hand, with the age tool", purpose)
+			"move to a new root key with larder key rotate-root --recovery-key", purpose)
 	}
 	plain, err := age.Decrypt(bytes.NewReader(wrapped.Sealed), r.identities...)
 	if err != nil {

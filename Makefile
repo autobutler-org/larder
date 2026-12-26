@@ -117,6 +117,11 @@ test/conformance: ## Run the OCI distribution conformance suite against larder (
 		$(GO) -C "$$dir" test -c -o "$(CURDIR)/build/conformance.test" .
 	LARDER_TEST_CONFORMANCE='$(CURDIR)/build/conformance.test' LARDER_TEST_DATABASE_URL='$(TEST_DATABASE_URL)' LARDER_TEST_S3_URL='$(TEST_S3_URL)' $(GO) test -count=1 -run TestConformance ./internal/server
 
+.PHONY: test/github-login
+test/github-login: ## Log in with a real GitHub Actions token and pull (only in a job with id-token: write, after make services/up)
+	[ -n "$$ACTIONS_ID_TOKEN_REQUEST_URL" ] || { echo "GitHub gives no tokens here. Run this in a GitHub Actions job with the permission id-token: write; CI does."; exit 1; }
+	LARDER_TEST_GITHUB_LOGIN=1 LARDER_TEST_DATABASE_URL='$(TEST_DATABASE_URL)' LARDER_TEST_S3_URL='$(TEST_S3_URL)' $(GO) test -v -count=1 -run '^TestGitHubLogin$$' ./internal/server
+
 .PHONY: test/docker-hub
 test/docker-hub: ## Check against Docker Hub itself that the tag watch uses no pulls (needs the network, no Docker)
 	LARDER_TEST_DOCKER_HUB=1 $(GO) test -v -count=1 -run TestDockerHubCountsNoPulls ./internal/upstream

@@ -193,7 +193,7 @@ func (q *Queries) HoldObject(ctx context.Context, name string) error {
 }
 
 const holdUnknown = `-- name: HoldUnknown :exec
-UPDATE jobs SET hold_until = now() + interval '8 days' WHERE name = 'sweep'
+UPDATE jobs SET hold_until = greatest(hold_until, now() + interval '8 days') WHERE name = 'sweep'
 `
 
 func (q *Queries) HoldUnknown(ctx context.Context) error {
@@ -202,7 +202,7 @@ func (q *Queries) HoldUnknown(ctx context.Context) error {
 }
 
 const jobAges = `-- name: JobAges :many
-SELECT name, extract(epoch FROM clock_timestamp() - succeeded_at)::float8 AS seconds FROM jobs ORDER BY name
+SELECT name, extract(epoch FROM clock_timestamp() - succeeded_at)::float8 AS seconds FROM jobs WHERE name <> 'backup' ORDER BY name
 `
 
 type JobAgesRow struct {
@@ -210,6 +210,7 @@ type JobAgesRow struct {
 	Seconds float64
 }
 
+// Without the backup, which only servers with a backup bucket report.
 func (q *Queries) JobAges(ctx context.Context) ([]JobAgesRow, error) {
 	rows, err := q.db.Query(ctx, jobAges)
 	if err != nil {

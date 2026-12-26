@@ -10,17 +10,18 @@ import (
 )
 
 const announceServer = `-- name: AnnounceServer :exec
-INSERT INTO servers (id, config, seen_at) VALUES ($1, $2, now())
-ON CONFLICT (id) DO UPDATE SET config = excluded.config, seen_at = excluded.seen_at
+INSERT INTO servers (id, config, root_keys, seen_at) VALUES ($1, $2, $3, now())
+ON CONFLICT (id) DO UPDATE SET config = excluded.config, root_keys = excluded.root_keys, seen_at = excluded.seen_at
 `
 
 type AnnounceServerParams struct {
-	ID     string
-	Config string
+	ID       string
+	Config   string
+	RootKeys []string
 }
 
 func (q *Queries) AnnounceServer(ctx context.Context, arg AnnounceServerParams) error {
-	_, err := q.db.Exec(ctx, announceServer, arg.ID, arg.Config)
+	_, err := q.db.Exec(ctx, announceServer, arg.ID, arg.Config, arg.RootKeys)
 	return err
 }
 
@@ -54,12 +55,13 @@ func (q *Queries) RemoveServer(ctx context.Context, id string) error {
 }
 
 const runningServers = `-- name: RunningServers :many
-SELECT id, config FROM servers WHERE seen_at > now() - interval '1 minute' ORDER BY id
+SELECT id, config, root_keys FROM servers WHERE seen_at > now() - interval '1 minute' ORDER BY id
 `
 
 type RunningServersRow struct {
-	ID     string
-	Config string
+	ID       string
+	Config   string
+	RootKeys []string
 }
 
 // Servers that said so within a minute, which is four times as long as they wait.
@@ -72,7 +74,7 @@ func (q *Queries) RunningServers(ctx context.Context) ([]RunningServersRow, erro
 	var items []RunningServersRow
 	for rows.Next() {
 		var i RunningServersRow
-		if err := rows.Scan(&i.ID, &i.Config); err != nil {
+		if err := rows.Scan(&i.ID, &i.Config, &i.RootKeys); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

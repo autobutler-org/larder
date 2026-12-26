@@ -10,6 +10,16 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+type BackupDrop struct {
+	Name  string
+	Since time.Time
+}
+
+type BackupSet struct {
+	ID        string
+	CreatedAt time.Time
+}
+
 type BucketTurn struct {
 	Name      string
 	CreatedAt time.Time
@@ -97,6 +107,8 @@ type Job struct {
 	Until       time.Time
 	SucceededAt time.Time
 	HoldUntil   time.Time
+	Fence       int64
+	DueAt       time.Time
 }
 
 type Manifest struct {
@@ -148,9 +160,10 @@ type Repository struct {
 }
 
 type Server struct {
-	ID     string
-	Config string
-	SeenAt time.Time
+	ID       string
+	Config   string
+	SeenAt   time.Time
+	RootKeys []string
 }
 
 type Sighting struct {

@@ -31,13 +31,16 @@ internal/upstream/ requests to a remote registry, and its login (go-containerreg
 internal/store/   stored content: encrypted objects in the bucket and their rows in Postgres, and the order both are written in;
                   the bucket's limits, retries, uploads and doctor check (bucket.go); eviction and cleanup
                   (cleanup.go); the signed records of when a manifest was first seen (seen.go) and what the tag watch
-                  noted (watch.go); uploads that span requests, tags and referrers of hosted repositories
-internal/replica/ which configuration each running server uses; no server acts on it
+                  noted (watch.go); uploads that span requests, tags and referrers of hosted repositories; key rotation
+                  (rotate.go)
+internal/backup/  snapshots of the database and copies of hosted objects in a second bucket, and restoring them; a new table
+                  goes into tables or leftOut in snapshot.go
+internal/replica/ which configuration each running server uses; no server acts on it, but key rotation asks it first
 internal/keys/    the root key file, and the secrets in Postgres that are encrypted to it; no database access
 internal/db/      the Postgres pool, migrations/ and the sqlc output of sql/queries/; no rules
 internal/telemetry/ OpenTelemetry providers, instruments, and the HTTP server and client instrumentation
 docs/             design.md (the v1 plan), configuration.md (the settings that work today), observability.md (the
-                  metric catalog, which a test checks)
+                  metric catalog, which a test checks), recovery.md (restoring and changing keys)
 ```
 
 ## Make targets
