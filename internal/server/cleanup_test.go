@@ -322,7 +322,7 @@ func TestCleanupRacesWithClients(t *testing.T) {
 	for w := range workers {
 		work.Go(func() {
 			for n := 0; ctx.Err() == nil; n++ {
-				if rand.IntN(4) == 0 {
+				if rand.IntN(8) == 0 {
 					dayPasses()
 				}
 				l := servers[rand.IntN(2)]
@@ -347,6 +347,10 @@ func TestCleanupRacesWithClients(t *testing.T) {
 					if resp, answer := l.send(t, "PUT", resp.Header.Get("Location")+"?digest="+digest, bytes.NewReader(contents[i])); resp.StatusCode != http.StatusCreated {
 						t.Errorf("upload: %d %s", resp.StatusCode, answer)
 					}
+				}
+				// Here it takes the blobs of this image away, if a sweep comes first.
+				if rand.IntN(8) == 0 {
+					dayPasses()
 				}
 				manifest := fmt.Sprintf(`{"schemaVersion":2,"config":{"digest":%q,"size":1},"layers":[{"digest":%q,"size":1},{"digest":%q,"size":1}],"annotations":{"n":"%d-%d"}}`,
 					blobs[0], blobs[1], blobs[2], w, n)
@@ -398,7 +402,9 @@ func TestCleanupRacesWithClients(t *testing.T) {
 	}
 	work.Wait()
 	t.Logf("%d images kept, %d manifests refused, %d mounts, %d pulls", len(committed), refused.Load(), mounted.Load(), pulls.Load())
-	if len(committed) == 0 || refused.Load() == 0 || mounted.Load() == 0 || pulls.Load() == 0 {
+	// Whether a manifest is refused is chance; TestRemovedBlobIsUnknownToAManifest
+	// covers it.
+	if len(committed) == 0 || mounted.Load() == 0 || pulls.Load() == 0 {
 		t.Error("the race did not reach every case")
 	}
 
