@@ -4,16 +4,12 @@
 package npm
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"io"
 	"net/http"
 	"regexp"
 	"strings"
-	"time"
 
 	"github.com/autobutler-org/larder/internal/config"
 	"github.com/autobutler-org/larder/internal/login"
@@ -141,17 +137,8 @@ func document(w http.ResponseWriter, r *http.Request, gate *login.Gate, name, re
 		refuse(w, r, err)
 		return
 	}
-	info, h := telemetry.Describe(r.Context()), w.Header()
-	info.Cache, info.Upstream = found.Cache, config.NPMName
-	if found.Stale != nil {
-		info.Err = found.Stale
-		h.Set("Warning", oci.StaleWarning)
-	}
-	sum := sha256.Sum256(found.Body)
-	h.Set("Content-Type", mediaType)
-	h.Set("ETag", `"`+hex.EncodeToString(sum[:])+`"`)
-	h.Set("X-Content-Type-Options", "nosniff")
-	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(found.Body))
+	telemetry.Describe(r.Context()).Upstream = config.NPMName
+	oci.SendDocument(w, r, found, mediaType)
 }
 
 func refuse(w http.ResponseWriter, r *http.Request, err error) {

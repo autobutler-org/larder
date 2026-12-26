@@ -39,7 +39,8 @@ type Config struct {
 	Encryption Encryption `yaml:"encryption"`
 	AgeGate    AgeGate    `yaml:"age_gate"`
 	OCI        OCI        `yaml:"oci"`
-	NPM        NPM        `yaml:"npm"`
+	NPM        Packages   `yaml:"npm"`
+	Pub        Packages   `yaml:"pub"`
 	// Go is nil when larder serves no Go modules.
 	Go   *Go  `yaml:"go"`
 	Auth Auth `yaml:"auth"`
@@ -165,18 +166,23 @@ type OCI struct {
 	FreshFor Duration `yaml:"fresh_for"`
 }
 
-// NPMName is what the npm registry is called in names of access, in the
-// database and in metrics. No registry in OCI.Upstreams can have it.
-const NPMName = "npm"
+// What the package registries are called in names of access, in the database
+// and in metrics. No registry in OCI.Upstreams can have these names.
+const (
+	NPMName = "npm"
+	PubName = "pub"
+)
 
-// NPM configures the npm side. It is off without a URL.
-type NPM struct {
+var packageRegistries = []string{NPMName, PubName}
+
+// Packages configures a registry of packages. It is off without a URL.
+type Packages struct {
 	URL string `yaml:"url"`
-	// Private lists packages, or scopes such as @autobutler/*, that are never
-	// asked for upstream.
+	// Private lists packages that are never asked for upstream. An entry that
+	// ends in * covers every name that starts like it.
 	Private []string `yaml:"private"`
-	// FreshFor is how long a package document is served without asking the
-	// registry again.
+	// FreshFor is how long the document of a package is served without asking
+	// the registry again.
 	FreshFor Duration `yaml:"fresh_for"`
 	// MaxFetches is as for Upstream.
 	MaxFetches int `yaml:"max_fetches"`
@@ -184,33 +190,35 @@ type NPM struct {
 
 // IsPrivate reports whether name must not be asked for upstream. Case does
 // not count, so no spelling of a private name leaves larder.
-func (n NPM) IsPrivate(name string) bool {
+func (p Packages) IsPrivate(name string) bool {
 	name = strings.ToLower(name)
-	return slices.ContainsFunc(n.Private, func(entry string) bool {
-		scope, whole := strings.CutSuffix(strings.ToLower(entry), "*")
-		return name == scope || whole && strings.HasPrefix(name, scope)
+	return slices.ContainsFunc(p.Private, func(entry string) bool {
+		start, whole := strings.CutSuffix(strings.ToLower(entry), "*")
+		return name == start || whole && strings.HasPrefix(name, start)
 	})
 }
 
-func (n NPM) validate() error {
+// validate checks the section called key. private is what an entry of Private
+// must match, and shape says that in words.
+func (p Packages) validate(key, example string, private *regexp.Regexp, shape string) error {
 	var errs []error
-	if n.URL == "" {
-		if len(n.Private) > 0 || n.MaxFetches != 0 {
-			errs = append(errs, errors.New("npm.url is required, for example https://registry.npmjs.org"))
+	if p.URL == "" {
+		if len(p.Private) > 0 || p.MaxFetches != 0 {
+			errs = append(errs, fmt.Errorf("%s.url is required, for example %s", key, example))
 		}
 	} else {
-		errs = append(errs, checkURL("npm.url", n.URL, "https://registry.npmjs.org"))
+		errs = append(errs, checkURL(key+".url", p.URL, example))
 	}
-	for _, entry := range n.Private {
-		if !npmPrivate.MatchString(entry) {
-			errs = append(errs, fmt.Errorf("npm.private: %q must be a scope such as @autobutler/*, or one full name", entry))
+	for _, entry := range p.Private {
+		if !private.MatchString(entry) {
+			errs = append(errs, fmt.Errorf("%s.private: %q must be %s", key, entry, shape))
 		}
 	}
-	if n.MaxFetches < 0 {
-		errs = append(errs, errors.New("npm.max_fetches must be 1 or more"))
+	if p.MaxFetches < 0 {
+		errs = append(errs, fmt.Errorf("%s.max_fetches must be 1 or more", key))
 	}
-	if n.FreshFor <= 0 || time.Duration(n.FreshFor) > MaxStale {
-		errs = append(errs, errors.New("npm.fresh_for must be a time such as 5m, at most 7d"))
+	if p.FreshFor <= 0 || time.Duration(p.FreshFor) > MaxStale {
+		errs = append(errs, fmt.Errorf("%s.fresh_for must be a time such as 5m, at most 7d", key))
 	}
 	return errors.Join(errs...)
 }
@@ -218,6 +226,10 @@ func (n NPM) validate() error {
 // Upstream is one remote registry.
 type Upstream struct {
 	URL string `yaml:"url"`
+	// HubURL is the address of Docker Hub's API, which says when a tag was
+	// pushed. Empty means https://hub.docker.com if URL is Docker Hub's
+	// registry, and that nobody is asked otherwise.
+	HubURL string `yaml:"hub_url"`
 	// CredentialsFile holds one line, username:password. Empty means larder
 	// pulls anonymously.
 	CredentialsFile string `yaml:"credentials_file"`
@@ -287,13 +299,14 @@ var (
 	upstreamName = regexp.MustCompile(`^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]+)?$`)
 
 	npmPrivate = regexp.MustCompile(`^(@` + npmWord + `/(\*|` + npmWord + `)|` + npmWord + `)$`)
+	pubPrivate = regexp.MustCompile(`^[a-zA-Z0-9_]+\*?$`)
 	npmAccess  = regexp.MustCompile(`^npm/(@` + npmWord + `/(` + npmWord + `)?|` + npmWord + `)$`)
 )
 
 // Parse reads and validates a configuration file's contents. The error lists
 // every problem found.
 func Parse(raw []byte) (Config, error) {
-	cfg := Config{Listen: "127.0.0.1:8080", Storage: Storage{Region: "us-east-1"}, AgeGate: AgeGate{Mode: Enforce, MinAge: Duration(7 * 24 * time.Hour)}, OCI: OCI{FreshFor: Duration(5 * time.Minute)}, NPM: NPM{FreshFor: Duration(5 * time.Minute)}}
+	cfg := Config{Listen: "127.0.0.1:8080", Storage: Storage{Region: "us-east-1"}, AgeGate: AgeGate{Mode: Enforce, MinAge: Duration(7 * 24 * time.Hour)}, OCI: OCI{FreshFor: Duration(5 * time.Minute)}, NPM: Packages{FreshFor: Duration(5 * time.Minute)}, Pub: Packages{FreshFor: Duration(5 * time.Minute)}}
 	dec := yaml.NewDecoder(bytes.NewReader(raw))
 	dec.KnownFields(true)
 	if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
@@ -339,8 +352,8 @@ func (c Config) validate() error {
 			errs = append(errs, errors.New("encryption.recovery_recipient must be a post-quantum age public key, which starts with age1pq1"))
 		}
 	}
-	if len(c.OCI.Upstreams)+len(c.OCI.Hosted) == 0 && c.NPM.URL == "" && c.Go == nil {
-		errs = append(errs, errors.New("there is nothing to serve: oci.upstreams needs at least one registry, for example docker.io: {url: https://registry-1.docker.io}, or set oci.hosted, npm.url or go.url"))
+	if len(c.OCI.Upstreams)+len(c.OCI.Hosted) == 0 && c.NPM.URL+c.Pub.URL == "" && c.Go == nil {
+		errs = append(errs, errors.New("there is nothing to serve: oci.upstreams needs at least one registry, for example docker.io: {url: https://registry-1.docker.io}, or set oci.hosted, npm.url, go.url or pub.url"))
 	}
 	for _, prefix := range c.OCI.Hosted {
 		if !hostedPrefix.MatchString(prefix) {
@@ -350,8 +363,8 @@ func (c Config) validate() error {
 		if first == GoMirror {
 			errs = append(errs, fmt.Errorf("oci.hosted: %q cannot be hosted, because access names that start with go/ are taken by Go modules", prefix))
 		}
-		if first == NPMName {
-			errs = append(errs, fmt.Errorf("oci.hosted: %q cannot be hosted, because the name npm is taken by the npm registry", prefix))
+		if slices.Contains(packageRegistries, first) {
+			errs = append(errs, fmt.Errorf("oci.hosted: %q cannot be hosted, because the name %s is taken by the %s registry", prefix, first, first))
 		}
 		if _, ok := c.OCI.Upstreams[first]; ok {
 			errs = append(errs, fmt.Errorf("oci.hosted: %q cannot be hosted, because %s is in oci.upstreams", prefix, first))
@@ -360,7 +373,9 @@ func (c Config) validate() error {
 	if c.OCI.FreshFor <= 0 || time.Duration(c.OCI.FreshFor) > MaxStale {
 		errs = append(errs, errors.New("oci.fresh_for must be a time such as 5m, at most 7d"))
 	}
-	errs = append(errs, c.checkAgeGate(), c.NPM.validate())
+	errs = append(errs, c.checkAgeGate(),
+		c.NPM.validate("npm", "https://registry.npmjs.org", npmPrivate, "a scope such as @autobutler/*, or one full name"),
+		c.Pub.validate("pub", "https://pub.dev", pubPrivate, "one full name, or the start of names and a * such as autobutler_*"))
 	if c.Go != nil {
 		errs = append(errs, c.Go.validate())
 	}
@@ -376,8 +391,8 @@ func (c Config) validate() error {
 		if slices.Contains([]string{GoMirror, GoIndex, GoSumDB}, name) {
 			errs = append(errs, fmt.Errorf("oci.upstreams: the name %q is taken by Go modules; use another", name))
 		}
-		if name == NPMName {
-			errs = append(errs, errors.New("oci.upstreams: the name npm is taken by the npm registry; use another one"))
+		if slices.Contains(packageRegistries, name) {
+			errs = append(errs, fmt.Errorf("oci.upstreams: the name %s is taken by the %s registry; use another one", name, name))
 		}
 		if err := c.OCI.Upstreams[name].validate(); err != nil {
 			errs = append(errs, fmt.Errorf("oci.upstreams: %s: %w", name, err))
@@ -557,6 +572,11 @@ func Covers(list []string, name string) bool {
 func (u Upstream) validate() error {
 	if err := checkURL("url", u.URL, "https://registry-1.docker.io"); err != nil {
 		return err
+	}
+	if u.HubURL != "" {
+		if err := checkURL("hub_url", u.HubURL, "https://hub.docker.com"); err != nil {
+			return err
+		}
 	}
 	if u.MaxFetches < 0 {
 		return errors.New("max_fetches must be 1 or more")

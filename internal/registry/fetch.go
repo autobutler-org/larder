@@ -86,22 +86,14 @@ func (r *Registry) refresh(ctx context.Context, from *source, item store.Item, p
 // obtain claims item and fetches it, or waits until another server has.
 func (r *Registry) obtain(ctx context.Context, from *source, item store.Item) error {
 	for {
-		lease, err := r.store.Claim(ctx, item)
+		lease, err := r.claim(ctx, item)
 		if failure, ok := errors.AsType[store.Failure](err); ok {
 			return remembered(failure)
-		}
-		if errors.Is(err, store.ErrBusy) {
-			select {
-			case <-time.After(pollEvery):
-				continue
-			case <-ctx.Done():
-				return fmt.Errorf("%w: another server's fetch did not end: %w", ErrUpstream, ctx.Err())
-			}
 		}
 		if err != nil {
 			return err
 		}
-		if err = r.hold(ctx, from, lease); !errors.Is(err, store.ErrLeaseLost) {
+		if err = r.hold(ctx, lease, func(ctx context.Context) error { return r.fetch(ctx, from, lease) }); !errors.Is(err, store.ErrLeaseLost) {
 			return err
 		}
 		// This server was paused or cut off from the database for too long.
@@ -112,8 +104,24 @@ func (r *Registry) obtain(ctx context.Context, from *source, item store.Item) er
 	}
 }
 
-// hold fetches what lease is for, renews the lease meanwhile and ends it.
-func (r *Registry) hold(ctx context.Context, from *source, lease *store.Lease) error {
+// claim takes item for this server, once no other claim on it runs.
+func (r *Registry) claim(ctx context.Context, item store.Item) (*store.Lease, error) {
+	for {
+		lease, err := r.store.Claim(ctx, item)
+		if !errors.Is(err, store.ErrBusy) {
+			return lease, err
+		}
+		select {
+		case <-time.After(pollEvery):
+		case <-ctx.Done():
+			return nil, fmt.Errorf("%w: another server's fetch did not end: %w", ErrUpstream, ctx.Err())
+		}
+	}
+}
+
+// hold does the work lease is for, and renews the lease meanwhile. do ends the
+// lease unless it fails.
+func (r *Registry) hold(ctx context.Context, lease *store.Lease, do func(context.Context) error) error {
 	working, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	var renewing sync.WaitGroup
@@ -133,7 +141,7 @@ func (r *Registry) hold(ctx context.Context, from *source, lease *store.Lease) e
 			}
 		}
 	})
-	err := r.fetch(working, from, lease)
+	err := do(working)
 	if err != nil && errors.Is(context.Cause(working), store.ErrLeaseLost) {
 		err = store.ErrLeaseLost
 	}
@@ -167,7 +175,12 @@ func (r *Registry) fetch(ctx context.Context, from *source, lease *store.Lease) 
 	if present {
 		return lease.Release(ctx)
 	}
+	return r.inTurn(ctx, from, func() error { return from.download(ctx, lease, known) })
+}
 
+// inTurn waits for one of the upstream's slots and does what asks it, unless it
+// wants to be left alone. If it says so now, every server remembers.
+func (r *Registry) inTurn(ctx context.Context, from *source, do func() error) error {
 	leave, err := r.enter(ctx, from)
 	if err != nil {
 		return err
@@ -180,7 +193,7 @@ func (r *Registry) fetch(ctx context.Context, from *source, lease *store.Lease) 
 	if wait > 0 {
 		return upstreamError(&upstream.LimitedError{Wait: wait})
 	}
-	err = from.download(ctx, lease, known)
+	err = do()
 	if limit, ok := errors.AsType[*upstream.LimitedError](err); ok {
 		// Before leave, so the next in line sees it.
 		if err := r.store.Pause(context.WithoutCancel(ctx), from.name, limit.Wait); err != nil {

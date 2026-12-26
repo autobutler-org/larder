@@ -19,21 +19,24 @@ type judge struct {
 	name   string
 	now    time.Time
 	seen   map[string]store.Manifest
+	// sighted says since when a digest is known by other means than its
+	// manifest, which may not be in seen.
+	sighted map[string]time.Time
 	// parents are the manifests that name a digest.
 	parents map[string][]store.Manifest
 	decided map[string]agegate.Decision
 }
 
 func (r *Registry) judge(ctx context.Context, key store.Key, digests ...string) (*judge, error) {
-	now, seen, err := r.store.Lineage(ctx, key, digests...)
+	line, err := r.store.Lineage(ctx, key, digests...)
 	if err != nil {
 		return nil, err
 	}
 	j := &judge{
-		policy: r.policy.Load(), name: key.Upstream + "/" + key.Repository, now: now,
+		policy: r.policy.Load(), name: key.Upstream + "/" + key.Repository, now: line.Now, sighted: line.Sighted,
 		seen: map[string]store.Manifest{}, parents: map[string][]store.Manifest{}, decided: map[string]agegate.Decision{},
 	}
-	for _, m := range seen {
+	for _, m := range line.Seen {
 		j.seen[m.Digest] = m
 		for _, child := range m.Children {
 			j.parents[child] = append(j.parents[child], m)
@@ -44,7 +47,11 @@ func (r *Registry) judge(ctx context.Context, key store.Key, digests ...string) 
 
 // own is the decision about a digest by itself.
 func (j *judge) own(digest string) agegate.Decision {
-	return j.policy.Decide(j.now, agegate.Item{Protocol: agegate.OCI, Name: j.name, Version: digest, Released: j.seen[digest].FirstSeen})
+	released := j.seen[digest].FirstSeen
+	if at := j.sighted[digest]; !at.IsZero() && (released.IsZero() || at.Before(released)) {
+		released = at
+	}
+	return j.policy.Decide(j.now, agegate.Item{Protocol: agegate.OCI, Name: j.name, Version: digest, Released: released})
 }
 
 // blob decides about a layer or a config.

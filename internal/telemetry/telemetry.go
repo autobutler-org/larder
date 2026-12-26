@@ -56,7 +56,7 @@ func New(ctx context.Context, version string, w io.Writer) (*Telemetry, error) {
 	// Export failures go to w only: sending them to the log exporter would
 	// make a failing exporter feed itself.
 	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) {
-		slog.New(stderr).Warn("telemetry export failed", "err", scrub(err.Error()))
+		slog.New(stderr).Warn("telemetry export failed", "err", Scrub(err.Error()))
 	}))
 	t := &Telemetry{propagator: propagation.TraceContext{}, logger: slog.New(stderr)}
 

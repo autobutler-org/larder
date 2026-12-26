@@ -21,14 +21,17 @@ internal/oci/     the HTTP handlers for the OCI distribution API, pulls and push
 internal/goproxy/ the HTTP handlers for Go modules and the checksum database; no caching rules
 internal/goindex/ reads the Go index, which says when each module version was released; one server at a time
 internal/npm/     the HTTP handlers for the npm registry API; no caching rules
+internal/pub/     the HTTP handlers for the pub repository API, for dart and flutter; no caching rules
 internal/agegate/ the age decision, a pure function, and the exceptions file; no clock, no storage
-internal/registry/ the pull-through cache: age gate, store, then upstream, verify, store, serve; npm.go and
-                  packument.go do it for packages; also which names are hosted, and the rules for pushed manifests;
-                  no HTTP serving
-internal/upstream/ requests to a remote registry, and its login (go-containerregistry); npm.go for npm; no digests, no storage
+internal/registry/ the pull-through cache: age gate, store, then upstream, verify, store, serve; packages.go does
+                  it for packages, with npm.go, packument.go and pub.go for what differs; the hourly tag watch
+                  (watch.go); also which names are hosted, and the rules for pushed manifests; no HTTP serving
+internal/upstream/ requests to a remote registry, and its login (go-containerregistry), and to Docker Hub's API for push
+                  times (tags.go); packages.go, npm.go and pub.go for packages; no digests, no storage
 internal/store/   stored content: encrypted objects in the bucket and their rows in Postgres, and the order both are written in;
                   the bucket's limits, retries, uploads and doctor check (bucket.go); the signed records of when a manifest was
-                  first seen (seen.go); uploads that span requests, tags and referrers of hosted repositories
+                  first seen (seen.go) and what the tag watch noted (watch.go); uploads that span requests, tags and
+                  referrers of hosted repositories
 internal/replica/ which configuration each running server uses; no server acts on it
 internal/keys/    the root key file, and the secrets in Postgres that are encrypted to it; no database access
 internal/db/      the Postgres pool, migrations/ and the sqlc output of sql/queries/; no rules

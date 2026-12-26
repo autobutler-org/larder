@@ -4,10 +4,12 @@
 // (fetch.go), and a tag whose upstream fails resolves as it last did. The age
 // gate decides about every request for such content, by what the store
 // remembers of the manifests it has seen; judge.go has how layers and
-// signatures follow a manifest. npm.go does the same for packages, whose
-// documents say when each version was published. The package also decides which
-// names are hosted, and what a pushed manifest must look like (hosted.go). It
-// knows nothing about serving HTTP.
+// signatures follow a manifest. packages.go does the same for packages, whose
+// documents say when each version was published, with npm.go and pub.go for what
+// differs. The package also watches the tags of the repositories in use, so that
+// this memory begins at a release (watch.go), and decides which names are hosted
+// and what a pushed manifest must look like (hosted.go). It knows nothing about
+// serving HTTP.
 package registry
 
 import (
@@ -59,8 +61,9 @@ type Registry struct {
 	store     *store.Store
 	upstreams map[string]*source
 	hosted    []string
-	// npm is nil unless it is configured.
+	// npm and pub are nil unless they are configured.
 	npm      *npm
+	pub      *pub
 	freshFor time.Duration
 	tel      *telemetry.Telemetry
 	policy   atomic.Pointer[agegate.Policy]
@@ -71,7 +74,7 @@ type Registry struct {
 
 // source is an upstream and the room for fetches from it.
 type source struct {
-	// Client is nil for npm.
+	// Client is nil for registries of packages.
 	*upstream.Client
 	name  string
 	slots chan struct{}
@@ -94,7 +97,7 @@ func newSlots(name string, limit int, tel *telemetry.Telemetry) chan struct{} {
 
 // New returns a registry for the configured upstreams and hosted prefixes.
 // modules is nil to serve no Go modules. Close it.
-func New(cfg config.OCI, packages config.NPM, modules *config.Go, policy agegate.Policy, st *store.Store, tel *telemetry.Telemetry) (*Registry, error) {
+func New(cfg config.OCI, npm, pub config.Packages, modules *config.Go, policy agegate.Policy, st *store.Store, tel *telemetry.Telemetry) (*Registry, error) {
 	r := &Registry{store: st, upstreams: map[string]*source{}, hosted: cfg.Hosted, freshFor: time.Duration(cfg.FreshFor), tel: tel, fetcher: newFetcher()}
 	r.SetPolicy(policy)
 	if modules != nil {
@@ -114,9 +117,14 @@ func New(cfg config.OCI, packages config.NPM, modules *config.Go, policy agegate
 		}
 		r.upstreams[name] = from
 	}
-	if packages.URL != "" {
-		var err error
-		if r.npm, err = newNPM(packages, tel); err != nil {
+	var err error
+	if npm.URL != "" {
+		if r.npm, err = r.newNPM(npm); err != nil {
+			return nil, err
+		}
+	}
+	if pub.URL != "" {
+		if r.pub, err = r.newPub(pub); err != nil {
 			return nil, err
 		}
 	}
@@ -145,6 +153,19 @@ func (r *Registry) Manifest(ctx context.Context, upstreamName, repository, refer
 		return nil, fmt.Errorf("%w: %s", ErrUnknownUpstream, upstreamName)
 	}
 	item := store.Item{Upstream: upstreamName, Repository: repository, Kind: store.KindManifest, Reference: reference}
+	answer, err := r.manifest(ctx, from, item, whole)
+	// Clients choose the names, so only a repository the upstream has counts.
+	// One that is denied may never have been looked up.
+	refused, ok := errors.AsType[*agegate.RefusedError](err)
+	if err == nil || ok && refused.Verdict == agegate.Refuse {
+		if err := r.store.Use(ctx, item); err != nil && ctx.Err() == nil {
+			r.tel.Logger().WarnContext(ctx, "the use of a repository was not recorded, so its tags may not be watched", "name", upstreamName+"/"+repository, "err", err)
+		}
+	}
+	return answer, err
+}
+
+func (r *Registry) manifest(ctx context.Context, from *source, item store.Item, whole bool) (*Answer, error) {
 	if item.IsTag() {
 		return r.manifestByTag(ctx, from, item, whole)
 	}
@@ -367,7 +388,7 @@ func (r *Registry) download(ctx context.Context, from *source, lease *store.Leas
 			return upstreamError(err)
 		}
 		if digestPattern.MatchString(digest) {
-			j, err := r.judge(ctx, item.Key(digest), digest)
+			j, _, err := r.appraise(ctx, from, item, digest)
 			if err != nil {
 				return err
 			}
@@ -424,11 +445,11 @@ func (r *Registry) downloadManifest(ctx context.Context, from *source, lease *st
 	if err := r.remember(ctx, key, tag, raw); err != nil {
 		return err
 	}
-	j, err := r.judge(ctx, key, digest)
+	_, allowed, err := r.appraise(ctx, from, item, digest)
 	if err != nil {
 		return err
 	}
-	if j.manifest(digest, tag == "" || aboutPattern.MatchString(tag)).Allowed() {
+	if allowed {
 		return r.save(ctx, lease, digest, mediaType, int64(len(raw)), bytes.NewReader(raw))
 	}
 	return lease.Confirm(ctx, digest)

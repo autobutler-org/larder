@@ -22,6 +22,7 @@ const (
 	Go = "go"
 	// NPM is for packages of an npm registry.
 	NPM = "npm"
+	Pub = "pub"
 )
 
 // Modes, as the configuration names them.
@@ -127,7 +128,7 @@ func (d Decision) Message() string {
 	case d.Released.IsZero() && d.Protocol == Go:
 		return what + " is new to larder, which serves it once the Go index shows that it is old enough (minimum age " + age(d.MinAge) +
 			"). Try again in a few minutes." + urgent
-	case d.Released.IsZero() && d.Protocol == NPM:
+	case d.Released.IsZero() && d.Protocol != OCI:
 		return what + " is refused: the registry gives no time it was published." + urgent
 	case d.Released.IsZero():
 		return what + " has no known release: larder has not seen an allowed manifest that names it, or cannot trust its record. Pull the image by its tag or by the digest of its manifest." + urgent

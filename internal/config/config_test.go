@@ -76,6 +76,7 @@ func TestParseRejects(t *testing.T) {
 		{"upstream url with a path", "oci: {upstreams: {a.io: {url: https://a.io/v2}}}\n", "path"},
 		{"upstream url with credentials", "oci: {upstreams: {a.io: {url: 'https://u:hunter2@a.io'}}}\n", "a.io"},
 		{"upstream url scheme", "oci: {upstreams: {a.io: {url: ftp://a.io}}}\n", "http"},
+		{"hub address with a path", "oci: {upstreams: {a.io: {url: https://a.io, hub_url: https://hub.docker.com/v2}}}\n", "hub_url must have no path"},
 		{"negative fetch limit", "oci: {upstreams: {a.io: {url: https://a.io, max_fetches: -1}}}\n", "max_fetches must be 1 or more"},
 		{"negative freshness", minimal + "  fresh_for: -1s\n", "must be a time such as"},
 		{"fresh for longer than stale copies last", minimal + "  fresh_for: 8d\n", "oci.fresh_for"},
@@ -106,6 +107,12 @@ func TestParseRejects(t *testing.T) {
 		{"everything private", "npm: {url: https://a.io, private: ['*']}\n", "npm.private"},
 		{"private scope without a wildcard", "npm: {url: https://a.io, private: ['@a/']}\n", "npm.private"},
 		{"npm fetch limit", "npm: {url: https://a.io, max_fetches: -1}\n", "npm.max_fetches"},
+		{"hosted prefix for pub", minimal + "  hosted: [pub/]\n", "pub is taken"},
+		{"upstream called pub", "oci: {upstreams: {pub: {url: https://a.io}}}\n", "the name pub is taken"},
+		{"pub url with a path", "pub: {url: https://a.io/pub}\n", "pub.url must have no path"},
+		{"pub without url", "pub: {private: [ours]}\n", "pub.url is required"},
+		{"pub all private", "pub: {url: https://a.io, private: ['*']}\n", "pub.private"},
+		{"pub wildcard inside", "pub: {url: https://a.io, private: ['a*b']}\n", "pub.private"},
 		{"npm freshness", "npm: {url: https://a.io, fresh_for: 8d}\n", "npm.fresh_for"},
 		{"upstream name with a slash", "oci: {upstreams: {a.io/x: {url: https://a.io}}}\n", "a.io/x"},
 	}
@@ -238,6 +245,27 @@ func TestGoDefaults(t *testing.T) {
 	for name, ok := range map[string]bool{"go/": true, "go/github.com/BurntSushi/": true, "go/github.com/BurntSushi/toml": true, "go/*": false, "docker.io/Library/": false} {
 		if err := CheckAccess(name); (err == nil) != ok {
 			t.Errorf("access to %s: %v", name, err)
+		}
+	}
+}
+
+func TestPub(t *testing.T) {
+	head, _, _ := strings.Cut(minimal, "oci:")
+	cfg, err := Parse([]byte(head + "pub: {url: https://pub.dev, private: ['ours_*', secret]}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Pub.FreshFor != Duration(5*time.Minute) {
+		t.Errorf("fresh_for defaults to %s, want 5m", time.Duration(cfg.Pub.FreshFor))
+	}
+	for name, want := range map[string]bool{"ours_a": true, "Ours_a": true, "ours": false, "secret": true, "secret2": false} {
+		if got := cfg.Pub.IsPrivate(name); got != want {
+			t.Errorf("%s is private: %v, want %v", name, got, want)
+		}
+	}
+	for _, name := range []string{"pub/", "pub/path", "pub/_fe_analyzer_shared"} {
+		if err := CheckAccess(name); err != nil {
+			t.Error(err)
 		}
 	}
 }

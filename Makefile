@@ -105,6 +105,11 @@ test/docker: ## Pull and push with the real docker, buildx, helm and cosign (Lin
 	for tool in helm cosign; do command -v $$tool >/dev/null || { echo "$$tool is not on PATH. Install it, then try again."; exit 1; }; done
 	LARDER_TEST_DOCKER=1 LARDER_TEST_DATABASE_URL='$(TEST_DATABASE_URL)' LARDER_TEST_S3_URL='$(TEST_S3_URL)' $(GO) test -count=1 -run 'TestDocker|TestHelmAndCosign' ./internal/server
 
+.PHONY: test/pub
+test/pub: ## Get packages with the real dart, or those of PROJECT=<directory> from pub.dev (after make services/up)
+	command -v dart >/dev/null || { echo "dart is not on PATH. Install the Dart or Flutter SDK, then try again."; exit 1; }
+	LARDER_TEST_DART=1 LARDER_TEST_PUB_PROJECT='$(abspath $(PROJECT))' LARDER_TEST_DATABASE_URL='$(TEST_DATABASE_URL)' LARDER_TEST_S3_URL='$(TEST_S3_URL)' $(GO) test -v -count=1 -run '$(if $(PROJECT),TestPubProject,TestDart)' ./internal/server
+
 .PHONY: test/conformance
 test/conformance: ## Run the OCI distribution conformance suite against larder (after make services/up; needs the network once)
 	mkdir -p ./build
@@ -117,16 +122,19 @@ test/github-login: ## Log in with a real GitHub Actions token and pull (only in 
 	[ -n "$$ACTIONS_ID_TOKEN_REQUEST_URL" ] || { echo "GitHub gives no tokens here. Run this in a GitHub Actions job with the permission id-token: write; CI does."; exit 1; }
 	LARDER_TEST_GITHUB_LOGIN=1 LARDER_TEST_DATABASE_URL='$(TEST_DATABASE_URL)' LARDER_TEST_S3_URL='$(TEST_S3_URL)' $(GO) test -v -count=1 -run '^TestGitHubLogin$$' ./internal/server
 
+.PHONY: test/docker-hub
+test/docker-hub: ## Check against Docker Hub itself that the tag watch uses no pulls (needs the network, no Docker)
+	LARDER_TEST_DOCKER_HUB=1 $(GO) test -v -count=1 -run TestDockerHubCountsNoPulls ./internal/upstream
+
 .PHONY: test/large-pull
 test/large-pull: ## Pull an uncached 2 GiB layer from a slow upstream with Docker and containerd, in about 7 minutes (Linux only, after make services/up)
 	[ "$$(uname)" = Linux ] || { echo "This needs a Docker daemon and containerd on this machine. Run it on Linux, or in CI: gh workflow run check.yml --ref <branch>"; exit 1; }
 	docker info >/dev/null 2>&1 || { echo "Docker is not running. Start the docker daemon, then try again."; exit 1; }
 	LARDER_TEST_LARGE_PULL_RATE='$(LARGE_PULL_RATE)' LARDER_TEST_DATABASE_URL='$(TEST_DATABASE_URL)' LARDER_TEST_S3_URL='$(TEST_S3_URL)' $(GO) test -v -count=1 -timeout 30m -run TestLargePull ./internal/server
 
-PROJECT ?= .
 .PHONY: test/go
 test/go: ## Download the modules of PROJECT=<directory> from the public servers through larder (first: make services/up)
-	LARDER_TEST_GO_PROJECT='$(abspath $(PROJECT))' LARDER_TEST_DATABASE_URL='$(TEST_DATABASE_URL)' LARDER_TEST_S3_URL='$(TEST_S3_URL)' \
+	LARDER_TEST_GO_PROJECT='$(abspath $(or $(PROJECT),.))' LARDER_TEST_DATABASE_URL='$(TEST_DATABASE_URL)' LARDER_TEST_S3_URL='$(TEST_S3_URL)' \
 		$(GO) test -count=1 -timeout=15m -v -run '^TestGoProject$$' ./internal/server
 
 ##@ Check

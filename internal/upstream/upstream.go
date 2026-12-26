@@ -1,6 +1,7 @@
-// Package upstream talks to remote registries. For containers it logs in as
-// the registry asks and requests manifests and blobs; npm.go requests packages. It follows redirects only
-// to public addresses, without credentials. It does not check digests and
+// Package upstream talks to remote registries. For containers it logs in as the
+// registry asks and requests manifests, blobs and lists of tags, and asks Docker
+// Hub's API when a tag was pushed; npm.go and pub.go request packages. It follows
+// redirects only to public addresses, without credentials. It does not check digests and
 // stores nothing.
 package upstream
 
@@ -40,6 +41,8 @@ type Client struct {
 	registry name.Registry
 	auth     authn.Authenticator
 	rt       http.RoundTripper
+	// hub is Docker Hub's API, or nil.
+	hub *hub
 	// stall is how long a body may send nothing.
 	stall time.Duration
 
@@ -71,6 +74,7 @@ func New(upstreamName string, cfg config.Upstream, tel *telemetry.Telemetry) (*C
 		auth = &authn.Basic{Username: user, Password: password}
 	}
 	return &Client{
+		hub:      newHub(upstreamName, base, cfg, tel),
 		base:     base.Scheme + "://" + base.Host,
 		registry: registry,
 		auth:     auth,
@@ -84,7 +88,7 @@ func New(upstreamName string, cfg config.Upstream, tel *telemetry.Telemetry) (*C
 // success the caller closes the body. A *LimitedError says when to ask again.
 func (c *Client) Get(ctx context.Context, repository, kind, reference string, accept []string) (*http.Response, error) {
 	ctx, cancel := context.WithCancelCause(ctx)
-	resp, err := c.do(ctx, http.MethodGet, repository, kind, reference, accept)
+	resp, err := c.do(ctx, http.MethodGet, repository, kind+"/"+reference, accept)
 	if err != nil {
 		cancel(nil)
 		return nil, err
@@ -96,7 +100,7 @@ func (c *Client) Get(ctx context.Context, repository, kind, reference string, ac
 // Digest asks what a tag points to without pulling it, which Docker Hub does
 // not count against its limit. It returns "" when the registry does not say.
 func (c *Client) Digest(ctx context.Context, repository, tag string, accept []string) (string, error) {
-	resp, err := c.do(ctx, http.MethodHead, repository, "manifests", tag, accept)
+	resp, err := c.do(ctx, http.MethodHead, repository, "manifests/"+tag, accept)
 	if err != nil {
 		return "", err
 	}
@@ -104,12 +108,12 @@ func (c *Client) Digest(ctx context.Context, repository, tag string, accept []st
 	return resp.Header.Get("Docker-Content-Digest"), nil
 }
 
-func (c *Client) do(ctx context.Context, method, repository, kind, reference string, accept []string) (*http.Response, error) {
+func (c *Client) do(ctx context.Context, method, repository, path string, accept []string) (*http.Response, error) {
 	session, err := c.session(ctx, repository)
 	if err != nil {
 		return nil, classify(err)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, c.base+"/v2/"+repository+"/"+kind+"/"+reference, nil)
+	req, err := http.NewRequestWithContext(ctx, method, c.base+"/v2/"+repository+"/"+path, nil)
 	if err != nil {
 		return nil, fmt.Errorf("build the request: %w", err)
 	}
