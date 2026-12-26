@@ -5,7 +5,10 @@
 package oci
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -257,6 +260,21 @@ func Send(w http.ResponseWriter, r *http.Request, answer *registry.Answer) {
 		w.Header().Set("Warning", StaleWarning)
 	}
 	send(w, r, answer.Content)
+}
+
+// SendDocument answers with JSON about a package.
+func SendDocument(w http.ResponseWriter, r *http.Request, found *registry.Document, mediaType string) {
+	info, h := telemetry.Describe(r.Context()), w.Header()
+	info.Cache = found.Cache
+	if found.Stale != nil {
+		info.Err = found.Stale
+		h.Set("Warning", StaleWarning)
+	}
+	sum := sha256.Sum256(found.Body)
+	h.Set("Content-Type", mediaType)
+	h.Set("ETag", `"`+hex.EncodeToString(sum[:])+`"`)
+	h.Set("X-Content-Type-Options", "nosniff")
+	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(found.Body))
 }
 
 // Whole reports whether r asks for content from start to end. It makes r do so

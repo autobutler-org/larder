@@ -137,7 +137,7 @@ func npmGated(t *testing.T) (*npmRegistry, services) {
 	t.Helper()
 	n := newNPMRegistry(t)
 	s := gated(t)
-	s.npm = config.NPM{URL: n.URL, Private: []string{"@ours/*"}}
+	s.npm = config.Packages{URL: n.URL, Private: []string{"@ours/*"}}
 	return n, s
 }
 
@@ -408,7 +408,7 @@ func TestNPMRequestErrors(t *testing.T) {
 	if got := n.asked(""); len(got) > 1 {
 		t.Errorf("the registry was asked for %v", got)
 	}
-	s.npm = config.NPM{}
+	s.npm = config.Packages{}
 	if resp, body := s.start(t, nil).get(t, "/npm/left-pad"); resp.StatusCode != http.StatusNotFound || !strings.Contains(string(body), "npm.url") {
 		t.Errorf("without npm.url: %d %s", resp.StatusCode, body)
 	}
