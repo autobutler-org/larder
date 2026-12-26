@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"testing"
@@ -115,4 +116,64 @@ func TestRepositoryCannotBeMappedToAnothersContent(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Someone who can write to the database, and may push to "mine", tries to get
+// at a blob being uploaded to "private", or to move a tag.
+func TestForgedUploadsAndTagsAreRefused(t *testing.T) {
+	const secret, public = "private bytes", "public bytes!"
+	digest := func(content string) string { return keyFor("", content).Digest }
+	chunk := func(content string) Chunk {
+		return Chunk{Start: -1, Size: int64(len(content)), Reader: bytes.NewReader([]byte(content))}
+	}
+	for name, attack := range map[string]string{
+		"the upload, moved":          `UPDATE uploads SET repository = 'mine' WHERE id = '%[1]s'`,
+		"its segment, moved":         `UPDATE upload_segments SET upload = '%[2]s', start = 13 WHERE upload = '%[1]s'`,
+		"its object in a segment":    `UPDATE upload_segments SET object = (SELECT object FROM upload_segments WHERE upload = '%[1]s') WHERE upload = '%[2]s'`,
+		"its segment instead of one": `WITH gone AS (DELETE FROM upload_segments WHERE upload = '%[2]s') UPDATE upload_segments SET start = 1, upload = '%[2]s' WHERE upload = '%[1]s'`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, _ := newStore(t)
+			ids := map[string]string{}
+			for repository, content := range map[string]string{"private": secret, "mine": public} {
+				id, err := s.BeginUpload(t.Context(), repository)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := s.Append(t.Context(), repository, id, chunk(content)); err != nil {
+					t.Fatal(err)
+				}
+				ids[repository] = id
+			}
+			if _, err := s.pool.Exec(t.Context(), fmt.Sprintf(attack, ids["private"], ids["mine"])); err != nil {
+				t.Fatal(err)
+			}
+			for _, id := range ids {
+				for _, content := range []string{secret, public + secret} {
+					_ = s.FinishUpload(t.Context(), "mine", id, digest(content), Chunk{Start: -1, Reader: bytes.NewReader(nil)})
+					if opened, err := s.Get(t.Context(), Key{Hosted, "mine", KindBlob, digest(content)}); err == nil {
+						_ = opened.Close()
+						t.Errorf("the upload became %q", content)
+					}
+				}
+			}
+		})
+	}
+	t.Run("a tag, moved", func(t *testing.T) {
+		s, _ := newStore(t)
+		for tag, content := range map[string]string{"prod": secret, "dev": public} {
+			if err := s.PutManifest(t.Context(), HostedManifest{Repository: "r", Digest: digest(content), MediaType: "text/x", Raw: []byte(content), Tag: tag}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got, err := s.HostedTag(t.Context(), "r", "prod"); err != nil || got != digest(secret) {
+			t.Fatalf("%s, %v", got, err)
+		}
+		if _, err := s.pool.Exec(t.Context(), `UPDATE hosted_tags SET (digest, mac) = (SELECT digest, mac FROM hosted_tags WHERE tag = 'dev') WHERE tag = 'prod'`); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := s.HostedTag(t.Context(), "r", "prod"); !errors.Is(err, ErrDamaged) {
+			t.Errorf("%s, %v; want ErrDamaged", got, err)
+		}
+	})
 }

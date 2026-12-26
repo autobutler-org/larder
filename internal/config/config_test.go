@@ -39,6 +39,18 @@ func TestParse(t *testing.T) {
 	}
 }
 
+func TestHostedAlone(t *testing.T) {
+	text, _, _ := strings.Cut(minimal, "  upstreams:")
+	text += "  hosted: [autobutler/, team/images/]\n"
+	cfg, err := Parse([]byte(text))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.OCI.Hosted; len(got) != 2 || got[1] != "team/images/" {
+		t.Errorf("hosted %v", got)
+	}
+}
+
 func TestParseRejects(t *testing.T) {
 	tests := []struct{ name, text, want string }{
 		{"empty file", "", "oci.upstreams"},
@@ -75,6 +87,10 @@ func TestParseRejects(t *testing.T) {
 		{"trust everything", "oci: {trusted: ['*'], upstreams: {a.io: {url: https://a.io}}}\n", "oci.trusted"},
 		{"trust a whole word", "oci: {trusted: [a.io], upstreams: {a.io: {url: https://a.io}}}\n", "oci.trusted"},
 		{"trust an unknown upstream", "oci: {trusted: [b.io/x/], upstreams: {a.io: {url: https://a.io}}}\n", "oci.trusted"},
+		{"hosted prefix without a slash", minimal + "  hosted: [autobutler]\n", "ends in a slash"},
+		{"hosted prefix for everything", minimal + "  hosted: ['*']\n", "ends in a slash"},
+		{"hosted prefix with capitals", minimal + "  hosted: [Autobutler/]\n", "ends in a slash"},
+		{"hosted prefix of an upstream", minimal + "  hosted: [docker.io/autobutler/]\n", "docker.io is in oci.upstreams"},
 		{"upstream name with a slash", "oci: {upstreams: {a.io/x: {url: https://a.io}}}\n", "a.io/x"},
 	}
 	for _, tt := range tests {

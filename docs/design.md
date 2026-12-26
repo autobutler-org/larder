@@ -339,7 +339,7 @@ OpenTelemetry is part of the walking skeleton. Factory's `internal/telemetry` is
 | Saturation | `larder.storage.usage` | gauge, bytes | `kind` (`cache`, `hosted`) |
 | | `larder.bucket.requests.active`, `larder.bucket.requests.limit` | up-down counter | |
 | | `larder.fetches.active`, `larder.fetches.limit`, `larder.fetches.waiting` | gauge | `upstream` |
-| | `larder.uploads.active` | gauge | |
+| | `larder.uploads.active` | up-down counter | |
 | | `http.server.active_requests` | up-down counter | method |
 | | `db.client.connection.count`, `.max` | up-down counter | state |
 | | Go runtime memory and goroutines | standard | |
@@ -412,7 +412,18 @@ Set a lifecycle rule on the bucket that aborts unfinished multipart uploads afte
 
 Cached items are evicted least recently used first when the cache passes its limit. Hosted images are never evicted. One replica at a time runs cleanup, under a lease in Postgres.
 
-A push arrives in several requests, and each may reach a different replica. The upload session is a row in Postgres, and its chunks are parts in the bucket. How a digest and an encrypted stream continue on another replica is open; [issue 11](https://github.com/autobutler-org/larder/issues/11) has to settle it.
+### Uploads
+
+A push arrives in several requests, and each may reach a different replica. No digest or encrypted stream continues from one to the next:
+
+1. The upload is a row in Postgres that says how many bytes it has.
+2. The body of each request becomes an encrypted object of its own, a segment, with its own digest. Its row is signed together with the repository, the upload and the offset, so a segment cannot be moved to another upload.
+3. A segment is recorded in one transaction that checks the offset under a lock. When two replicas get the same chunk, one is recorded. The other is deleted and its client gets 416 with the current offset.
+4. At the end, a single segment whose digest matches becomes the blob as it is. This is what `docker push` causes, so its bytes are written once. Several segments are read back and joined into one new object, whose digest is checked like that of any other.
+
+A replica that dies during a chunk loses that chunk. The upload keeps its offset, and the unrecorded object has a `writing` row for cleanup.
+
+Tags are signed as well, with the data key of the manifest's object. The list of referrers is not: each manifest is read and asked for its subject before it is listed.
 
 ### Backup
 

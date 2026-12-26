@@ -33,9 +33,10 @@ const (
 func serveCommand() command {
 	return command{
 		name:    "serve",
-		summary: "Serve images from the configured upstreams.",
+		summary: "Serve images from the configured upstreams, and hosted ones.",
 		about: `Serve images from the configured upstreams until interrupted, for example
-docker pull localhost:8080/docker.io/library/alpine:3.22.
+docker pull localhost:8080/docker.io/library/alpine:3.22. Clients can push to the
+prefixes in oci.hosted.
 
 Run larder migrate first; an older database schema is refused. Any number of
 servers can share one database and one bucket.

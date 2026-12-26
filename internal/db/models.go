@@ -11,6 +11,7 @@ import (
 )
 
 type Content struct {
+	// Empty for a hosted repository, whose whole name is in repository.
 	Upstream   string
 	Repository string
 	Kind       string
@@ -39,6 +40,24 @@ type Fetch struct {
 	Until      time.Time
 }
 
+type HostedReferrer struct {
+	Repository string
+	Subject    string
+	Digest     string
+	Upstream   string
+	Kind       string
+}
+
+type HostedTag struct {
+	Repository string
+	Tag        string
+	Digest     string
+	Mac        []byte
+	UpdatedAt  time.Time
+	Upstream   string
+	Kind       string
+}
+
 type Manifest struct {
 	Upstream   string
 	Repository string
@@ -51,8 +70,9 @@ type Manifest struct {
 }
 
 type Object struct {
-	Name   string
-	State  string
+	Name  string
+	State string
+	// The digest wanted, or empty while a segment is written. Checked unless the state is writing.
 	Digest string
 	// Bytes before encryption.
 	Size         pgtype.Int8
@@ -108,4 +128,19 @@ type TokenKey struct {
 	Mac               []byte
 	RecoveryRecipient string
 	CreatedAt         time.Time
+}
+
+type Upload struct {
+	ID         string
+	Repository string
+	Size       int64
+	CreatedAt  time.Time
+	UpdatedAt  time.Time
+}
+
+type UploadSegment struct {
+	Upload string
+	Start  int64
+	Object string
+	Mac    []byte
 }

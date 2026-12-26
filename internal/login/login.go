@@ -46,17 +46,29 @@ func New(tokens *auth.Tokens, issuers *auth.Issuers, publicURL string, tel *tele
 	return &Gate{tokens: tokens, issuers: issuers, publicURL: strings.TrimSuffix(publicURL, "/"), tel: tel}
 }
 
+// What a scope asks for.
+const (
+	ActionsPull = "pull"
+	ActionsPush = "pull,push"
+)
+
 type callerKey struct{}
 
 // Require passes on requests with a working token and answers all others.
 func (g *Gate) Require(next http.Handler) http.Handler {
+	return g.RequireScope(func(*http.Request) string { return "" }, next)
+}
+
+// RequireScope is Require for the container registry protocol. scope says what
+// token a request needs, from the request alone, so a client can ask for it.
+func (g *Gate) RequireScope(scope func(*http.Request) string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		challenge := func() { w.Header().Set("WWW-Authenticate", `Basic realm="larder"`) }
 		if registry := strings.HasPrefix(r.URL.Path, "/v2/"); registry {
 			info := telemetry.Describe(r.Context())
 			info.Protocol, info.Operation, info.Route = "oci", "login", "/v2/{other}"
 			w.Header().Set("Docker-Distribution-Api-Version", "registry/2.0")
-			challenge = func() { g.challenge(w, r, "", "") }
+			challenge = func() { g.challenge(w, r, scope(r), "") }
 		}
 		caller, ok := g.check(w, r, challenge)
 		if !ok {
@@ -133,17 +145,34 @@ func (g *Gate) refuse(w http.ResponseWriter, r *http.Request, err error, challen
 // CanRead reports whether the caller of a request that passed Require may read
 // name, or answers it. The answer is the same whatever larder has.
 func (g *Gate) CanRead(w http.ResponseWriter, r *http.Request, name string) bool {
-	caller, _ := r.Context().Value(callerKey{}).(auth.Caller)
-	if caller.CanRead(name) {
-		return true
-	}
-	if caller.Scoped {
+	return MayRead(r, name) || g.deny(w, r, name, ActionsPull)
+}
+
+// CanPush does the same for pushing and deleting.
+func (g *Gate) CanPush(w http.ResponseWriter, r *http.Request, name string) bool {
+	return caller(r).CanPush(name) || g.deny(w, r, name, ActionsPush)
+}
+
+// MayRead is CanRead without an answer.
+func MayRead(r *http.Request, name string) bool { return caller(r).CanRead(name) }
+
+func caller(r *http.Request) auth.Caller {
+	c, _ := r.Context().Value(callerKey{}).(auth.Caller)
+	return c
+}
+
+// Scope names access to a repository as the container registry protocol does.
+func Scope(name, actions string) string { return "repository:" + name + ":" + actions }
+
+// deny always returns false.
+func (g *Gate) deny(w http.ResponseWriter, r *http.Request, name, actions string) bool {
+	status := http.StatusForbidden
+	if caller(r).Scoped {
 		// The client can fetch a token for this repository, if its login may.
-		g.challenge(w, r, "repository:"+name+":pull", "insufficient_scope")
-		Fail(w, http.StatusUnauthorized, "DENIED", "the token does not give access to this repository")
-		return false
+		g.challenge(w, r, Scope(name, actions), "insufficient_scope")
+		status = http.StatusUnauthorized
 	}
-	Fail(w, http.StatusForbidden, "DENIED", "the token does not give access to this repository")
+	Fail(w, status, "DENIED", "the token does not give access to this repository")
 	return false
 }
 
@@ -214,7 +243,8 @@ func scopes(values []string) (want auth.Access, ok bool) {
 				switch action {
 				case "pull":
 					want.Read = append(want.Read, name)
-				case "push":
+				case "push", "delete":
+					// Whoever may push may delete.
 					want.Push = append(want.Push, name)
 				}
 			}

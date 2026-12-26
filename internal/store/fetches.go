@@ -96,21 +96,21 @@ func held(rows int64, err error) error {
 // Renew makes the lease last for leaseTime from now. A lease that ran out
 // cannot be renewed, whether or not someone else has the item.
 func (l *Lease) Renew(ctx context.Context) error {
-	return l.query(ctx, "renew", func(ctx context.Context, q *db.Queries) error {
+	return l.store.query(ctx, "renew", func(ctx context.Context, q *db.Queries) error {
 		return held(q.RenewFetch(ctx, db.RenewFetchParams{Fence: l.fence, Seconds: leaseTime.Seconds()}))
 	})
 }
 
 // Release gives the item up, so that anyone may claim it at once.
 func (l *Lease) Release(ctx context.Context) error {
-	return l.query(ctx, "release", func(ctx context.Context, q *db.Queries) error { return held(q.EndFetch(ctx, l.fence)) })
+	return l.store.query(ctx, "release", func(ctx context.Context, q *db.Queries) error { return held(q.EndFetch(ctx, l.fence)) })
 }
 
 // Fail gives the item up and lets all servers remember why for a while. A tag
 // the upstream no longer has must be asked for again after that, also if the
 // upstream is down then.
 func (l *Lease) Fail(ctx context.Context, failure Failure, remember time.Duration) error {
-	return l.query(ctx, "fail", func(ctx context.Context, _ *db.Queries) error {
+	return l.store.query(ctx, "fail", func(ctx context.Context, _ *db.Queries) error {
 		return pgx.BeginFunc(ctx, l.store.pool, func(tx pgx.Tx) error {
 			q := db.New(tx)
 			if err := held(q.FailFetch(ctx, db.FailFetchParams{Fence: l.fence, Failure: string(failure), Seconds: remember.Seconds()})); err != nil {
@@ -130,7 +130,7 @@ func (l *Lease) Fail(ctx context.Context, failure Failure, remember time.Duratio
 // Confirm ends the lease without storing anything. If the item is a tag, it
 // records that the tag points to digest now.
 func (l *Lease) Confirm(ctx context.Context, digest string) error {
-	return l.query(ctx, "confirm", func(ctx context.Context, _ *db.Queries) error {
+	return l.store.query(ctx, "confirm", func(ctx context.Context, _ *db.Queries) error {
 		return pgx.BeginFunc(ctx, l.store.pool, func(tx pgx.Tx) error {
 			q := db.New(tx)
 			if err := held(q.EndFetch(ctx, l.fence)); err != nil {
@@ -156,24 +156,6 @@ func (l *Lease) point(ctx context.Context, q *db.Queries, digest string) error {
 type keyError struct{ error }
 
 func (e keyError) Unwrap() error { return e.error }
-
-// query is the store's, except that a lost lease and a keyError are not
-// reported as failures of the database.
-func (l *Lease) query(ctx context.Context, operation string, do func(context.Context, *db.Queries) error) error {
-	var apart error
-	err := l.store.query(ctx, operation, func(ctx context.Context, q *db.Queries) error {
-		err := do(ctx, q)
-		if _, ok := errors.AsType[keyError](err); ok || errors.Is(err, ErrLeaseLost) {
-			apart = err
-			return nil
-		}
-		return err
-	})
-	if apart != nil {
-		return apart
-	}
-	return err
-}
 
 // Pause keeps every server from asking upstream for a time. A longer pause
 // that is already there stays.

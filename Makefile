@@ -35,6 +35,11 @@ TEST_DATABASE_URL := postgres://larder:larder@127.0.0.1:$(POSTGRES_PORT)/larder?
 LARGE_PULL_RATE ?= 6
 TEST_S3_URL := http://larder:larder-secret@127.0.0.1:$(S3_PORT)
 
+# The conformance suite of the OCI distribution specification, v1.1.1. It is a
+# test package, so it cannot be a tool in go.mod. Go's checksum database
+# vouches for what this version is.
+CONFORMANCE := github.com/opencontainers/distribution-spec/conformance@v0.0.0-20250123160558-a139cc423184
+
 ##@ General
 
 .PHONY: help
@@ -90,10 +95,18 @@ services/down: ## Remove the test Postgres and S3 server with their data
 	docker compose down --volumes
 
 .PHONY: test/docker
-test/docker: ## Pull an image from Docker Hub through larder with the Docker CLI (Linux only, after make services/up; CI runs it)
+test/docker: ## Pull and push with the real docker, buildx, helm and cosign (Linux only, after make services/up; CI runs it)
 	[ "$$(uname)" = Linux ] || { echo "Docker Desktop cannot reach a loopback address on this machine. Run this on Linux; CI does."; exit 1; }
 	docker info >/dev/null 2>&1 || { echo "Docker is not running. Start the docker daemon, then try again."; exit 1; }
-	LARDER_TEST_DOCKER=1 LARDER_TEST_DATABASE_URL='$(TEST_DATABASE_URL)' LARDER_TEST_S3_URL='$(TEST_S3_URL)' $(GO) test -count=1 -run TestDockerPull ./internal/server
+	for tool in helm cosign; do command -v $$tool >/dev/null || { echo "$$tool is not on PATH. Install it, then try again."; exit 1; }; done
+	LARDER_TEST_DOCKER=1 LARDER_TEST_DATABASE_URL='$(TEST_DATABASE_URL)' LARDER_TEST_S3_URL='$(TEST_S3_URL)' $(GO) test -count=1 -run 'TestDocker|TestHelmAndCosign' ./internal/server
+
+.PHONY: test/conformance
+test/conformance: ## Run the OCI distribution conformance suite against larder (after make services/up; needs the network once)
+	mkdir -p ./build
+	dir="$$($(GO) mod download -json $(CONFORMANCE) | sed -n 's/^.*"Dir": "\(.*\)".*$$/\1/p')" && [ -n "$$dir" ] && \
+		$(GO) -C "$$dir" test -c -o "$(CURDIR)/build/conformance.test" .
+	LARDER_TEST_CONFORMANCE='$(CURDIR)/build/conformance.test' LARDER_TEST_DATABASE_URL='$(TEST_DATABASE_URL)' LARDER_TEST_S3_URL='$(TEST_S3_URL)' $(GO) test -count=1 -run TestConformance ./internal/server
 
 .PHONY: test/large-pull
 test/large-pull: ## Pull an uncached 2 GiB layer from a slow upstream with Docker and containerd, in about 7 minutes (Linux only, after make services/up)
