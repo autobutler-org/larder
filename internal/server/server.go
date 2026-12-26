@@ -21,6 +21,7 @@ import (
 	"github.com/autobutler-org/larder/internal/login"
 	"github.com/autobutler-org/larder/internal/npm"
 	"github.com/autobutler-org/larder/internal/oci"
+	"github.com/autobutler-org/larder/internal/pub"
 	"github.com/autobutler-org/larder/internal/registry"
 	"github.com/autobutler-org/larder/internal/replica"
 	"github.com/autobutler-org/larder/internal/store"
@@ -59,7 +60,7 @@ func New(ctx context.Context, cfg config.Config, tel *telemetry.Telemetry) (*Ser
 		st.Close()
 		return nil, err
 	}
-	reg, err := registry.New(cfg.OCI, cfg.NPM, cfg.Go, policy, st, tel)
+	reg, err := registry.New(cfg.OCI, cfg.NPM, cfg.Pub, cfg.Go, policy, st, tel)
 	if err != nil {
 		st.Close()
 		return nil, err
@@ -84,6 +85,7 @@ func New(ctx context.Context, cfg config.Config, tel *telemetry.Telemetry) (*Ser
 	packages := npm.Handler(reg, gate)
 	mux.Handle("/", packages)
 	mux.Handle("/npm/", packages)
+	mux.Handle("/pub/", pub.Handler(reg, gate))
 	mux.Handle("/v2/", oci.Handler(reg, st, gate))
 	var index *goindex.Reader
 	if cfg.Go != nil {

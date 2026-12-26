@@ -72,6 +72,12 @@ func (g *Gate) RequireScope(scope func(*http.Request) string, next http.Handler)
 		} else if strings.HasPrefix(r.URL.Path, "/npm/") {
 			info := telemetry.Describe(r.Context())
 			info.Protocol, info.Operation, info.Route = "npm", "login", "/npm/{other}"
+		} else if strings.HasPrefix(r.URL.Path, "/pub/") {
+			info := telemetry.Describe(r.Context())
+			info.Protocol, info.Operation, info.Route = "pub", "login", "/pub/{other}"
+			challenge = func() {
+				w.Header().Set("WWW-Authenticate", PubMessage("log in with a larder token: dart pub token add "+g.Address(r)+"/pub"))
+			}
 		}
 		if strings.HasPrefix(r.URL.Path, "/go/") {
 			info := telemetry.Describe(r.Context())
@@ -183,19 +189,36 @@ func (g *Gate) deny(w http.ResponseWriter, r *http.Request, name, actions string
 	return false
 }
 
+// Address returns the address clients use for larder, without a slash at its
+// end.
+func (g *Gate) Address(r *http.Request) string {
+	if g.publicURL != "" {
+		return g.publicURL
+	}
+	// Only on a loopback address, where the client is on this machine.
+	here := url.URL{Scheme: "http", Host: r.Host}
+	if r.TLS != nil {
+		here.Scheme = "https"
+	}
+	return here.String()
+}
+
+// PubMessage is a WWW-Authenticate header with a message. dart pub shows its
+// users nothing else of a 401 or a 403.
+func PubMessage(message string) string {
+	message = strings.Map(func(c rune) rune {
+		if c < ' ' || c > '~' {
+			return ' '
+		}
+		return c
+	}, message)
+	return `Bearer realm="pub", message="` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(message) + `"`
+}
+
 // challenge tells a container client where to get a token. scope must be free
 // of quotes.
 func (g *Gate) challenge(w http.ResponseWriter, r *http.Request, scope, failure string) {
-	base := g.publicURL
-	if base == "" {
-		// Only on a loopback address, where the client is on this machine.
-		here := url.URL{Scheme: "http", Host: r.Host}
-		if r.TLS != nil {
-			here.Scheme = "https"
-		}
-		base = here.String()
-	}
-	value := `Bearer realm="` + base + TokenPath + `",service="larder"`
+	value := `Bearer realm="` + g.Address(r) + TokenPath + `",service="larder"`
 	if scope != "" {
 		value += `,scope="` + scope + `"`
 	}

@@ -204,9 +204,9 @@ Details that are easy to get wrong:
 - **Every path is gated**, including files already in the cache, HEAD requests and digest pulls.
 - **OCI children inherit.** Child manifests and layers are served only through a manifest that passed the gate. Signatures and attestations follow the image they describe, if they hold nothing else: anyone can push an image that claims to describe an old one. What a denied manifest names is denied, unless an allowed one names it.
 - **Refused content is not stored.** Only its digest, the digests it names and the time are recorded, each row with an HMAC. A release removed upstream before it is old enough is therefore gone.
-- **npm times count as of the last answer.** A stale document proves only that a version existed when the registry sent it.
+- **npm and pub times count as of the last answer.** A stale document proves only that a version existed when the registry sent it.
   So a version must have been old enough then. Once one was, a signed record of its publish time and checksum lets larder
-  serve its tarball without the document, also after the registry removes it. When the registry was last asked is not
+  serve its file without the document, also after the registry removes it. When the registry was last asked is not
   signed, as [Claims](#claims) says, so someone who can write to the database could hide such a removal.
 - **OCI tag watch.** Hourly, Larder lists tags for image repositories used in the last 30 days and records new or moved ones with HEAD requests. Their clock then starts at release instead of at first use. The first listing of a repository is a baseline and grants no age. Afterwards new tags are checked first, then tags clients ask for, then the rest in turn, at most 100 per repository and run. The claim on a repository is a row in `fetches`, as in [Claims](#claims), so another replica takes over from one that dies.
 - **Sightings.** What Larder learned from a HEAD request or from Docker Hub is a row of its own, with an HMAC: upstream, repository, digest and time. It lacks the children, so only reading the manifest creates the record that layers need. A decision uses the earlier of both times, and a sighting is only ever replaced by an earlier one.

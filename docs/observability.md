@@ -57,8 +57,9 @@ down never delays a request; larder drops data and logs a warning. JSON logs go 
 
 `go.memory.limit` appears as well when `GOMEMLIMIT` is set.
 
-`protocol` is `oci`, `npm`, `go`, or `auth` for the token endpoints, whose `operation` is `token` or `oidc`. The operations of
-`npm` are `package` (a document), `version`, `dist_tags`, `tarball`, `ping` and `other`. A registry request without
+`protocol` is `oci`, `npm`, `go`, `pub`, or `auth` for the token endpoints, whose `operation` is `token` or `oidc`. The
+operations of `npm` are `package` (a document), `version`, `dist_tags`, `tarball`, `ping` and `other`. Those of `pub` are
+`package` (a listing), `advisories`, `archive` and `other`. A registry request without
 a working login has the operation `login`. Container clients send one first to learn how to log in, so those are normal.
 For hosted repositories, `upload` is every request that sends a blob, `push` stores a manifest, and `delete`, `tags` and
 `referrers` are what they say. `manifest` and `blob` are pulls.
