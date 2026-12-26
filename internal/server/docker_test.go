@@ -90,11 +90,16 @@ func newClient(t *testing.T, l *larder, front string) client {
 	return c
 }
 
-func (c client) run(t *testing.T, stdin, command string, args ...string) string {
+func (c client) try(t *testing.T, stdin, command string, args ...string) ([]byte, error) {
 	t.Helper()
 	cmd := exec.CommandContext(t.Context(), command, args...)
 	cmd.Dir, cmd.Stdin = c.dir, strings.NewReader(stdin)
-	out, err := cmd.CombinedOutput()
+	return cmd.CombinedOutput()
+}
+
+func (c client) run(t *testing.T, stdin, command string, args ...string) string {
+	t.Helper()
+	out, err := c.try(t, stdin, command, args...)
 	if err != nil {
 		t.Fatalf("%s %v: %v\n%s\n%s", command, args, err, out, c.l.logs)
 	}
@@ -118,7 +123,14 @@ func TestDockerPush(t *testing.T) {
 	c.run(t, survivor.token, "docker", "login", "--username", "anyone", "--password-stdin", c.host)
 	image := c.host + "/ours/app:v1"
 	c.run(t, "", "docker", "build", "--tag", image, ".")
-	c.run(t, "", "docker", "push", image)
+	if out, err := c.try(t, "", "docker", "push", image); err != nil {
+		// Docker's classic image store sends a lost upload again by itself. The
+		// containerd one gives up, and its user runs the command again.
+		if !strings.Contains(c.run(t, "", "docker", "info", "--format", "{{.DriverStatus}}"), "io.containerd.snapshotter") {
+			t.Fatalf("the push did not survive: %v\n%s\n%s", err, out, c.l.logs)
+		}
+		c.run(t, "", "docker", "push", image)
+	}
 	c.run(t, "", "docker", "image", "rm", image)
 	c.run(t, "", "docker", "pull", image)
 	c.run(t, "", "docker", "image", "rm", image)
