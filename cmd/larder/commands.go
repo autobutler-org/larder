@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/autobutler-org/larder/internal/config"
+	"github.com/autobutler-org/larder/internal/db"
 )
 
 // command is one entry of the command table. Dispatch and all help are
@@ -34,6 +35,8 @@ type runner func(ctx context.Context, stdout, stderr io.Writer) int
 func commands() []command {
 	return []command{
 		configCheckCommand(),
+		migrateCommand(),
+		serveCommand(),
 		versionCommand(),
 	}
 }
@@ -69,6 +72,41 @@ func configCheckCommand() command {
 			}
 		},
 	}
+}
+
+func migrateCommand() command {
+	return command{
+		name:    "migrate",
+		summary: "Create or update the database schema.",
+		about: `Apply every pending migration to the database named by database.url_file. The
+migrations are built into this binary. It is safe to run several at once and to
+repeat. Run it before larder serve, and before an upgrade.`,
+		setup: func(fs *flag.FlagSet) runner {
+			path := configFlag(fs)
+			return func(ctx context.Context, stdout, stderr io.Writer) int {
+				applied, version, err := migrate(ctx, *path)
+				if err != nil {
+					fmt.Fprintf(stderr, "larder: %v\n", err)
+					return 1
+				}
+				fmt.Fprintf(stdout, "applied %d migrations; the schema is at version %d\n", applied, version)
+				return 0
+			}
+		},
+	}
+}
+
+func migrate(ctx context.Context, path string) (applied, version int, err error) {
+	cfg, err := loadConfig(path)
+	if err != nil {
+		return 0, 0, err
+	}
+	pool, err := db.Open(ctx, cfg.Database.URLFile)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer pool.Close()
+	return db.Migrate(ctx, pool)
 }
 
 func configFlag(fs *flag.FlagSet) *string {

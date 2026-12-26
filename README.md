@@ -7,13 +7,19 @@ A small, self-hosted artifact registry, meant to replace JFrog Artifactory.
 - OCI images and artifacts
 - Post-quantum encryption of stored artifacts
 
-Larder is at the start of development and cannot serve anything yet. The
+Larder is at the start of development. Today it pulls container images through and caches them in an
+S3-compatible bucket, with the metadata in Postgres. Any number of servers can share both. It has no login, no age gate
+and no encryption yet, so it only listens on the local machine. Do not deploy it. The
 [issues](https://github.com/autobutler-org/larder/issues) hold the build order, and [docs/design.md](docs/design.md) has
 the plan.
 
 ```sh
 make setup build
-./build/larder --help
+./build/larder migrate --config larder.yaml
+./build/larder serve --config larder.yaml
+docker pull localhost:8080/docker.io/library/alpine:3.22
 ```
 
-[CONTRIBUTING.md](CONTRIBUTING.md) says how to work on it.
+[docs/configuration.md](docs/configuration.md) has an example configuration, and
+[docs/observability.md](docs/observability.md) covers metrics, traces and logs. [CONTRIBUTING.md](CONTRIBUTING.md) says
+how to work on it.

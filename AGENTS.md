@@ -14,7 +14,15 @@ cmd/larder/       the binary: the command table (commands.go) that dispatch and 
 internal/config/  the configuration file: strict parsing and validation
 internal/testenv/ a Postgres schema and an S3 bucket of its own for each test that asks
 compose.yaml      the Postgres and the S3-compatible server the tests use
-docs/             design.md (the v1 plan), configuration.md (the settings that work today)
+internal/server/  puts the parts below together; its tests run larder against a fake registry and OTLP collector
+internal/oci/     the HTTP handlers for the OCI distribution API; no caching rules
+internal/registry/ the pull-through cache: store first, then upstream, verify, store, serve; no HTTP serving
+internal/upstream/ requests to a remote registry, and its login (go-containerregistry); no digests, no storage
+internal/store/   stored content: objects in the bucket and their rows in Postgres, and the order both are written in
+internal/db/      the Postgres pool, migrations/ and the sqlc output of sql/queries/; no rules
+internal/telemetry/ OpenTelemetry providers, instruments, and the HTTP server and client instrumentation
+docs/             design.md (the v1 plan), configuration.md (the settings that work today), observability.md (the
+                  metric catalog, which a test checks)
 ```
 
 ## Make targets
@@ -35,7 +43,13 @@ Use the Makefile, not ad-hoc commands. `make help` lists the targets. Before pus
 - Wrap errors with context: `fmt.Errorf("...: %w", err)`.
 - No mutable package-level state. The version variables are `var` only because `-ldflags -X` needs it.
 - Logs use `log/slog` with key-value pairs. Never log a credential, a token or a URL's query string.
+- The server is stateless. Nothing may live only in memory or on disk if another server would need it.
 - The binary builds with `CGO_ENABLED=0`.
+- After changing `sql/queries` or a migration, run `make generate`. Never edit a merged migration; add one.
+- A new metric or label needs a row in `docs/observability.md`. Label values come from fixed lists or the
+  configuration, never from a client or an upstream.
+- A new request path sets its route, operation and outcome through `telemetry.Describe`, and joins
+  `TestSecretsAreNotExported`.
 
 ## Tests
 

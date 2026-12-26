@@ -1,7 +1,7 @@
 // Package config reads and checks larder's configuration file. Parsing is
 // strict: a key larder does not know is an error, so a misspelled setting
-// cannot be silently ignored. The package opens no other file and makes no
-// network call.
+// cannot be silently ignored. Secrets are never in that file; it names files
+// the platform provides. The package makes no network call.
 package config
 
 import (
@@ -11,6 +11,8 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -22,8 +24,25 @@ import (
 // uses it; docs/design.md has the ones still to come.
 type Config struct {
 	// Listen is the address to serve on.
-	Listen string `yaml:"listen"`
-	OCI    OCI    `yaml:"oci"`
+	Listen   string   `yaml:"listen"`
+	Database Database `yaml:"database"`
+	Storage  Storage  `yaml:"storage"`
+	OCI      OCI      `yaml:"oci"`
+}
+
+// Database is the Postgres database that holds all metadata.
+type Database struct {
+	// URLFile holds one line, a postgres:// URL.
+	URLFile string `yaml:"url_file"`
+}
+
+// Storage is the S3-compatible bucket that holds all artifacts.
+type Storage struct {
+	Endpoint string `yaml:"endpoint"`
+	Region   string `yaml:"region"`
+	Bucket   string `yaml:"bucket"`
+	// CredentialsFile holds one line, access_key:secret_key.
+	CredentialsFile string `yaml:"credentials_file"`
 }
 
 // OCI configures the container registry side.
@@ -36,6 +55,12 @@ type OCI struct {
 // Upstream is one remote registry.
 type Upstream struct {
 	URL string `yaml:"url"`
+	// CredentialsFile holds one line, username:password. Empty means larder
+	// pulls anonymously.
+	CredentialsFile string `yaml:"credentials_file"`
+	// Trace sends the W3C trace context to this upstream. Set it only for
+	// registries we run.
+	Trace bool `yaml:"trace"`
 }
 
 var (
@@ -46,7 +71,7 @@ var (
 // Parse reads and validates a configuration file's contents. The error lists
 // every problem found.
 func Parse(raw []byte) (Config, error) {
-	cfg := Config{Listen: "127.0.0.1:8080"}
+	cfg := Config{Listen: "127.0.0.1:8080", Storage: Storage{Region: "us-east-1"}}
 	dec := yaml.NewDecoder(bytes.NewReader(raw))
 	dec.KnownFields(true)
 	if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
@@ -70,8 +95,18 @@ func Parse(raw []byte) (Config, error) {
 
 func (c Config) validate() error {
 	var errs []error
-	if _, _, err := net.SplitHostPort(c.Listen); err != nil {
+	host, _, err := net.SplitHostPort(c.Listen)
+	switch ip := net.ParseIP(host); {
+	case err != nil:
 		errs = append(errs, fmt.Errorf("listen %q is not an address such as 127.0.0.1:8080", c.Listen))
+	case host != "localhost" && (ip == nil || !ip.IsLoopback()):
+		errs = append(errs, fmt.Errorf("listen %q must be a loopback address, because larder has no login yet", c.Listen))
+	}
+	errs = append(errs, checkFile("database.url_file", c.Database.URLFile),
+		checkURL("storage.endpoint", c.Storage.Endpoint, "https://nyc3.digitaloceanspaces.com"),
+		checkFile("storage.credentials_file", c.Storage.CredentialsFile))
+	if c.Storage.Bucket == "" {
+		errs = append(errs, errors.New("storage.bucket is required"))
 	}
 	if len(c.OCI.Upstreams) == 0 {
 		errs = append(errs, errors.New("oci.upstreams needs at least one registry, for example docker.io: {url: https://registry-1.docker.io}"))
@@ -92,18 +127,51 @@ func (c Config) validate() error {
 	return errors.Join(errs...)
 }
 
-// validate never puts the URL in its error, since it can hold a password.
 func (u Upstream) validate() error {
-	parsed, err := url.Parse(u.URL)
-	switch {
-	case err != nil:
-		return errors.New("url is not a valid URL")
-	case parsed.Scheme != "https" && parsed.Scheme != "http" || parsed.Host == "":
-		return errors.New("url must be an http or https address, for example https://registry-1.docker.io")
-	case parsed.User != nil:
-		return errors.New("url must not contain credentials")
-	case strings.Trim(parsed.Path, "/") != "" || parsed.RawQuery != "" || parsed.Fragment != "":
-		return errors.New("url must have no path, query or fragment")
+	if err := checkURL("url", u.URL, "https://registry-1.docker.io"); err != nil {
+		return err
+	}
+	if u.CredentialsFile != "" {
+		return checkFile("credentials_file", u.CredentialsFile)
 	}
 	return nil
+}
+
+// checkURL never puts the URL in its error, since it can hold a password.
+func checkURL(key, raw, example string) error {
+	parsed, err := url.Parse(raw)
+	switch {
+	case err != nil:
+		return fmt.Errorf("%s is not a valid URL", key)
+	case parsed.Scheme != "https" && parsed.Scheme != "http" || parsed.Host == "":
+		return fmt.Errorf("%s must be an http or https address, for example %s", key, example)
+	case parsed.User != nil:
+		return fmt.Errorf("%s must not contain credentials", key)
+	case strings.Trim(parsed.Path, "/") != "" || parsed.RawQuery != "" || parsed.Fragment != "":
+		return fmt.Errorf("%s must have no path, query or fragment", key)
+	}
+	return nil
+}
+
+func checkFile(key, path string) error {
+	switch {
+	case path == "":
+		return fmt.Errorf("%s is required; it names a file that holds the secret", key)
+	case !filepath.IsAbs(path):
+		return fmt.Errorf("%s must be an absolute path", key)
+	}
+	return nil
+}
+
+// ReadPair reads a file with one line, name:secret.
+func ReadPair(path string) (name, secret string, err error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", "", fmt.Errorf("read the credentials: %w", err)
+	}
+	name, secret, ok := strings.Cut(strings.TrimSpace(string(raw)), ":")
+	if !ok || name == "" || secret == "" {
+		return "", "", fmt.Errorf("%s must hold one line, name:secret", path)
+	}
+	return name, secret, nil
 }
