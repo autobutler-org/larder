@@ -34,6 +34,9 @@ npm:
 go:
   url: https://proxy.golang.org
   private: [github.com/autobutler-org/private-*]
+pub:
+  url: https://pub.dev
+  private: ["autobutler_*"]
 ```
 
 | Key | Default | Meaning |
@@ -54,14 +57,14 @@ go:
 | `age_gate.exceptions_file` | none | Absolute path of the [exceptions file](#exceptions) |
 | `oci.trusted` | none | Images that need no age: prefixes that end in a slash, or full names, each starting with a name from `oci.upstreams` |
 | `oci.fresh_for` | `5m` | How long a tag is served before larder asks its upstream again, at most `7d` |
-| `oci.upstreams` | none | Registries to cache, by the first path segment clients use. None can be called `npm`. There must be an upstream, a hosted prefix or `npm.url` |
+| `oci.upstreams` | none | Registries to cache, by the first path segment clients use. None can be called `npm` or `pub`. There must be an upstream, a hosted prefix, `npm.url`, `go.url` or `pub.url` |
 | `oci.upstreams.<name>.url` | none, required | The registry's `https` or `http` address, with no path and no credentials |
 | `oci.upstreams.<name>.credentials_file` | none | Absolute path of a file with one line, `username:password`. Without it larder pulls anonymously |
 | `oci.upstreams.<name>.hub_url` | `https://hub.docker.com` if `url` is `https://registry-1.docker.io`, else none | Address of the API that says when a tag was pushed to Docker Hub. Set it for an upstream that mirrors Docker Hub. Larder believes what it says, so name nothing else. It gets no credentials |
 | `oci.upstreams.<name>.trace` | `false` | Send the W3C `traceparent` header to this upstream. Only for registries you run |
 | `oci.upstreams.<name>.max_fetches` | `16` | The most fetches from it at once, for each server. More wait |
-| `oci.hosted` | none | Prefixes of the repositories clients push to, such as `autobutler/`. Each ends in a slash, and none may start with the name of an upstream, `npm` or `go`; see [below](#pushing) |
-| `npm.url` | none | The npm registry to cache, an `https` or `http` address with no path and no credentials. Without it larder serves no packages |
+| `oci.hosted` | none | Prefixes of the repositories clients push to, such as `autobutler/`. Each ends in a slash, and none may start with the name of an upstream, `npm`, `go` or `pub`; see [below](#pushing) |
+| `npm.url` | none | The npm registry to cache, an `https` or `http` address with no path and no credentials. Without it larder serves no npm packages |
 | `npm.private` | none | Packages larder never asks the registry for: scopes such as `@autobutler/*`, or full names. Capital letters make no difference |
 | `npm.fresh_for` | `5m` | How long a package document is served before larder asks the registry again, at most `7d` |
 | `npm.max_fetches` | `16` | As for `oci.upstreams`. A package document can take 128 MiB in memory |
@@ -69,6 +72,10 @@ go:
 | `go.index` | `https://index.golang.org` | The index that says when the mirror first had each version |
 | `go.sumdb` | `sum.golang.org` | The checksum database to pass on: a name, and an address after a space if it is not `https://` and the name |
 | `go.private` | none | Patterns, as in `GOPRIVATE`, of modules larder never asks anyone for |
+| `pub.url` | none | The Dart package registry to cache, `https://pub.dev`, with no path and no credentials. Without it larder serves no Dart packages |
+| `pub.private` | none | Packages larder never asks the registry for: full names, or the start of names and a `*`, such as `autobutler_*`. Capital letters make no difference |
+| `pub.fresh_for` | `5m` | As for `npm` |
+| `pub.max_fetches` | `16` | As for `oci.upstreams` |
 | `auth.issuers`, `auth.rules` | none | Logins from GitHub Actions and Kubernetes; see [below](#logins-without-a-stored-token) |
 
 No secret goes in this file. Each `_file` setting names a file the platform provides, such as a mounted Kubernetes
@@ -225,8 +232,9 @@ A name in `--read`, `--push` or a rule is one of:
 - a prefix that ends in a slash, such as `docker.io/library/`
 - one full name, such as `docker.io/library/alpine`
 
-Names of packages start with `npm/`: `npm/` for all, `npm/@babel/` for a scope, `npm/left-pad` for one. The name of a Go
-module is `go/` and its path, such as `go/github.com/autobutler-org/`.
+Names of npm packages start with `npm/`: `npm/` for all, `npm/@babel/` for a scope, `npm/left-pad` for one. The name of
+a Go module is `go/` and its path, such as `go/github.com/autobutler-org/`. Names of Dart packages start with `pub/`:
+`pub/` for all, `pub/path` for one.
 
 Access to push includes access to read and to delete. Packages and modules can only be read.
 
@@ -292,7 +300,8 @@ seen and when it becomes available.
 - **A lost record** starts the clock again. A record that something else than larder changed is ignored, which refuses the
   image and logs an error, until someone deletes the row.
 
-- **npm packages** go by the time the registry says a version was published; see [npm packages](#npm-packages).
+- **npm and Dart packages** go by the time the registry says a version was published; see [npm packages](#npm-packages)
+  and [Dart and Flutter packages](#dart-and-flutter-packages).
 - **Go modules** go by the time the public Go index has for a version; see [Go modules](#go-modules).
 
 Larder starts with no records of images, so under `enforce` every image is refused at first. Run with `mode: observe` for one
@@ -342,6 +351,7 @@ allow:
     expires: 2027-01-08
 deny:
   - {protocol: npm, name: bad-package, version: "*", reason: malware report}
+  - {protocol: pub, name: bad_package, version: 1.2.0+3, reason: malware report}
   - {protocol: oci, name: docker.io/evil/app, version: "*", reason: malware report}
   - {protocol: oci, name: docker.io/evil/other, digest: "sha256:…", reason: malware report}
   - {protocol: go, name: example.com/evil, version: v1.2.3, reason: malware report}
@@ -427,6 +437,59 @@ registry=https://larder.example.com/npm/
 
 Larder serves packages, single versions, tags and tarballs. Publishing, `npm login`, `npm search` and `npm audit` get
 an error that says what to do instead. The audit that `npm install` runs by itself does not make it fail.
+
+## Dart and Flutter packages
+
+Set `pub.url`. Then give `dart` a token and point it at larder:
+
+```sh
+export PUB_HOSTED_URL=https://larder.example.com/pub
+export LARDER_TOKEN=...   # from larder token create, or /auth/oidc in CI
+dart pub token add "$PUB_HOSTED_URL" --env-var LARDER_TOKEN
+```
+
+`dart` reads `LARDER_TOKEN` each time, so both variables must stay set. It sends tokens only over `https`, or to this
+machine. When larder answers that a token does not work, `dart` forgets it, and the last command is needed again.
+
+### In CI
+
+`pubspec.lock` names the host of each package. **The committed file must keep naming `https://pub.dev`**: larder's
+address is of no use to anyone outside, and does not belong in a public repository. Change the job's own copy instead,
+after the three lines above and before anything that gets packages:
+
+```sh
+sed -i.orig "s|\"https://pub.dev\"|\"$PUB_HOSTED_URL\"|" pubspec.lock
+flutter pub get --enforce-lockfile   # or dart pub get
+```
+
+The checksums in the file stay as they are, and `dart` checks each archive against them. A job that commits files must
+first put the lockfile back, with `mv pubspec.lock.orig pubspec.lock`.
+
+`dart pub add`, `upgrade` and `get` with `PUB_HOSTED_URL` set write larder's address into the lockfile. Before
+committing such a file, reverse the change:
+
+```sh
+sed -i.orig "s|\"$PUB_HOSTED_URL/*\"|\"https://pub.dev\"|" pubspec.lock && rm pubspec.lock.orig
+```
+
+### What larder changes
+
+- **A version that is too new is left out** of the package's listing, so `dart pub add` picks an older one. If `latest`
+  is one, it moves to the highest stable version left that is not retracted.
+- **Asking for the archive of such a version** gets 403. The message says when it was published, when it becomes
+  available, and to use the exceptions file. `dart` shows it for a package that has no version old enough. If there are
+  other versions, `dart` decides from the listing before it asks for an archive. It then says that `pkg 1.2.0` doesn't
+  match any versions, or that the package has no such version. The line `age gate held versions back` in larder's log has the reason.
+- **A version without a publish time is refused**, and so is one the registry has not confirmed since it became old
+  enough, as for npm.
+- **Archives** have the bytes and the `archive_sha256` of the registry, which larder checks before it stores or serves
+  them. Only their addresses change, to larder's.
+- **Private names** get 404 without a request to the registry.
+
+Larder serves listings, archives and security advisories. It does not accept `dart pub publish`.
+
+`make test/pub PROJECT=<directory>` gets the packages of a real project from pub.dev through a larder of its own. It
+restores the lockfile afterwards.
 
 ## When an upstream is slow, limited or down
 

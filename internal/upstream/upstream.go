@@ -1,7 +1,7 @@
 // Package upstream talks to remote registries. For containers it logs in as the
 // registry asks and requests manifests, blobs and lists of tags, and asks Docker
-// Hub's API when a tag was pushed; npm.go requests packages. It follows redirects only
-// to public addresses, without credentials. It does not check digests and
+// Hub's API when a tag was pushed; npm.go and pub.go request packages. It follows
+// redirects only to public addresses, without credentials. It does not check digests and
 // stores nothing.
 package upstream
 
