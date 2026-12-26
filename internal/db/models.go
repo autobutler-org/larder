@@ -116,10 +116,28 @@ type Pause struct {
 	Until    time.Time
 }
 
+type Repository struct {
+	Upstream    string
+	Repository  string
+	AddedAt     time.Time
+	UsedAt      time.Time
+	WatchedAt   pgtype.Timestamptz
+	SucceededAt pgtype.Timestamptz
+}
+
 type Server struct {
 	ID     string
 	Config string
 	SeenAt time.Time
+}
+
+type Sighting struct {
+	Upstream   string
+	Repository string
+	Digest     string
+	SeenAt     time.Time
+	DataKey    int64
+	Mac        []byte
 }
 
 type Tag struct {
@@ -172,4 +190,12 @@ type UploadSegment struct {
 	Start  int64
 	Object string
 	Mac    []byte
+}
+
+type WatchedTag struct {
+	Upstream   string
+	Repository string
+	Tag        string
+	Baseline   bool
+	CheckedAt  pgtype.Timestamptz
 }
