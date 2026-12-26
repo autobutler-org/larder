@@ -1,9 +1,9 @@
-SHELL := /usr/bin/env
-.SHELLFLAGS = bash -e -o pipefail -c
+# Written for GNU Make 3.81, the version macOS ships: no .ONESHELL and no
+# .SHELLFLAGS, so a recipe that spans lines joins them with backslashes.
+SHELL := /bin/bash
 .DEFAULT_GOAL := help
 .NOTPARALLEL:
 .SILENT: # use make --trace to print commands
-.ONESHELL:
 
 ifndef VERBOSE
 MAKEFLAGS += --no-print-directory
@@ -49,9 +49,8 @@ build: ## Build a static ./build/larder with the version stamped in
 .PHONY: build/linux
 build/linux: ## Build static Linux binaries for amd64 and arm64
 	mkdir -p ./build
-	for arch in amd64 arm64; do
-		CGO_ENABLED=0 GOOS=linux GOARCH=$$arch $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o ./build/larder-linux-$$arch ./cmd/larder
-	done
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o ./build/larder-linux-amd64 ./cmd/larder
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o ./build/larder-linux-arm64 ./cmd/larder
 
 .PHONY: clean
 clean: ## Remove build output
@@ -74,17 +73,11 @@ check: check/format check/tidy check/lint test ## Run every check but the vulner
 
 .PHONY: check/format
 check/format: ## Fail if any Go file is unformatted
-	if ! $(GO) tool golangci-lint fmt --diff; then
-		echo "Run \`make format\` and commit the result."
-		exit 1
-	fi
+	$(GO) tool golangci-lint fmt --diff || { echo "Run \`make format\` and commit the result."; exit 1; }
 
 .PHONY: check/tidy
 check/tidy: ## Fail if go.mod or go.sum is not tidy
-	if ! $(GO) mod tidy -diff; then
-		echo "Run \`make tidy\` and commit the result."
-		exit 1
-	fi
+	$(GO) mod tidy -diff || { echo "Run \`make tidy\` and commit the result."; exit 1; }
 
 .PHONY: check/lint
 check/lint: ## Lint
