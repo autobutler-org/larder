@@ -64,6 +64,8 @@ type Registry struct {
 	freshFor time.Duration
 	tel      *telemetry.Telemetry
 	policy   atomic.Pointer[agegate.Policy]
+	// golang is nil when larder serves no Go modules.
+	golang *golang
 	fetcher
 }
 
@@ -73,6 +75,8 @@ type source struct {
 	*upstream.Client
 	name  string
 	slots chan struct{}
+	// freshFor is how long an answer that current gave is not checked again.
+	freshFor time.Duration
 	// present reports whether the store has what a fetch of item would give.
 	// known says that it has an older answer.
 	present func(ctx context.Context, item store.Item) (present, known bool, err error)
@@ -88,17 +92,23 @@ func newSlots(name string, limit int, tel *telemetry.Telemetry) chan struct{} {
 	return make(chan struct{}, limit)
 }
 
-// New returns a registry for the configured upstreams and hosted prefixes. Close
-// it.
-func New(cfg config.OCI, packages config.NPM, policy agegate.Policy, st *store.Store, tel *telemetry.Telemetry) (*Registry, error) {
+// New returns a registry for the configured upstreams and hosted prefixes.
+// modules is nil to serve no Go modules. Close it.
+func New(cfg config.OCI, packages config.NPM, modules *config.Go, policy agegate.Policy, st *store.Store, tel *telemetry.Telemetry) (*Registry, error) {
 	r := &Registry{store: st, upstreams: map[string]*source{}, hosted: cfg.Hosted, freshFor: time.Duration(cfg.FreshFor), tel: tel, fetcher: newFetcher()}
 	r.SetPolicy(policy)
+	if modules != nil {
+		var err error
+		if r.golang, err = r.newGolang(*modules); err != nil {
+			return nil, err
+		}
+	}
 	for name, up := range cfg.Upstreams {
 		client, err := upstream.New(name, up, tel)
 		if err != nil {
 			return nil, err
 		}
-		from := &source{Client: client, name: name, slots: newSlots(name, up.MaxFetches, tel), present: r.present}
+		from := &source{Client: client, name: name, slots: newSlots(name, up.MaxFetches, tel), freshFor: r.freshFor, present: r.present}
 		from.download = func(ctx context.Context, lease *store.Lease, known bool) error {
 			return r.download(ctx, from, lease, known)
 		}
@@ -167,29 +177,9 @@ func (r *Registry) manifestByDigest(ctx context.Context, from *source, item stor
 
 func (r *Registry) manifestByTag(ctx context.Context, from *source, item store.Item, whole bool) (*Answer, error) {
 	key, tag := item.Key(""), item.Reference
-	history, age, err := r.store.Tag(ctx, item)
+	history, cache, stale, err := r.current(ctx, from, item)
 	if err != nil {
 		return nil, err
-	}
-	cache := telemetry.CacheHit
-	var stale error
-	if len(history) == 0 || age >= r.freshFor {
-		cache = telemetry.CacheMiss
-		usable, patience := len(history) > 0 && age < config.MaxStale, fetchTimeout
-		if usable {
-			patience = stalePatience
-		}
-		if err := r.refresh(ctx, from, item, patience); err != nil {
-			if !usable || ctx.Err() != nil || !errors.Is(err, ErrUpstream) {
-				return nil, err
-			}
-			stale = err
-		} else if history, _, err = r.store.Tag(ctx, item); err != nil {
-			return nil, err
-		}
-	}
-	if len(history) == 0 {
-		return nil, fmt.Errorf("%w: the tag %s was removed from it", store.ErrDatabase, tag)
 	}
 	j, err := r.judge(ctx, key, history...)
 	if err != nil {
@@ -241,6 +231,36 @@ func (r *Registry) manifestByTag(ctx context.Context, from *source, item store.I
 		return nil, err
 	}
 	return nil, missing
+}
+
+// current returns what the tag item names points to, the latest digest first,
+// after asking the upstream if the last answer is too old. When the upstream
+// fails, that answer still counts for a while, and stale says why.
+func (r *Registry) current(ctx context.Context, from *source, item store.Item) (history []string, cache string, stale, err error) {
+	history, age, err := r.store.Tag(ctx, item)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	cache = telemetry.CacheHit
+	if len(history) == 0 || age >= from.freshFor {
+		cache = telemetry.CacheMiss
+		usable, patience := len(history) > 0 && age < config.MaxStale, fetchTimeout
+		if usable {
+			patience = stalePatience
+		}
+		if err := r.refresh(ctx, from, item, patience); err != nil {
+			if !usable || ctx.Err() != nil || !errors.Is(err, ErrUpstream) {
+				return nil, "", nil, err
+			}
+			stale = err
+		} else if history, _, err = r.store.Tag(ctx, item); err != nil {
+			return nil, "", nil, err
+		}
+	}
+	if len(history) == 0 {
+		return nil, "", nil, fmt.Errorf("%w: the tag %s was removed from it", store.ErrDatabase, item.Reference)
+	}
+	return history, cache, stale, nil
 }
 
 // Blob returns a blob by digest. The caller closes it. The error is an

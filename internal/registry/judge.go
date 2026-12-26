@@ -119,7 +119,7 @@ func combine(own agegate.Decision, from []agegate.Decision) agegate.Decision {
 	return own
 }
 
-// settle counts and logs the decision about a digest or a package's version, and returns an error if
+// settle counts and logs the decision about a digest or the version of a package or module, and returns an error if
 // it may not be served.
 func (r *Registry) settle(ctx context.Context, name, version string, d agegate.Decision) error {
 	r.tel.AgeGateDecision(ctx, d.Protocol, string(d.Verdict), d.Mode)
@@ -127,7 +127,7 @@ func (r *Registry) settle(ctx context.Context, name, version string, d agegate.D
 		return nil
 	}
 	what, since := "digest", "first_seen"
-	if d.Protocol == agegate.NPM {
+	if d.Protocol != agegate.OCI {
 		what, since = "version", "published"
 	}
 	attrs := []slog.Attr{

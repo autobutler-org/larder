@@ -16,6 +16,8 @@ import (
 	"github.com/autobutler-org/larder/internal/auth"
 	"github.com/autobutler-org/larder/internal/config"
 	"github.com/autobutler-org/larder/internal/db"
+	"github.com/autobutler-org/larder/internal/goindex"
+	"github.com/autobutler-org/larder/internal/goproxy"
 	"github.com/autobutler-org/larder/internal/login"
 	"github.com/autobutler-org/larder/internal/npm"
 	"github.com/autobutler-org/larder/internal/oci"
@@ -35,6 +37,8 @@ type Server struct {
 	store *store.Store
 	reg   *registry.Registry
 	tel   *telemetry.Telemetry
+	// index is nil when larder serves no Go modules.
+	index *goindex.Reader
 	// id is what the other servers know this one by, and hash what its
 	// configuration is. mu keeps announcements of hash in order.
 	id   string
@@ -55,7 +59,7 @@ func New(ctx context.Context, cfg config.Config, tel *telemetry.Telemetry) (*Ser
 		st.Close()
 		return nil, err
 	}
-	reg, err := registry.New(cfg.OCI, cfg.NPM, policy, st, tel)
+	reg, err := registry.New(cfg.OCI, cfg.NPM, cfg.Go, policy, st, tel)
 	if err != nil {
 		st.Close()
 		return nil, err
@@ -81,6 +85,14 @@ func New(ctx context.Context, cfg config.Config, tel *telemetry.Telemetry) (*Ser
 	mux.Handle("/", packages)
 	mux.Handle("/npm/", packages)
 	mux.Handle("/v2/", oci.Handler(reg, st, gate))
+	var index *goindex.Reader
+	if cfg.Go != nil {
+		if index, err = goindex.New(*cfg.Go, policy.MinAge, st, tel); err != nil {
+			st.Close()
+			return nil, err
+		}
+		mux.Handle(goproxy.Prefix, goproxy.Handler(reg, gate))
+	}
 	mux.HandleFunc(login.TokenPath, gate.Token)
 	mux.HandleFunc(login.OIDCPath, gate.Exchange)
 	// Neither probe depends on Postgres or the bucket. Every server shares
@@ -93,10 +105,13 @@ func New(ctx context.Context, cfg config.Config, tel *telemetry.Telemetry) (*Ser
 		})
 	}
 	mux.Handle("GET /v1/larder/health", gate.Require(health(st)))
-	s := &Server{Handler: tel.Middleware(mux), cfg: cfg, store: st, reg: reg, tel: tel, id: rand.Text()}
+	s := &Server{Handler: tel.Middleware(mux), cfg: cfg, store: st, reg: reg, tel: tel, index: index, id: rand.Text()}
 	err = s.announce(ctx, hash)
 	if err == nil {
 		err = tel.WatchReplicas(db.New(st.Database()).CountConfigs)
+	}
+	if err == nil && index != nil {
+		err = tel.WatchJob("go_index", st.GoIndexAge)
 	}
 	if err != nil {
 		st.Close()
@@ -105,6 +120,9 @@ func New(ctx context.Context, cfg config.Config, tel *telemetry.Telemetry) (*Ser
 	running, stop := context.WithCancel(context.WithoutCancel(ctx))
 	s.stop = stop
 	s.done.Go(func() { s.keepAnnouncing(running) })
+	if s.index != nil {
+		s.done.Go(func() { s.index.Run(running) })
+	}
 	s.done.Go(func() { s.keepAborting(running) })
 	return s, nil
 }

@@ -266,3 +266,27 @@ func (t *Telemetry) WatchReplicas(configs func(context.Context) (int64, error)) 
 	}
 	return nil
 }
+
+// WatchJob reports, at each collection, how many seconds ago a job last
+// succeeded on any server. job is from a fixed list.
+func (t *Telemetry) WatchJob(job string, age func(context.Context) (float64, error)) error {
+	gauge, err := t.instruments.meter.Float64ObservableGauge("larder.job.last_success.age", metric.WithUnit("s"), metric.WithDescription("Time since a background job last succeeded."))
+	if err == nil {
+		_, err = t.instruments.meter.RegisterCallback(func(ctx context.Context, o metric.Observer) error {
+			ctx, cancel := context.WithTimeout(ctx, watchTimeout)
+			defer cancel()
+			done := t.StorageOperation(ctx, BackendPostgres, "measure")
+			seconds, err := age(ctx)
+			done(err)
+			if err == nil {
+				o.ObserveFloat64(gauge, seconds, metric.WithAttributes(attribute.String("job", job)))
+			}
+			// Not returned, as in WatchStorage.
+			return nil
+		}, gauge)
+	}
+	if err != nil {
+		return fmt.Errorf("create the job gauge: %w", err)
+	}
+	return nil
+}

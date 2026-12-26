@@ -24,11 +24,12 @@ down never delays a request; larder drops data and logs a warning. JSON logs go 
 | `http.server.request.duration` | histogram | `http.request.method`, `http.response.status_code`, `http.route`, `url.scheme` | Latency: whole requests, in seconds |
 | `larder.request.time_to_first_byte` | histogram | `protocol`, `cache`, `outcome` | Latency: until the answer starts, in seconds |
 | `http.client.request.duration` | histogram | `upstream`, `http.request.method`, `http.response.status_code`, `error.type` | Latency: requests to upstreams with their bodies, in seconds. Logins count too. Requests to an issuer of `auth.issuers` carry its name as `upstream` |
-| `larder.storage.operation.duration` | histogram | `backend`, `operation`, `result` | Latency: `backend` is `postgres` (`login`, `now`, `remember`, `tag`, `point`, `lineage`, `find`, `find_pause`, `claim`, `renew`, `release`, `fail`, `confirm`, `pause`, `begin`, `finish`, `upload`, `forget`, `measure`, `mount`, `list`, `remove`, and `upload_begin`, `upload_find`, `upload_append`, `upload_segments`, `upload_end`) or `bucket` (`open`, `check`, `write`, `delete`). `write` includes waiting for the upstream or the client, and `delete` aborting a multipart upload. `result` is `ok`, `error` or `canceled`, in seconds |
+| `larder.storage.operation.duration` | histogram | `backend`, `operation`, `result` | Latency: `backend` is `postgres` (`login`, `now`, `remember`, `tag`, `point`, `lineage`, `find`, `find_pause`, `claim`, `renew`, `release`, `fail`, `confirm`, `pause`, `begin`, `finish`, `upload`, `forget`, `measure`, `mount`, `list`, `remove`, `go_index`, `go_versions`, `go_remember`, and `upload_begin`, `upload_find`, `upload_append`, `upload_segments`, `upload_end`) or `bucket` (`open`, `check`, `write`, `delete`). `write` includes waiting for the upstream or the client, and `delete` aborting a multipart upload. `result` is `ok`, `error` or `canceled`, in seconds |
 | `larder.requests` | counter | `protocol`, `operation`, `cache`, `outcome`, `upstream` | Traffic and errors: registry requests by how they ended. `upstream` is there only with the outcome `upstream_error`, to tell which one fails |
 | `larder.transfer` | counter | `protocol`, `direction` | Traffic: bytes `to_client`, `from_client` and `from_upstream` |
 | `larder.integrity.failures` | counter | `source` | Errors: content from `upstream` that did not match its digest, or an object from `storage` or its database row that is not what larder wrote |
 | `larder.age_gate.decisions` | counter | `protocol`, `decision`, `mode` | Errors: one per request the age gate decided about. `decision` is `allow`, `exception` (allowed by the exceptions file), `refuse` (too young, or released at an unknown time) or `deny` (by the exceptions file). `mode` is `enforce` or `observe`, and `observe` serves what it would `refuse` |
+| `larder.job.last_success.age` | gauge | `job` | Errors: seconds since a background job last did all its work. `job` is `go_index`, the reading of the Go index, which runs every minute. Without a success yet, it counts from the first start. Every server reports the same number, so take the maximum |
 | `larder.replica.configs` | gauge | | Saturation: different configurations, with their exceptions, that the running servers use. More than 1 for longer than a rollout means a server missed a change. Every server reports the same number, so take the maximum |
 | `larder.login.failures` | counter | `issuer`, `reason` | Errors: refused logins. `issuer` is `larder` for its own tokens, a name from `auth.issuers`, or `unknown`. `reason` is `malformed`, `unknown` (revoked or never made), `invalid` (a wrong secret or a changed row), `expired`, `issuer`, `audience`, `algorithm`, `signature`, `no_rule`, or `unavailable` (the issuer did not give its keys) |
 | `http.server.active_requests` | updowncounter | `http.request.method`, `url.scheme` | Saturation: requests in progress |
@@ -56,11 +57,14 @@ down never delays a request; larder drops data and logs a warning. JSON logs go 
 
 `go.memory.limit` appears as well when `GOMEMLIMIT` is set.
 
-`protocol` is `oci`, `npm`, or `auth` for the token endpoints, whose `operation` is `token` or `oidc`. The operations of
+`protocol` is `oci`, `npm`, `go`, or `auth` for the token endpoints, whose `operation` is `token` or `oidc`. The operations of
 `npm` are `package` (a document), `version`, `dist_tags`, `tarball`, `ping` and `other`. A registry request without
 a working login has the operation `login`. Container clients send one first to learn how to log in, so those are normal.
 For hosted repositories, `upload` is every request that sends a blob, `push` stores a manifest, and `delete`, `tags` and
 `referrers` are what they say. `manifest` and `blob` are pulls.
+For Go modules the operations are `list`, `latest`, `info`, `mod`, `zip` and `sumdb`, the last for the checksum database.
+Their upstreams are called `go` (the module mirror), `go-index` and `go-sumdb`. Until the Go index was read once, module
+requests get 503 and count as `upstream_error` of `go-index`.
 
 `cache` is `hit`, `miss` when larder asked the upstream first, `stale` when the upstream did not confirm a tag and
 larder served its last known image, `hosted` for repositories that have no upstream, or `none`. A stale answer has a
@@ -86,7 +90,8 @@ says how many it lacks.
 
 Each refusal by the age gate, and each use of an exception, is a log line `age gate` with the name, the digest or
 version, the caller and the reason. In `observe` mode it has `served: true`. The line `age gate held a tag back` says that a tag still
-resolves to an older digest.
+resolves to an older digest, and `age gate left versions out of a list` that a list of Go versions is shorter than the
+mirror's.
 
 Label values come from fixed lists or the configuration file. Image and package names, versions, tags, digests, paths and
 client addresses are never labels. They are on spans and log lines, where they help to trace one failure. So is the caller: the name of

@@ -209,7 +209,8 @@ Details that are easy to get wrong:
   serve its tarball without the document, also after the registry removes it. When the registry was last asked is not
   signed, as [Claims](#claims) says, so someone who can write to the database could hide such a removal.
 - **OCI tag watch.** Hourly, Larder lists tags for image repositories used in the last 30 days and records new or moved ones. Their clock then starts at release instead of at first use. The first listing of a repository is a baseline and grants no age.
-- **Go index.** Larder keeps the entries younger than `min_age`. A version seen for the first time is refused until the index has been read past that moment, so a brand-new version cannot slip through. Until the first read completes, which takes minutes, Go requests return 503. Go toolchain downloads are modules too, so an urgent Go release needs an exception.
+- **Go index.** Larder keeps the entries younger than `min_age`. A version seen for the first time is refused until the index has been read past that moment, so a brand-new version cannot slip through. "Seen" means the mirror answered a request for the version's `.info`: its lists can name versions it never had. "Past" includes a margin of one minute, and that last minute is read again each time, for entries that arrive late. Until the first read completes, which takes minutes, Go requests return 503. Go toolchain downloads are modules too, so an urgent Go release needs an exception. Lists name versions of which nothing is known yet, since the request for the version decides.
+- **One reader of the Go index at a time.** A server reads a page while it holds a lock that belongs to a Postgres transaction, and the same transaction saves the page and the new position. A server that dies loses the lock with its connection, and another goes on from the saved position. Entries and position carry an HMAC. Measured on December 26, 2026, the seven days before held 672,262 versions. They take 202 MB in Postgres, half of it indexes, or about 300 bytes each. Reading them takes 337 requests of 2,000 lines, which took 18 minutes from a home connection. The size grows in proportion to `min_age`.
 - **Clock.** Ages and expiries use the clock of Postgres, never a server's own, so all servers decide the same. A decision is never stored.
 - **Same rules everywhere.** Each server records a hash of its configuration and exceptions. `larder.replica.configs` counts the different ones, and `larder doctor --wait-config` returns when all servers use the files it reads.
 
@@ -279,7 +280,7 @@ An object is a standard age v1 file with one `mlkem768x25519` recipient. The pay
 | --- | --- |
 | Bucket copied, now or stored for later quantum decryption | Yes for artifact contents |
 | Someone alters, truncates or swaps stored objects | Detected. They can still delete them |
-| Someone alters the database | They can delete rows, or put back rows larder wrote before. They cannot give a repository another one's contents, or plant keys or contents of their own |
+| Someone alters the database | They can delete rows, which includes the Go index entry that makes a new version too young, or put back rows larder wrote before. They cannot give a repository another one's contents, or plant keys or contents of their own |
 | Database or its backup copied | Data keys stay wrapped. Package names, digests and access rules are exposed |
 | Bucket listing read | Sizes, counts and times are exposed. Sizes can identify some public images |
 | Recorded network traffic | Yes when the client negotiated the hybrid exchange |

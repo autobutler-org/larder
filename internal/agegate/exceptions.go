@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"go.yaml.in/yaml/v3"
+	"golang.org/x/mod/module"
 )
 
 // maxExpiry is how far away the end of an allow entry may be.
@@ -26,7 +27,7 @@ type Exceptions struct {
 type Allow struct {
 	Protocol string `yaml:"protocol"`
 	Name     string `yaml:"name"`
-	// Digest is the release of an image, and Version that of a package.
+	// Digest is the release of an image, and Version that of a package or module.
 	Digest  string `yaml:"digest"`
 	Version string `yaml:"version"`
 	Reason  string `yaml:"reason"`
@@ -42,7 +43,8 @@ type Deny struct {
 	Protocol string `yaml:"protocol"`
 	Name     string `yaml:"name"`
 	Digest   string `yaml:"digest"`
-	// Version is a package's version, or "*" for everything of that name.
+	// Version is one version of a package or module, or "*" for everything of
+	// that name.
 	Version string `yaml:"version"`
 	Reason  string `yaml:"reason"`
 }
@@ -88,34 +90,30 @@ func ParseExceptions(raw []byte, now time.Time) (Exceptions, error) {
 		errs = append(errs, fmt.Errorf("%s[%d]: %s", list, i, text))
 	}
 	common := func(list string, i int, protocol, name, reason string) {
-		switch {
-		case protocol != OCI && protocol != NPM:
-			problem(list, i, "protocol must be oci or npm, the ones larder has an age gate for")
-		case protocol == OCI && !namePattern.MatchString(name):
-			problem(list, i, "name must be a full image name with its upstream, such as docker.io/library/caddy")
-		case protocol == NPM && !npmName.MatchString(name):
-			problem(list, i, "name must be a package name, such as left-pad or @babel/core")
+		switch protocol {
+		case OCI:
+			if !namePattern.MatchString(name) {
+				problem(list, i, "name must be a full image name with its upstream, such as docker.io/library/caddy")
+			}
+		case Go:
+			if module.CheckPath(name) != nil {
+				problem(list, i, "name must be a module path, such as golang.org/x/text")
+			}
+		case NPM:
+			if !npmName.MatchString(name) {
+				problem(list, i, "name must be a package name, such as left-pad or @babel/core")
+			}
+		default:
+			problem(list, i, "protocol must be oci, npm or go, the ones larder has an age gate for")
 		}
 		if strings.TrimSpace(reason) == "" {
 			problem(list, i, "reason is required")
 		}
 	}
-	// exact reports whether an entry names one release, the way its protocol
-	// does.
-	exact := func(protocol, digest, version string) bool {
-		if protocol == NPM {
-			return digest == "" && npmVersion.MatchString(version)
-		}
-		return version == "" && digestPattern.MatchString(digest)
-	}
 	for i, a := range e.Allow {
 		common("allow", i, a.Protocol, a.Name, a.Reason)
-		if !exact(a.Protocol, a.Digest, a.Version) {
-			what := "digest must be the exact digest, sha256: and 64 hex digits, and version is not for images"
-			if a.Protocol == NPM {
-				what = "version must be one exact version such as 1.3.0, and digest is not for packages"
-			}
-			problem("allow", i, what)
+		if text := exact(a.Protocol, a.Name, a.Digest, a.Version); text != "" {
+			problem("allow", i, text)
 		}
 		if strings.TrimSpace(a.ApprovedBy) == "" {
 			problem("allow", i, "approved_by is required")
@@ -126,12 +124,32 @@ func ParseExceptions(raw []byte, now time.Time) (Exceptions, error) {
 	}
 	for i, d := range e.Deny {
 		common("deny", i, d.Protocol, d.Name, d.Reason)
-		if everything := d.Version == "*" && d.Digest == ""; !everything && !exact(d.Protocol, d.Digest, d.Version) {
-			problem("deny", i, `set digest to an exact digest, or version to one exact version for npm, or version to "*" for everything of that name`)
+		if text := exact(d.Protocol, d.Name, d.Digest, d.Version); text != "" && (d.Version != "*" || d.Digest != "") {
+			problem("deny", i, text+`, or set only version, to "*" for everything of that name`)
 		}
 	}
 	if len(errs) > 0 {
 		return Exceptions{}, errors.Join(errs...)
 	}
 	return e, nil
+}
+
+// exact says what is wrong with the release an entry names, or nothing.
+func exact(protocol, name, digest, version string) string {
+	if protocol == Go {
+		if digest != "" || module.CanonicalVersion(version) != version || module.Check(name, version) != nil {
+			return "version must be one exact version of the module, such as v1.2.3, and digest must not be set"
+		}
+		return ""
+	}
+	if protocol == NPM {
+		if digest != "" || !npmVersion.MatchString(version) {
+			return "version must be one exact version, such as 1.3.0, and digest must not be set"
+		}
+		return ""
+	}
+	if version != "" || !digestPattern.MatchString(digest) {
+		return "digest must be the exact digest, sha256: and 64 hex digits, and version must not be set"
+	}
+	return ""
 }

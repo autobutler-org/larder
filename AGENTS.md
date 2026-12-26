@@ -18,6 +18,8 @@ internal/server/  puts the parts below together; its tests run larder against a 
 internal/auth/    who a caller is and what they may use: tokens, OpenID Connect issuers, access rules; no HTTP serving
 internal/login/   the HTTP side of internal/auth: challenges, /token and /auth/oidc
 internal/oci/     the HTTP handlers for the OCI distribution API, pulls and pushes; no caching rules
+internal/goproxy/ the HTTP handlers for Go modules and the checksum database; no caching rules
+internal/goindex/ reads the Go index, which says when each module version was released; one server at a time
 internal/npm/     the HTTP handlers for the npm registry API; no caching rules
 internal/agegate/ the age decision, a pure function, and the exceptions file; no clock, no storage
 internal/registry/ the pull-through cache: age gate, store, then upstream, verify, store, serve; npm.go and
