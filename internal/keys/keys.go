@@ -282,7 +282,7 @@ func (r *Root) unwrap(purpose string, wrapped Wrapped) (text, recovery string, e
 	for line := range strings.Lines(string(raw)) {
 		line = strings.TrimSpace(line)
 		if note, ok := strings.CutPrefix(line, "# "); !ok {
-			text += line
+			text = line
 		} else if key, ok := strings.CutPrefix(note, recoveryMark); ok {
 			recovery = key
 		}
