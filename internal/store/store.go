@@ -8,7 +8,11 @@
 // the object, then the state "ready" once the digest matched, if the claim
 // still holds. Get only sees ready objects, so a
 // server killed at any point leaves nothing that can be served, and a row that
-// names what it left. Nothing removes such leftovers yet (issue 13).
+// names what it left. AbortAbandoned removes unfinished multipart uploads.
+// Nothing removes other leftovers yet (issue 13).
+//
+// The number of requests, uploads and downloads at once is limited (bucket.go),
+// and an upload holds one part in memory.
 //
 // Pushed content belongs to a hosted repository (hosted.go). A client may send
 // a blob in several requests, each to another server (uploads.go).
@@ -26,9 +30,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
-	"net/http"
-	"net/url"
 	"strconv"
 	"sync"
 	"time"
@@ -40,7 +41,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/minio/minio-go/v7"
-	"github.com/minio/minio-go/v7/pkg/credentials"
 )
 
 // Kinds of content.
@@ -53,15 +53,9 @@ const (
 // name.
 const Hosted = ""
 
-const (
-	// opTimeout bounds each operation but moving an object's bytes, so a
-	// dependency that does not answer fails the request instead of hanging it.
-	opTimeout = 10 * time.Second
-	// partSize is how much of an object is held in memory per upload.
-	partSize = 16 << 20
-	// maxBucketRequests is the most requests to the bucket at once. More wait.
-	maxBucketRequests = 256
-)
+// opTimeout bounds each operation but writing an object's bytes, so a
+// dependency that does not answer fails the request instead of hanging it.
+const opTimeout = 10 * time.Second
 
 var (
 	// ErrNotFound means the repository has no such content.
@@ -89,9 +83,21 @@ type Key struct {
 
 // Content is stored content, open for reading.
 type Content struct {
-	io.ReadSeekCloser
+	io.ReadSeeker
 	Digest, MediaType string
 	Size              int64
+	sealed            *object
+	release           func()
+}
+
+// Until says that nothing at or after end will be read, so the bucket is not
+// asked for more. It is a hint: reading on works.
+func (c *Content) Until(end int64) { c.sealed.until = c.sealed.offset(end) }
+
+// Close ends the request to the bucket.
+func (c *Content) Close() error {
+	defer c.release()
+	return c.sealed.Close()
 }
 
 // Store is one database and one bucket.
@@ -101,6 +107,9 @@ type Store struct {
 	bucket string
 	root   *keys.Root
 	tel    *telemetry.Telemetry
+	// Manifests need no upload slot: they are small, and must not wait for
+	// large layers.
+	uploads, downloads *limiter
 }
 
 // Open connects to the database and the bucket cfg names. It fails when either
@@ -128,7 +137,8 @@ func Open(ctx context.Context, cfg config.Config, tel *telemetry.Telemetry) (_ *
 	if err := prepareDataKeys(ctx, pool, root, cfg.Encryption.RecoveryRecipient); err != nil {
 		return nil, err
 	}
-	client, err := newClient(cfg.Storage, tel)
+	requests := newLimiter(maxRequests)
+	client, err := newClient(cfg.Storage, requests, tel.StorageThrottled)
 	if err != nil {
 		return nil, err
 	}
@@ -139,10 +149,14 @@ func Open(ctx context.Context, cfg config.Config, tel *telemetry.Telemetry) (_ *
 	if !found {
 		return nil, fmt.Errorf("%s has no bucket %s; create it, or correct storage.bucket", cfg.Storage.Endpoint, cfg.Storage.Bucket)
 	}
-	if err := tel.WatchStorage(usage(pool), pool, maxBucketRequests); err != nil {
+	s := &Store{
+		pool: pool, client: client, bucket: cfg.Storage.Bucket, root: root, tel: tel,
+		uploads: newLimiter(maxUploads), downloads: newLimiter(maxDownloads),
+	}
+	if err := tel.WatchStorage(usage(pool), pool, requests.watch(), s.uploads.watch(), s.downloads.watch()); err != nil {
 		return nil, err
 	}
-	return &Store{pool: pool, client: client, bucket: cfg.Storage.Bucket, root: root, tel: tel}, nil
+	return s, nil
 }
 
 // usage measures the objects that can be fetched again, and the hosted ones.
@@ -192,39 +206,6 @@ func prepareDataKeys(ctx context.Context, pool *pgxpool.Pool, root *keys.Root, r
 		return fmt.Errorf("prepare the data keys: %w", err)
 	}
 	return nil
-}
-
-func newClient(cfg config.Storage, tel *telemetry.Telemetry) (*minio.Client, error) {
-	endpoint, err := url.Parse(cfg.Endpoint)
-	if err != nil {
-		return nil, errors.New("storage.endpoint is not a valid URL")
-	}
-	access, secret, err := config.ReadPair(cfg.CredentialsFile)
-	if err != nil {
-		return nil, fmt.Errorf("storage.credentials_file: %w", err)
-	}
-	dialer := &net.Dialer{Timeout: 5 * time.Second}
-	client, err := minio.New(endpoint.Host, &minio.Options{
-		Creds:  credentials.NewStaticV4(access, secret, ""),
-		Secure: endpoint.Scheme == "https",
-		Region: cfg.Region,
-		// The default of 10 would hold a request for many seconds in an outage.
-		MaxRetries: 3,
-		Transport: tel.BucketTransport(&http.Transport{
-			Proxy:                 http.ProxyFromEnvironment,
-			DialContext:           dialer.DialContext,
-			MaxConnsPerHost:       maxBucketRequests,
-			MaxIdleConnsPerHost:   64,
-			IdleConnTimeout:       90 * time.Second,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ResponseHeaderTimeout: 30 * time.Second,
-			DisableCompression:    true,
-		}),
-	})
-	if err != nil {
-		return nil, fmt.Errorf("set up the bucket client: %w", err)
-	}
-	return client, nil
 }
 
 // Database returns the database connections, which other packages share.
@@ -286,8 +267,10 @@ func (s *Store) query(ctx context.Context, operation string, do func(context.Con
 }
 
 // Get opens stored content, or returns ErrNotFound. The content is read from
-// the bucket with ctx, and the caller closes it.
-func (s *Store) Get(ctx context.Context, key Key) (*Content, error) {
+// the bucket with ctx, and the caller closes it. whole says that it will be
+// read from start to end, which then takes a single request to the bucket.
+// Any other use works too, with more requests.
+func (s *Store) Get(ctx context.Context, key Key, whole bool) (*Content, error) {
 	var row db.FindContentRow
 	err := s.query(ctx, "find", func(ctx context.Context, q *db.Queries) (err error) {
 		row, err = q.FindContent(ctx, db.FindContentParams{Upstream: key.Upstream, Repository: key.Repository, Kind: key.Kind, Digest: key.Digest})
@@ -309,7 +292,7 @@ func (s *Store) Get(ctx context.Context, key Key) (*Content, error) {
 		return nil, s.forged(ctx, key)
 	}
 
-	content, err := s.open(ctx, row.Name, row.Size, row.HeaderSha256, dataKey)
+	content, err := s.open(ctx, row.Name, row.Size, row.HeaderSha256, dataKey, whole)
 	if errors.Is(err, errGone) {
 		return nil, s.gone(ctx, row.Name)
 	}
@@ -345,12 +328,24 @@ func (s *Store) gone(ctx context.Context, name string) error {
 }
 
 // open opens an object for reading, decrypted. The error is errGone when the
-// bucket does not have it.
-func (s *Store) open(ctx context.Context, name string, size int64, header []byte, key *keys.DataKey) (*Content, error) {
-	opening, cancel := context.WithTimeout(ctx, opTimeout)
+// bucket does not have it. Closing the content gives its download slot back.
+func (s *Store) open(ctx context.Context, name string, size int64, header []byte, key *keys.DataKey, whole bool) (_ *Content, err error) {
+	waiting, cancel := context.WithTimeout(ctx, opTimeout)
 	defer cancel()
+	if err := s.downloads.acquire(waiting); err != nil {
+		return nil, fmt.Errorf("%w: %d other downloads are running: %w", ErrBucket, maxDownloads, err)
+	}
+	defer func() {
+		if err != nil {
+			s.downloads.release()
+		}
+	}()
 	done := s.tel.StorageOperation(ctx, telemetry.BackendBucket, "open")
-	sealed, err := s.openObject(opening, name)
+	sealed := &object{ctx: ctx, store: s, name: name}
+	err = sealed.open(whole)
+	if err != nil {
+		_ = sealed.Close()
+	}
 	switch minio.ToErrorResponse(err).Code {
 	case minio.NoSuchKey:
 		done(nil)
@@ -358,24 +353,21 @@ func (s *Store) open(ctx context.Context, name string, size int64, header []byte
 	case minio.InvalidRange:
 		// The object is empty. Larder writes no such object.
 		done(nil)
-		return nil, (&object{ctx: ctx, store: s, name: name}).damaged(errors.New("it is empty"))
+		return nil, sealed.damaged(errors.New("it is empty"))
 	}
 	if err != nil {
 		done(err)
 		return nil, fmt.Errorf("%w: open %s: %w", ErrBucket, name, err)
 	}
-	plain, got, err := unseal(sealed, header, key)
+	plain, err := unseal(sealed, header, key, size, whole)
 	done(sealed.err)
-	if err == nil && got != size {
-		err = fmt.Errorf("it holds %d bytes, want %d", got, size)
-	}
 	if err != nil {
 		_ = sealed.Close()
 		return nil, sealed.damaged(err)
 	}
-	_ = sealed.Close()
-	sealed.ctx = ctx
-	return &Content{ReadSeekCloser: plaintext{io.NewSectionReader(verified{plain, sealed}, 0, size), sealed}, Size: size}, nil
+	return &Content{
+		ReadSeeker: io.NewSectionReader(plain, 0, size), sealed: sealed, release: sync.OnceFunc(s.downloads.release), Size: size,
+	}, nil
 }
 
 // Save reads content to its end, stores it as what the leased item is, and ends
@@ -386,7 +378,7 @@ func (s *Store) open(ctx context.Context, name string, size int64, header []byte
 // the lease ran out, and with a *SourceError if reading from r failed. Only
 // ErrLeaseLost ends the lease.
 func (l *Lease) Save(ctx context.Context, digest, mediaType string, size int64, r io.Reader) error {
-	w, err := l.store.write(ctx, digest, size, r)
+	w, err := l.store.receive(ctx, l.Item.Kind, digest, size, r)
 	if err != nil {
 		return err
 	}
@@ -402,11 +394,30 @@ func (l *Lease) Save(ctx context.Context, digest, mediaType string, size int64, 
 // save reads r to its end and stores it under key. It fails as write does. also
 // may be nil.
 func (s *Store) save(ctx context.Context, key Key, mediaType string, size int64, r io.Reader, also also) error {
-	w, err := s.write(ctx, key.Digest, size, r)
+	w, err := s.receive(ctx, key.Kind, key.Digest, size, r)
 	if err != nil {
 		return err
 	}
 	return s.commit(context.WithoutCancel(ctx), w, key, mediaType, also)
+}
+
+// receive is write in an upload slot, which a manifest does not need.
+func (s *Store) receive(ctx context.Context, kind, wanted string, size int64, r io.Reader) (written, error) {
+	if kind != KindManifest {
+		if err := s.acquireUpload(ctx); err != nil {
+			return written{}, err
+		}
+		defer s.uploads.release()
+	}
+	return s.write(ctx, wanted, size, r)
+}
+
+// acquireUpload waits for an upload slot, which the caller releases.
+func (s *Store) acquireUpload(ctx context.Context) error {
+	if err := s.uploads.acquire(ctx); err != nil {
+		return fmt.Errorf("%w: %d other uploads are running: %w", ErrBucket, maxUploads, err)
+	}
+	return nil
 }
 
 // written is an object that is complete in the bucket and not ready.
@@ -445,34 +456,41 @@ func (s *Store) write(ctx context.Context, wanted string, size int64, r io.Reade
 	src := &source{r: io.TeeReader(r, hash)}
 	sealed, sealedSize, header, dataKey, err := s.sealCurrent(src, size, current)
 	if err != nil {
-		s.discard(ctx, name)
+		s.discard(ctx, name, "")
 		if src.err != nil {
 			return written{}, &SourceError{src.err}
 		}
 		return written{}, err
 	}
+	buffer := int64(partSize)
+	if sealedSize >= 0 {
+		// One more byte than there is, so that the first read finds the end.
+		buffer = min(buffer, sealedSize+1)
+	}
 	done := s.tel.StorageOperation(ctx, telemetry.BackendBucket, "write")
-	_, err = s.client.PutObject(ctx, s.bucket, name, sealed, sealedSize, minio.PutObjectOptions{
-		ContentType: "application/octet-stream", PartSize: partSize,
-		// Buffers each part, so a failed one can be sent again, and lets the
-		// bucket refuse bytes damaged on the way.
-		SendContentMd5: true,
+	uploadID, err := s.upload(ctx, name, sealed, make([]byte, buffer), func() error {
+		if src.err != nil {
+			return src.err
+		}
+		if wanted != "" && "sha256:"+hex.EncodeToString(hash.Sum(nil)) != wanted {
+			return ErrDigestMismatch
+		}
+		return nil
 	})
+	if err != nil {
+		s.discard(ctx, name, uploadID)
+	}
 	if src.err != nil {
-		s.discard(ctx, name)
 		return written{}, &SourceError{src.err}
+	}
+	if errors.Is(err, ErrDigestMismatch) {
+		return written{}, ErrDigestMismatch
 	}
 	done(err)
 	if err != nil {
-		s.discard(ctx, name)
-		return written{}, fmt.Errorf("%w: write %s: %w", ErrBucket, name, err)
+		return written{}, err
 	}
-	digest := "sha256:" + hex.EncodeToString(hash.Sum(nil))
-	if wanted != "" && digest != wanted {
-		s.discard(ctx, name)
-		return written{}, ErrDigestMismatch
-	}
-	return written{name, digest, src.n, header[:], dataKey, "writing"}, nil
+	return written{name, "sha256:" + hex.EncodeToString(hash.Sum(nil)), src.n, header[:], dataKey, "writing"}, nil
 }
 
 // also is what commit does in the same transaction once the content is
@@ -486,7 +504,7 @@ func (s *Store) commit(ctx context.Context, w written, key Key, mediaType string
 		if err := s.checkReady(ctx, key.Digest); err != nil {
 			// A segment stays, so the client can try to finish again.
 			if w.state == "writing" {
-				s.discard(ctx, w.name)
+				s.discard(ctx, w.name, "")
 			}
 			return err
 		}
@@ -526,7 +544,7 @@ func (s *Store) commit(ctx context.Context, w written, key Key, mediaType string
 	}
 	if isAnswer(err) {
 		// Undone, so the object belongs to nothing.
-		s.discard(ctx, w.name)
+		s.discard(ctx, w.name, "")
 		return err
 	}
 	if err != nil {
@@ -536,7 +554,7 @@ func (s *Store) commit(ctx context.Context, w written, key Key, mediaType string
 	}
 	if kept != w.name {
 		// Another server, or another repository, stored the same bytes first.
-		s.discard(ctx, w.name)
+		s.discard(ctx, w.name, "")
 	}
 	if forged {
 		return s.forged(ctx, key)
@@ -581,12 +599,8 @@ func (s *Store) sealCurrent(src io.Reader, size int64, current db.CurrentDataKey
 
 // discard removes an object that never became ready. The row goes last, so it
 // names the object for as long as there may be one.
-func (s *Store) discard(ctx context.Context, name string) {
-	limited, cancel := context.WithTimeout(ctx, opTimeout)
-	defer cancel()
-	done := s.tel.StorageOperation(ctx, telemetry.BackendBucket, "delete")
-	err := s.client.RemoveObject(limited, s.bucket, name, minio.RemoveObjectOptions{})
-	done(err)
+func (s *Store) discard(ctx context.Context, name, uploadID string) {
+	err := s.remove(ctx, name, uploadID)
 	if err == nil {
 		err = s.forget(ctx, name)
 	}

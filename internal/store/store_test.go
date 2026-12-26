@@ -41,6 +41,11 @@ func newKey(t testing.TB) string {
 func newConfig(t testing.TB) (config.Config, testenv.Bucket) {
 	t.Helper()
 	bucket := testenv.NewBucket(t)
+	return configFor(t, bucket), bucket
+}
+
+func configFor(t testing.TB, bucket testenv.Bucket) config.Config {
+	t.Helper()
 	return config.Config{
 		Database: config.Database{URLFile: write(t, testenv.Postgres(t))},
 		Storage: config.Storage{
@@ -48,7 +53,7 @@ func newConfig(t testing.TB) (config.Config, testenv.Bucket) {
 			CredentialsFile: write(t, bucket.AccessKey+":"+bucket.SecretKey),
 		},
 		Encryption: config.Encryption{RootKeyFiles: []string{newKey(t)}},
-	}, bucket
+	}
 }
 
 func migrate(t testing.TB, cfg config.Config) {
@@ -78,13 +83,19 @@ func open(t testing.TB, cfg config.Config) (*Store, error) {
 
 func newStore(t testing.TB) (*Store, testenv.Bucket) {
 	t.Helper()
-	cfg, bucket := newConfig(t)
+	bucket := testenv.NewBucket(t)
+	return newStoreIn(t, bucket), bucket
+}
+
+func newStoreIn(t testing.TB, bucket testenv.Bucket) *Store {
+	t.Helper()
+	cfg := configFor(t, bucket)
 	migrate(t, cfg)
 	s, err := open(t, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return s, bucket
+	return s
 }
 
 func keyFor(repository, content string) Key {
@@ -128,7 +139,7 @@ func TestSaveKeepsOneObjectPerDigest(t *testing.T) {
 	if stored := bucket.Objects(t); len(stored) != 1 || rows(t, s.pool) != 1 {
 		t.Errorf("objects %v and %d rows for one content in two repositories, want 1", stored, rows(t, s.pool))
 	}
-	content, err := s.Get(t.Context(), keyFor("two", text))
+	content, err := s.Get(t.Context(), keyFor("two", text), true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,7 +151,7 @@ func TestSaveKeepsOneObjectPerDigest(t *testing.T) {
 	if err := iotest.TestReader(content, []byte(text)); err != nil {
 		t.Error(err)
 	}
-	if _, err := s.Get(t.Context(), keyFor("three", text)); !errors.Is(err, ErrNotFound) {
+	if _, err := s.Get(t.Context(), keyFor("three", text), true); !errors.Is(err, ErrNotFound) {
 		t.Errorf("a repository that never fetched it: %v, want ErrNotFound", err)
 	}
 }

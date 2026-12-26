@@ -26,6 +26,9 @@ import (
 	"github.com/autobutler-org/larder/internal/telemetry"
 )
 
+// abortInterval is how often a server looks for uploads others left unfinished.
+const abortInterval = 10 * time.Minute
+
 // Server is a ready http.Handler and what it must close.
 type Server struct {
 	http.Handler
@@ -115,6 +118,7 @@ func New(ctx context.Context, cfg config.Config, tel *telemetry.Telemetry) (*Ser
 	if s.index != nil {
 		s.done.Go(func() { s.index.Run(running) })
 	}
+	s.done.Go(func() { s.keepAborting(running) })
 	return s, nil
 }
 
@@ -171,6 +175,26 @@ func (s *Server) keepAnnouncing(ctx context.Context) {
 			if err := s.announce(ctx, ""); err != nil && ctx.Err() == nil {
 				s.tel.Logger().WarnContext(ctx, "larder tries again shortly", "err", err)
 			}
+		}
+	}
+}
+
+// keepAborting removes the uploads other servers left unfinished.
+func (s *Server) keepAborting(ctx context.Context) {
+	ticker := time.NewTicker(abortInterval)
+	defer ticker.Stop()
+	for {
+		n, err := s.store.AbortAbandoned(ctx)
+		if n > 0 {
+			s.tel.Logger().InfoContext(ctx, "aborted uploads a killed server left", "uploads", n)
+		}
+		if err != nil && ctx.Err() == nil {
+			s.tel.Logger().WarnContext(ctx, "larder tries again later", "err", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
 		}
 	}
 }

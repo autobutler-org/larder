@@ -174,8 +174,9 @@ func (r *Registry) admitGo(ctx context.Context, mod, version string) error {
 // GoFile returns a version's file, whose extension is .info, .mod or .zip. The
 // caller closes it. The error is an *agegate.RefusedError if the age gate
 // refuses it. An .info file can also be asked for by a branch or a commit. A
-// .mod file is not gated: it only describes what a module needs.
-func (r *Registry) GoFile(ctx context.Context, mod, version, extension string) (*Answer, error) {
+// .mod file is not gated: it only describes what a module needs. whole is as
+// for store.Get.
+func (r *Registry) GoFile(ctx context.Context, mod, version, extension string, whole bool) (*Answer, error) {
 	if extension == ".info" && !isVersion(version) {
 		return r.goQuery(ctx, mod, version+extension)
 	}
@@ -186,7 +187,7 @@ func (r *Registry) GoFile(ctx context.Context, mod, version, extension string) (
 	} else if err := r.admitGo(ctx, mod, version); err != nil {
 		return nil, err
 	}
-	return r.openGo(ctx, goItem(mod, version+extension))
+	return r.openGo(ctx, goItem(mod, version+extension), whole)
 }
 
 // GoLatest returns the .info file of the newest version that is allowed.
@@ -217,7 +218,7 @@ func (r *Registry) goQuery(ctx context.Context, mod, query string) (*Answer, err
 	if err := r.admitGo(ctx, mod, version); err != nil {
 		return nil, err
 	}
-	answer, err := r.openGo(ctx, goItem(mod, version+".info"))
+	answer, err := r.openGo(ctx, goItem(mod, version+".info"), true)
 	if err != nil {
 		return nil, err
 	}
@@ -331,7 +332,7 @@ func (r *Registry) goListed(ctx context.Context, mod string) (versions []string,
 
 // goText reads a small file from the store.
 func (r *Registry) goText(ctx context.Context, item store.Item, digest string) ([]byte, error) {
-	content, err := r.store.Get(ctx, item.Key(digest))
+	content, err := r.store.Get(ctx, item.Key(digest), true)
 	if err != nil {
 		return nil, err
 	}
@@ -345,15 +346,15 @@ func (r *Registry) goText(ctx context.Context, item store.Item, digest string) (
 
 // openGo returns a file that may be served, and fetches it if the store has no
 // copy.
-func (r *Registry) openGo(ctx context.Context, item store.Item) (*Answer, error) {
-	content, err := r.storedGo(ctx, item)
+func (r *Registry) openGo(ctx context.Context, item store.Item, whole bool) (*Answer, error) {
+	content, err := r.storedGo(ctx, item, whole)
 	cache := telemetry.CacheHit
 	if errors.Is(err, store.ErrNotFound) {
 		if err := r.refresh(ctx, r.golang.from, item, fetchTimeout); err != nil {
 			return nil, err
 		}
 		cache = telemetry.CacheMiss
-		if content, err = r.storedGo(ctx, item); errors.Is(err, store.ErrNotFound) {
+		if content, err = r.storedGo(ctx, item, whole); errors.Is(err, store.ErrNotFound) {
 			return nil, fmt.Errorf("%w: %s of %s was removed from it", store.ErrBucket, item.Reference, item.Repository)
 		}
 	}
@@ -363,7 +364,7 @@ func (r *Registry) openGo(ctx context.Context, item store.Item) (*Answer, error)
 	return &Answer{Content: content, Cache: cache}, nil
 }
 
-func (r *Registry) storedGo(ctx context.Context, item store.Item) (*store.Content, error) {
+func (r *Registry) storedGo(ctx context.Context, item store.Item, whole bool) (*store.Content, error) {
 	history, _, err := r.store.Tag(ctx, item)
 	if err != nil {
 		return nil, err
@@ -371,7 +372,7 @@ func (r *Registry) storedGo(ctx context.Context, item store.Item) (*store.Conten
 	if len(history) == 0 {
 		return nil, store.ErrNotFound
 	}
-	return r.store.Get(ctx, item.Key(history[0]))
+	return r.store.Get(ctx, item.Key(history[0]), whole)
 }
 
 // presentGo is source.present for the module mirror.
@@ -391,7 +392,7 @@ func (r *Registry) presentGo(ctx context.Context, item store.Item) (present, _ b
 			return true, false, nil
 		}
 	}
-	content, err := r.storedGo(ctx, item)
+	content, err := r.storedGo(ctx, item, false)
 	if errors.Is(err, store.ErrNotFound) {
 		return false, false, nil
 	}
@@ -461,7 +462,7 @@ func (r *Registry) downloadGo(ctx context.Context, _ *source, lease *store.Lease
 			}
 		}
 	}
-	if stored, err := r.store.Get(ctx, item.Key(digest)); err == nil {
+	if stored, err := r.store.Get(ctx, item.Key(digest), false); err == nil {
 		// The answer did not change.
 		return errors.Join(stored.Close(), lease.Confirm(ctx, digest))
 	}

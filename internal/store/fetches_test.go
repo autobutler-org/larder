@@ -120,7 +120,7 @@ func TestSaveOfAnUnknownDigest(t *testing.T) {
 			t.Errorf("%s is %v, %v; want %s", name, history, err, want.Digest)
 		}
 	}
-	content, err := s.Get(t.Context(), want)
+	content, err := s.Get(t.Context(), want, true)
 	if err != nil {
 		t.Fatal(err)
 	}

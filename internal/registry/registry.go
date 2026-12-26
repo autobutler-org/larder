@@ -121,20 +121,21 @@ type Answer struct {
 }
 
 // Manifest returns a manifest by tag or digest. The caller closes it. The error
-// is an *agegate.RefusedError if the age gate refuses it.
-func (r *Registry) Manifest(ctx context.Context, upstreamName, repository, reference string) (*Answer, error) {
+// is an *agegate.RefusedError if the age gate refuses it. whole is as for
+// store.Get.
+func (r *Registry) Manifest(ctx context.Context, upstreamName, repository, reference string, whole bool) (*Answer, error) {
 	from, ok := r.upstreams[upstreamName]
 	if !ok {
 		return nil, fmt.Errorf("%w: %s", ErrUnknownUpstream, upstreamName)
 	}
 	item := store.Item{Upstream: upstreamName, Repository: repository, Kind: store.KindManifest, Reference: reference}
 	if item.IsTag() {
-		return r.manifestByTag(ctx, from, item)
+		return r.manifestByTag(ctx, from, item, whole)
 	}
-	return r.manifestByDigest(ctx, from, item)
+	return r.manifestByDigest(ctx, from, item, whole)
 }
 
-func (r *Registry) manifestByDigest(ctx context.Context, from *source, item store.Item) (*Answer, error) {
+func (r *Registry) manifestByDigest(ctx context.Context, from *source, item store.Item, whole bool) (*Answer, error) {
 	digest := item.Reference
 	j, err := r.judge(ctx, item.Key(digest), digest)
 	if err != nil {
@@ -155,10 +156,10 @@ func (r *Registry) manifestByDigest(ctx context.Context, from *source, item stor
 	if err := r.settle(ctx, j.name, digest, decision); err != nil {
 		return nil, err
 	}
-	return r.open(ctx, from, item)
+	return r.open(ctx, from, item, whole)
 }
 
-func (r *Registry) manifestByTag(ctx context.Context, from *source, item store.Item) (*Answer, error) {
+func (r *Registry) manifestByTag(ctx context.Context, from *source, item store.Item, whole bool) (*Answer, error) {
 	key, tag := item.Key(""), item.Reference
 	history, cache, stale, err := r.current(ctx, from, item)
 	if err != nil {
@@ -178,7 +179,7 @@ func (r *Registry) manifestByTag(ctx context.Context, from *source, item store.I
 		}
 		exact := item
 		exact.Reference = digest
-		answer, err := r.open(ctx, from, exact)
+		answer, err := r.open(ctx, from, exact, whole)
 		if errors.Is(err, ErrNotFound) {
 			// Removed upstream before larder had a copy.
 			missing = cmp.Or(missing, err)
@@ -247,8 +248,9 @@ func (r *Registry) current(ctx context.Context, from *source, item store.Item) (
 }
 
 // Blob returns a blob by digest. The caller closes it. The error is an
-// *agegate.RefusedError if no manifest that names the blob is allowed.
-func (r *Registry) Blob(ctx context.Context, upstreamName, repository, digest string) (*Answer, error) {
+// *agegate.RefusedError if no manifest that names the blob is allowed. whole is
+// as for store.Get.
+func (r *Registry) Blob(ctx context.Context, upstreamName, repository, digest string, whole bool) (*Answer, error) {
 	from, ok := r.upstreams[upstreamName]
 	if !ok {
 		return nil, fmt.Errorf("%w: %s", ErrUnknownUpstream, upstreamName)
@@ -261,14 +263,14 @@ func (r *Registry) Blob(ctx context.Context, upstreamName, repository, digest st
 	if err := r.settle(ctx, j.name, digest, j.blob(digest)); err != nil {
 		return nil, err
 	}
-	return r.open(ctx, from, item)
+	return r.open(ctx, from, item, whole)
 }
 
 // open returns content by digest that may be served, and fetches it if the
 // store has no copy.
-func (r *Registry) open(ctx context.Context, from *source, item store.Item) (*Answer, error) {
+func (r *Registry) open(ctx context.Context, from *source, item store.Item, whole bool) (*Answer, error) {
 	key := item.Key(item.Reference)
-	content, err := r.store.Get(ctx, key)
+	content, err := r.store.Get(ctx, key, whole)
 	if err == nil {
 		return &Answer{Content: content, Cache: telemetry.CacheHit}, nil
 	}
@@ -279,7 +281,7 @@ func (r *Registry) open(ctx context.Context, from *source, item store.Item) (*An
 		return nil, err
 	}
 	// Its bytes are read with ctx, since the context of the fetch has ended.
-	content, err = r.store.Get(ctx, key)
+	content, err = r.store.Get(ctx, key, whole)
 	if errors.Is(err, store.ErrNotFound) {
 		// The same bytes were stored for another repository, and someone
 		// removed that object. Get has forgotten it, so the next try works.
@@ -310,7 +312,7 @@ func (r *Registry) present(ctx context.Context, item store.Item) (present, known
 			return true, false, nil
 		}
 	}
-	content, err := r.store.Get(ctx, key)
+	content, err := r.store.Get(ctx, key, !seen)
 	if errors.Is(err, store.ErrNotFound) {
 		return false, false, nil
 	}

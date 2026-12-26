@@ -255,7 +255,7 @@ An object is a standard age v1 file with one `mlkem768x25519` recipient. The pay
 
 - **Names.** An object is called `o/<128 random bits>`. The database maps a plaintext digest to it. A bucket listing shows sizes and times but no digests.
 - **Binding.** The database stores the plaintext size and a SHA-256 of the age header. On open, both must match. This stops someone with write access to the bucket from swapping one object for another.
-- **Reads**, whole or ranges, use `age.DecryptReaderAt` with `http.ServeContent`. The first request reads 256 KiB, enough for the header and most manifests. The last chunk is authenticated before anything is sent, which settles the length. The rest is one streaming request per range. Only authenticated plaintext is ever sent. Damage in the middle of an object ends the answer early, because the status has already gone out.
+- **Reads** compare the object's length with the size the signed row gives, and authenticate the header and one chunk before anything is sent: the first for a whole download, the last for a range. A whole download is one streaming request. For a range, the first request reads 256 KiB, which has the header, the second the last chunk, and the third exactly the chunks of the range. Only authenticated plaintext is ever sent. Damage further on ends the answer early, because the status has already gone out.
 - **Speed.** `BenchmarkGiB` in `internal/store` measures 1 GiB. On an Apple M2 Pro one stream encrypts at about 900 MB/s and decrypts at about 550 MB/s. Whole writes and reads against the test S3 container run at about 77 and 101 MB/s, most of it spent waiting for the container.
 - **No redirects.** Storage holds ciphertext, so Larder never hands out signed storage links. All traffic passes through the server, which makes its network link the throughput limit.
 - **Deduplication** is one object per plaintext digest inside one Larder. Access is checked per repository first, so asking for a digest never reveals that another repository holds it.
@@ -338,7 +338,9 @@ OpenTelemetry is part of the walking skeleton. Factory's `internal/telemetry` is
 | | `larder.age_gate.decisions` | counter | `protocol`, `decision`, `mode` |
 | | `larder.integrity.failures` | counter | `source` (`upstream`, `storage`) |
 | Saturation | `larder.storage.usage` | gauge, bytes | `kind` (`cache`, `hosted`) |
-| | `larder.bucket.requests.active`, `larder.bucket.requests.limit` | up-down counter | |
+| | `larder.storage.requests.active`, `.limit`, `.waiting` | up-down counter | |
+| | `larder.storage.throttled` | counter | |
+| | `larder.transfers.active`, `.limit` | up-down counter | `direction` (`upload`, `download`) |
 | | `larder.fetches.active`, `larder.fetches.limit`, `larder.fetches.waiting` | gauge | `upstream` |
 | | `larder.uploads.active` | up-down counter | |
 | | `http.server.active_requests` | up-down counter | method |
@@ -390,7 +392,7 @@ Postgres 17 or later, through `pgx` and sqlc. It is the only database Larder sup
 
 ### Objects
 
-One S3-compatible bucket: DigitalOcean Spaces now, any other later. Larder uses only basic calls (put, multipart upload, get with a range, head, delete) and no conditional writes, because random names never collide.
+One S3-compatible bucket: DigitalOcean Spaces now, any other later. Larder uses only basic calls (put, multipart upload and its abort, get with a range, head, list, delete) and no conditional writes, because random names never collide.
 
 An object is written in this order:
 
@@ -400,7 +402,7 @@ An object is written in this order:
 
 Only `ready` objects are served or count as cached. A replica that dies on the way leaves a `writing` row and maybe an object with the name in that row. Nothing serves it, the next request for the content starts a new write, and cleanup can find it without listing the bucket. No `ready` row ever names an object that was not completely stored.
 
-Set a lifecycle rule on the bucket that aborts unfinished multipart uploads after a day.
+An object that does not fit in one part of 16 MiB is a multipart upload. Its ID is saved in the object's row, with the time of its last part. An hour after that, any replica takes it for abandoned: it locks the row, aborts the upload, and deletes the object and the row. A writer that was only slow then fails instead of marking the object ready. Set a lifecycle rule on the bucket that aborts unfinished multipart uploads after a day, for a replica killed before it saved the ID.
 
 ### Cleanup without breaking pushes
 

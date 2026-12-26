@@ -122,7 +122,9 @@ func serve(w http.ResponseWriter, r *http.Request, reg *registry.Registry, gate 
 		if !gate.CanRead(w, r, Prefix[1:]+mod) {
 			return
 		}
-		send(w, r, func(ctx context.Context) (*registry.Answer, error) { return reg.GoFile(ctx, mod, version, extension) })
+		send(w, r, func(ctx context.Context) (*registry.Answer, error) {
+			return reg.GoFile(ctx, mod, version, extension, r.Method == http.MethodGet)
+		})
 	}
 }
 

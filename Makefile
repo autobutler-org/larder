@@ -35,6 +35,8 @@ TEST_DATABASE_URL := postgres://larder:larder@127.0.0.1:$(POSTGRES_PORT)/larder?
 LARGE_PULL_RATE ?= 6
 TEST_S3_URL := http://larder:larder-secret@127.0.0.1:$(S3_PORT)
 
+MEMORY_TEST := TestSixteenLargeUploadsStayWithinMemory
+
 # The conformance suite of the OCI distribution specification, v1.1.1. It is a
 # test package, so it cannot be a tool in go.mod. Go's checksum database
 # vouches for what this version is.
@@ -82,8 +84,10 @@ test/race: ## Run the tests under the race detector
 	$(GO) test -race ./...
 
 .PHONY: test/services
-test/services: ## Run every test under the race detector, with Postgres and S3 (first: make services/up)
-	LARDER_TEST_DATABASE_URL='$(TEST_DATABASE_URL)' LARDER_TEST_S3_URL='$(TEST_S3_URL)' $(GO) test -race -count=1 ./...
+test/services: ## Run every test, with Postgres and S3 (first: make services/up)
+	LARDER_TEST_DATABASE_URL='$(TEST_DATABASE_URL)' LARDER_TEST_S3_URL='$(TEST_S3_URL)' $(GO) test -race -count=1 -skip '^$(MEMORY_TEST)$$' ./...
+	# Alone, since it keeps every processor busy and other tests watch the clock.
+	LARDER_TEST_DATABASE_URL='$(TEST_DATABASE_URL)' LARDER_TEST_S3_URL='$(TEST_S3_URL)' $(GO) test -v -count=1 -run '^$(MEMORY_TEST)$$' ./internal/store
 
 .PHONY: services/up
 services/up: ## Start the test Postgres and S3 server from compose.yaml in the background

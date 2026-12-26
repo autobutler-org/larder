@@ -179,16 +179,16 @@ func TestTamperingIsDetected(t *testing.T) {
 	const chunk = 64<<10 + 16
 	tests := map[string]struct {
 		tamper func(object, other []byte) []byte
-		// late means the header and the last chunk are intact, so the damage
-		// is found while reading: the answer is cut short before it, and a
-		// range that does not reach it is served.
+		// late means the header and the length are intact, so the damage may be
+		// found while reading: the answer is cut short before it, and a range
+		// that does not reach it is served.
 		late bool
 	}{
 		"header":          {tamper: func(o, _ []byte) []byte { return flip(func(int) int { return header(o) - 10 })(o, nil) }},
 		"nonce":           {tamper: func(o, _ []byte) []byte { return flip(func(int) int { return header(o) + 60 })(o, nil) }},
 		"first chunk":     {tamper: flip(func(int) int { return 4096 }), late: true},
 		"middle":          {tamper: flip(func(size int) int { return size / 2 }), late: true},
-		"last byte":       {tamper: flip(func(size int) int { return size - 1 })},
+		"last byte":       {tamper: flip(func(size int) int { return size - 1 }), late: true},
 		"one byte short":  {tamper: func(o, _ []byte) []byte { return o[:len(o)-1] }},
 		"one chunk short": {tamper: func(o, _ []byte) []byte { return o[:len(o)-chunk] }},
 		"only the header": {tamper: func(o, _ []byte) []byte { return o[:header(o)+48] }},

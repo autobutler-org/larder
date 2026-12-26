@@ -10,6 +10,10 @@ package testenv
 import (
 	"context"
 	"crypto/rand"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
 	"net/url"
 	"os"
 	"strings"
@@ -129,6 +133,36 @@ func NewBucket(t testing.TB) Bucket {
 		}
 	})
 	return b
+}
+
+// Through returns the bucket as reached through a proxy that asks instead
+// about every request first. When that returns true, it has answered.
+func (b Bucket) Through(t testing.TB, instead func(http.ResponseWriter, *http.Request) bool) Bucket {
+	t.Helper()
+	target, err := url.Parse(b.Endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := &httputil.ReverseProxy{Rewrite: func(r *httputil.ProxyRequest) {
+		r.SetURL(target)
+		// The signature covers the Host header, so it must stay as sent.
+		r.Out.Host = r.In.Host
+	}}
+	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !instead(w, r) {
+			proxy.ServeHTTP(w, r)
+		}
+	}))
+	t.Cleanup(front.Close)
+	b.Endpoint = front.URL
+	return b
+}
+
+// Denies answers as a bucket does when the key lacks a permission.
+func Denies(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/xml")
+	w.WriteHeader(http.StatusForbidden)
+	_, _ = io.WriteString(w, "<Error><Code>AccessDenied</Code><Message>Access Denied.</Message></Error>")
 }
 
 // Objects lists the names in the bucket.

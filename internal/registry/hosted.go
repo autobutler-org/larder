@@ -44,8 +44,8 @@ func (r *Registry) Upstream(name string) bool {
 }
 
 // HostedManifest returns a manifest of a hosted repository by tag or digest,
-// or ErrNotFound. The caller closes it.
-func (r *Registry) HostedManifest(ctx context.Context, repository, reference string) (*store.Content, error) {
+// or ErrNotFound. The caller closes it. whole is as for store.Get.
+func (r *Registry) HostedManifest(ctx context.Context, repository, reference string, whole bool) (*store.Content, error) {
 	digest := reference
 	if !strings.Contains(reference, ":") {
 		var err error
@@ -53,17 +53,17 @@ func (r *Registry) HostedManifest(ctx context.Context, repository, reference str
 			return nil, missing(err)
 		}
 	}
-	return r.hostedContent(ctx, repository, store.KindManifest, digest)
+	return r.hostedContent(ctx, repository, store.KindManifest, digest, whole)
 }
 
 // HostedBlob returns a blob of a hosted repository, or ErrNotFound. The caller
-// closes it.
-func (r *Registry) HostedBlob(ctx context.Context, repository, digest string) (*store.Content, error) {
-	return r.hostedContent(ctx, repository, store.KindBlob, digest)
+// closes it. whole is as for store.Get.
+func (r *Registry) HostedBlob(ctx context.Context, repository, digest string, whole bool) (*store.Content, error) {
+	return r.hostedContent(ctx, repository, store.KindBlob, digest, whole)
 }
 
-func (r *Registry) hostedContent(ctx context.Context, repository, kind, digest string) (*store.Content, error) {
-	content, err := r.store.Get(ctx, store.Key{Upstream: store.Hosted, Repository: repository, Kind: kind, Digest: digest})
+func (r *Registry) hostedContent(ctx context.Context, repository, kind, digest string, whole bool) (*store.Content, error) {
+	content, err := r.store.Get(ctx, store.Key{Upstream: store.Hosted, Repository: repository, Kind: kind, Digest: digest}, whole)
 	return content, missing(err)
 }
 
@@ -198,7 +198,7 @@ func (r *Registry) Referrers(ctx context.Context, repository, digest, artifactTy
 
 // describe returns the descriptor of a manifest and the digest of its subject.
 func (r *Registry) describe(ctx context.Context, repository, digest string) (d Descriptor, subject string, err error) {
-	content, err := r.hostedContent(ctx, repository, store.KindManifest, digest)
+	content, err := r.hostedContent(ctx, repository, store.KindManifest, digest, true)
 	if err != nil {
 		return d, "", err
 	}

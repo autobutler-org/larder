@@ -194,6 +194,17 @@ func TestOutageIsServerErrorAndPasses(t *testing.T) {
 					t.Errorf("%s took %s to fail", path, took)
 				}
 			}
+			if name == "bucket" {
+				// Logins need only the database.
+				if status := l.status(t, "/v2/", l.scoped(t, l.token, "repository:a.io/r:pull")); status != http.StatusOK {
+					t.Errorf("a login got %d during the outage", status)
+				}
+				// The upstream has this layer, but larder could not store it.
+				uncached := layerDigest(t, img, 1)
+				if resp, body := l.get(t, "/v2/a.io/r/blobs/"+uncached); resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") == "" || len(body) > 500 {
+					t.Errorf("an uncached layer: %d with %d bytes, want 503", resp.StatusCode, len(body))
+				}
+			}
 			for _, probe := range []string{"/healthz", "/readyz"} {
 				if resp, _ := l.get(t, probe); resp.StatusCode != http.StatusOK {
 					t.Errorf("%s: %d during the outage, want 200", probe, resp.StatusCode)
@@ -215,8 +226,9 @@ func TestOutageIsServerErrorAndPasses(t *testing.T) {
 				}
 			}
 			l.flush(t)
-			if got := c.sum("larder.requests", "outcome", telemetry.OutcomeServerError); got != 2 {
-				t.Errorf("%v requests with server_error, want 2", got)
+			want := map[string]float64{"database": 2, "bucket": 3}[name]
+			if got := c.sum("larder.requests", "outcome", telemetry.OutcomeServerError); got != want {
+				t.Errorf("%v requests with server_error, want %v", got, want)
 			}
 			if got := c.sum("larder.requests", "outcome", telemetry.OutcomeUpstreamError); got != 0 {
 				t.Errorf("%v requests blamed on the upstream, want 0", got)
