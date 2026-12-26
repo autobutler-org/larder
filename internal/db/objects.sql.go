@@ -9,28 +9,6 @@ import (
 	"context"
 )
 
-const abandonedUpload = `-- name: AbandonedUpload :one
-SELECT name, upload_id::text AS upload_id FROM objects
-WHERE state = 'writing' AND upload_id IS NOT NULL AND upload_seen_at < now() - interval '1 hour'
-ORDER BY upload_seen_at LIMIT 1
-FOR UPDATE SKIP LOCKED
-`
-
-type AbandonedUploadRow struct {
-	Name     string
-	UploadID string
-}
-
-// Locks the row, so its writer can no longer finish, and skips one that another
-// server is removing. A fetch ends after 30 minutes. A client that pushes one part
-// for longer than an hour has to send it again.
-func (q *Queries) AbandonedUpload(ctx context.Context) (AbandonedUploadRow, error) {
-	row := q.db.QueryRow(ctx, abandonedUpload)
-	var i AbandonedUploadRow
-	err := row.Scan(&i.Name, &i.UploadID)
-	return i, err
-}
-
 const beginObject = `-- name: BeginObject :exec
 INSERT INTO objects (name, digest, data_key) VALUES ($1, $2, $3)
 `
@@ -57,6 +35,7 @@ func (q *Queries) DeleteObject(ctx context.Context, name string) error {
 
 const findContent = `-- name: FindContent :one
 SELECT objects.name, objects.size::bigint AS size, objects.header_sha256, objects.mac AS object_mac, contents.media_type, contents.mac,
+    (contents.used_at < now() - interval '10 minutes')::boolean AS idle,
     data_keys.id AS key_id, data_keys.wrapped, data_keys.mac AS key_mac
 FROM contents
 JOIN objects ON objects.name = contents.object
@@ -79,6 +58,7 @@ type FindContentRow struct {
 	ObjectMac    []byte
 	MediaType    string
 	Mac          []byte
+	Idle         bool
 	KeyID        int64
 	Wrapped      []byte
 	KeyMac       []byte
@@ -100,6 +80,7 @@ func (q *Queries) FindContent(ctx context.Context, arg FindContentParams) (FindC
 		&i.ObjectMac,
 		&i.MediaType,
 		&i.Mac,
+		&i.Idle,
 		&i.KeyID,
 		&i.Wrapped,
 		&i.KeyMac,
@@ -141,7 +122,7 @@ DELETE FROM objects WHERE name = $1
 `
 
 // Forgets an object the bucket does not have, unless a hosted repository needs
-// it: that one cannot be fetched again.
+// it: that one cannot be fetched again. Call it after HoldObject.
 func (q *Queries) ForgetCached(ctx context.Context, name string) error {
 	_, err := q.db.Exec(ctx, forgetCached, name)
 	return err
@@ -173,6 +154,15 @@ SELECT pg_advisory_xact_lock(hashtextextended('larder digest ' || $1::text, 0))
 // turns.
 func (q *Queries) LockDigest(ctx context.Context, digest string) error {
 	_, err := q.db.Exec(ctx, lockDigest, digest)
+	return err
+}
+
+const markHosted = `-- name: MarkHosted :exec
+UPDATE objects SET hosted = true WHERE name = $1 AND NOT hosted
+`
+
+func (q *Queries) MarkHosted(ctx context.Context, name string) error {
+	_, err := q.db.Exec(ctx, markHosted, name)
 	return err
 }
 
@@ -221,8 +211,21 @@ func (q *Queries) ReadyObject(ctx context.Context, digest string) (ReadyObjectRo
 	return i, err
 }
 
+const shareObject = `-- name: ShareObject :one
+SELECT name FROM objects WHERE name = $1 AND state = 'ready' FOR KEY SHARE
+`
+
+// Keeps the object from being removed until the transaction ends.
+func (q *Queries) ShareObject(ctx context.Context, name string) (string, error) {
+	row := q.db.QueryRow(ctx, shareObject, name)
+	var name_2 string
+	err := row.Scan(&name_2)
+	return name_2, err
+}
+
 const totalSize = `-- name: TotalSize :one
-SELECT coalesce(sum(size) FILTER (WHERE NOT hosted), 0)::bigint AS cached, coalesce(sum(size) FILTER (WHERE hosted), 0)::bigint AS hosted
+SELECT coalesce(sum(size) FILTER (WHERE NOT hosted), 0)::bigint AS cached, coalesce(sum(size) FILTER (WHERE hosted), 0)::bigint AS hosted,
+    (SELECT coalesce(sum(removed_objects.size), 0)::bigint FROM removed_objects) AS removed
 FROM (
     SELECT size, state = 'segment' OR EXISTS (SELECT 1 FROM contents WHERE contents.object = objects.name AND contents.upstream = '') AS hosted
     FROM objects WHERE state <> 'writing'
@@ -230,21 +233,22 @@ FROM (
 `
 
 type TotalSizeRow struct {
-	Cached int64
-	Hosted int64
+	Cached  int64
+	Hosted  int64
+	Removed int64
 }
 
 // What a hosted repository needs, or an upload may still become, is hosted.
 func (q *Queries) TotalSize(ctx context.Context) (TotalSizeRow, error) {
 	row := q.db.QueryRow(ctx, totalSize)
 	var i TotalSizeRow
-	err := row.Scan(&i.Cached, &i.Hosted)
+	err := row.Scan(&i.Cached, &i.Hosted, &i.Removed)
 	return i, err
 }
 
 const upsertContent = `-- name: UpsertContent :exec
 INSERT INTO contents (upstream, repository, kind, digest, object, media_type, mac) VALUES ($1, $2, $3, $4, $5, $6, $7)
-ON CONFLICT (upstream, repository, kind, digest) DO UPDATE SET object = excluded.object, media_type = excluded.media_type, mac = excluded.mac
+ON CONFLICT (upstream, repository, kind, digest) DO UPDATE SET object = excluded.object, media_type = excluded.media_type, mac = excluded.mac, used_at = now()
 `
 
 type UpsertContentParams struct {
@@ -268,4 +272,28 @@ func (q *Queries) UpsertContent(ctx context.Context, arg UpsertContentParams) er
 		arg.Mac,
 	)
 	return err
+}
+
+const useContent = `-- name: UseContent :execrows
+UPDATE contents SET used_at = now() WHERE upstream = $1 AND repository = $2 AND kind = $3 AND digest = $4
+`
+
+type UseContentParams struct {
+	Upstream   string
+	Repository string
+	Kind       string
+	Digest     string
+}
+
+func (q *Queries) UseContent(ctx context.Context, arg UseContentParams) (int64, error) {
+	result, err := q.db.Exec(ctx, useContent,
+		arg.Upstream,
+		arg.Repository,
+		arg.Kind,
+		arg.Digest,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }

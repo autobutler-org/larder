@@ -8,8 +8,7 @@
 // the object, then the state "ready" once the digest matched, if the claim
 // still holds. Get only sees ready objects, so a
 // server killed at any point leaves nothing that can be served, and a row that
-// names what it left. AbortAbandoned removes unfinished multipart uploads.
-// Nothing removes other leftovers yet (issue 13).
+// names what it left. Cleanup removes that, and evicts cached objects (cleanup.go).
 //
 // The number of requests, uploads and downloads at once is limited (bucket.go),
 // and an upload holds one part in memory.
@@ -110,6 +109,10 @@ type Store struct {
 	// Manifests need no upload slot: they are small, and must not wait for
 	// large layers.
 	uploads, downloads *limiter
+	// cacheLimit is the most bytes of cached objects cleanup leaves, and
+	// readLimit how long one may be read.
+	cacheLimit int64
+	readLimit  time.Duration
 }
 
 // Open connects to the database and the bucket cfg names. It fails when either
@@ -152,18 +155,35 @@ func Open(ctx context.Context, cfg config.Config, tel *telemetry.Telemetry) (_ *
 	s := &Store{
 		pool: pool, client: client, bucket: cfg.Storage.Bucket, root: root, tel: tel,
 		uploads: newLimiter(maxUploads), downloads: newLimiter(maxDownloads),
+		cacheLimit: int64(cfg.Storage.MaxCacheBytes), readLimit: ReadLimit,
 	}
-	if err := tel.WatchStorage(usage(pool), pool, requests.watch(), s.uploads.watch(), s.downloads.watch()); err != nil {
+	if err := tel.WatchStorage(usage(pool), s.cacheLimit, pool, requests.watch(), s.uploads.watch(), s.downloads.watch()); err != nil {
+		return nil, err
+	}
+	if err := tel.WatchJobs(jobAges(pool)); err != nil {
 		return nil, err
 	}
 	return s, nil
 }
 
-// usage measures the objects that can be fetched again, and the hosted ones.
-func usage(pool *pgxpool.Pool) func(context.Context) (cached, hosted int64, err error) {
-	return func(ctx context.Context) (cached, hosted int64, err error) {
+// usage measures the objects that can be fetched again, the hosted ones, and
+// those that wait to be deleted.
+func usage(pool *pgxpool.Pool) func(context.Context) (telemetry.Usage, error) {
+	return func(ctx context.Context) (telemetry.Usage, error) {
 		row, err := db.New(pool).TotalSize(ctx)
-		return row.Cached, row.Hosted, err
+		return telemetry.Usage(row), err
+	}
+}
+
+// jobAges returns how many seconds ago each job last succeeded.
+func jobAges(pool *pgxpool.Pool) func(context.Context) (map[string]float64, error) {
+	return func(ctx context.Context) (map[string]float64, error) {
+		rows, err := db.New(pool).JobAges(ctx)
+		ages := make(map[string]float64, len(rows))
+		for _, row := range rows {
+			ages[row.Name] = row.Seconds
+		}
+		return ages, err
 	}
 }
 
@@ -291,10 +311,19 @@ func (s *Store) Get(ctx context.Context, key Key, whole bool) (*Content, error) 
 		!dataKey.Signed(row.Mac, contentFields(key, row.Name, row.MediaType)...) {
 		return nil, s.forged(ctx, key)
 	}
+	if row.Idle {
+		// It must not be evicted next, and a client that was told a blob is
+		// there has a day to push the manifest.
+		if err := s.query(ctx, "use", func(ctx context.Context, q *db.Queries) error {
+			return one(q.UseContent(ctx, db.UseContentParams{Upstream: key.Upstream, Repository: key.Repository, Kind: key.Kind, Digest: key.Digest}))
+		}); err != nil {
+			return nil, err
+		}
+	}
 
 	content, err := s.open(ctx, row.Name, row.Size, row.HeaderSha256, dataKey, whole)
 	if errors.Is(err, errGone) {
-		return nil, s.gone(ctx, row.Name)
+		return nil, s.gone(ctx, row.Name, key.Digest)
 	}
 	if err != nil {
 		return nil, err
@@ -309,9 +338,12 @@ var errGone = errors.New("the bucket does not have it")
 // gone returns ErrNotFound for an object someone removed, and forgets it, so it
 // is fetched again. One that a hosted repository needs has no other source. It
 // is never forgotten: the bucket may be the wrong one, or be restored.
-func (s *Store) gone(ctx context.Context, name string) error {
+func (s *Store) gone(ctx context.Context, name, digest string) error {
 	hosted := false
-	if err := s.query(ctx, "forget", func(ctx context.Context, q *db.Queries) (err error) {
+	if err := s.tx(ctx, "forget", func(ctx context.Context, q *db.Queries) (err error) {
+		if err := hold(ctx, q, name, digest); err != nil {
+			return err
+		}
 		if err := q.ForgetCached(ctx, name); err != nil {
 			return err
 		}
@@ -329,6 +361,7 @@ func (s *Store) gone(ctx context.Context, name string) error {
 
 // open opens an object for reading, decrypted. The error is errGone when the
 // bucket does not have it. Closing the content gives its download slot back.
+// Reading it ends with ErrTooSlow after readLimit.
 func (s *Store) open(ctx context.Context, name string, size int64, header []byte, key *keys.DataKey, whole bool) (_ *Content, err error) {
 	waiting, cancel := context.WithTimeout(ctx, opTimeout)
 	defer cancel()
@@ -341,6 +374,12 @@ func (s *Store) open(ctx context.Context, name string, size int64, header []byte
 		}
 	}()
 	done := s.tel.StorageOperation(ctx, telemetry.BackendBucket, "open")
+	ctx, expire := context.WithTimeoutCause(ctx, s.readLimit, ErrTooSlow)
+	defer func() {
+		if err != nil {
+			expire()
+		}
+	}()
 	sealed := &object{ctx: ctx, store: s, name: name}
 	err = sealed.open(whole)
 	if err != nil {
@@ -366,7 +405,10 @@ func (s *Store) open(ctx context.Context, name string, size int64, header []byte
 		return nil, sealed.damaged(err)
 	}
 	return &Content{
-		ReadSeeker: io.NewSectionReader(plain, 0, size), sealed: sealed, release: sync.OnceFunc(s.downloads.release), Size: size,
+		ReadSeeker: io.NewSectionReader(plain, 0, size), sealed: sealed, release: sync.OnceFunc(func() {
+			expire()
+			s.downloads.release()
+		}), Size: size,
 	}, nil
 }
 
@@ -430,7 +472,7 @@ func (w written) mac() []byte {
 // empty, and leaves nothing behind when it fails. ctx only ends the reading. The writes
 // that follow must be able to finish or to clean up.
 func (s *Store) write(ctx context.Context, wanted string, size int64, r io.Reader) (written, error) {
-	name := "o/" + rand.Text()
+	name := objectPrefix + rand.Text()
 	var current db.CurrentDataKeyRow
 	if err := s.query(ctx, "begin", func(ctx context.Context, q *db.Queries) (err error) {
 		if current, err = q.CurrentDataKey(ctx); err != nil {
@@ -530,6 +572,9 @@ func (s *Store) commit(ctx context.Context, w written, key Key, mediaType string
 		})
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
+		// Cleanup took the write for abandoned, maybe before the object was
+		// complete.
+		s.discard(ctx, w.name, "")
 		return fmt.Errorf("%w: the row of %s was removed during the write", ErrDatabase, w.name)
 	}
 	if isAnswer(err) {
@@ -554,6 +599,11 @@ func (s *Store) commit(ctx context.Context, w written, key Key, mediaType string
 
 // record says that a repository has an object. signer is its data key.
 func record(ctx context.Context, q *db.Queries, key Key, object, mediaType string, signer *keys.DataKey) error {
+	if key.Upstream == Hosted {
+		if err := q.MarkHosted(ctx, object); err != nil {
+			return err
+		}
+	}
 	return q.UpsertContent(ctx, db.UpsertContentParams{
 		Upstream: key.Upstream, Repository: key.Repository, Kind: key.Kind, Digest: key.Digest, Object: object, MediaType: mediaType,
 		Mac: signer.Sign(contentFields(key, object, mediaType)...),

@@ -23,6 +23,13 @@ const (
 	BackendBucket   = "bucket"
 )
 
+// Kinds of removed objects, for StorageRemoved.
+const (
+	RemovedCache   = "cache"
+	RemovedHosted  = "hosted"
+	RemovedUnknown = "unknown"
+)
+
 // seconds are the histogram bounds of the HTTP semantic conventions, with
 // more above 10 s for large layers.
 var seconds = metric.WithExplicitBucketBoundaries(0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10, 30, 60, 300, 900)
@@ -45,6 +52,7 @@ type instruments struct {
 	waitingFetches  metric.Int64UpDownCounter
 	fetchLimit      metric.Int64UpDownCounter
 	leasesLost      metric.Int64Counter
+	removed         metric.Int64Counter
 }
 
 func newInstruments(m metric.Meter) (*instruments, error) {
@@ -82,12 +90,16 @@ func newInstruments(m metric.Meter) (*instruments, error) {
 		waitingFetches:  active("larder.fetches.waiting", "{fetch}", "Fetches that wait for others from the same upstream to end."),
 		fetchLimit:      active("larder.fetches.limit", "{fetch}", "The most fetches from an upstream at once."),
 		leasesLost:      counter("larder.lease.lost", "{lease}", "Fetches whose lease ran out before they were done."),
+		removed:         counter("larder.storage.removed", "By", "Bytes that cleanup deleted from the bucket."),
 	}
 	if err := errors.Join(errs...); err != nil {
 		return nil, fmt.Errorf("create the instruments: %w", err)
 	}
 	// So that the first refusal is an increase from 0.
 	i.throttled.Add(context.Background(), 0)
+	for _, kind := range []string{RemovedCache, RemovedHosted, RemovedUnknown} {
+		i.removed.Add(context.Background(), 0, metric.WithAttributes(attribute.String("kind", kind)))
+	}
 	return i, nil
 }
 
@@ -141,6 +153,11 @@ func (t *Telemetry) StorageThrottled(ctx context.Context) {
 	t.instruments.throttled.Add(context.WithoutCancel(ctx), 1)
 }
 
+// StorageRemoved counts the bytes of an object that cleanup deleted.
+func (t *Telemetry) StorageRemoved(ctx context.Context, kind string, bytes int64) {
+	t.instruments.removed.Add(context.WithoutCancel(ctx), bytes, metric.WithAttributes(attribute.String("kind", kind)))
+}
+
 // Upload marks a blob, or a chunk of one, as being received until the result is
 // called.
 func (t *Telemetry) Upload(ctx context.Context) func() {
@@ -183,13 +200,18 @@ type Limit struct {
 // export of every other metric.
 const watchTimeout = 5 * time.Second
 
-// WatchStorage reports, at each collection, the size of the cached and the
-// hosted objects, pool's connections, and the requests to the bucket, uploads
+// Usage is how many bytes of each kind are stored. Removed ones wait to be
+// deleted.
+type Usage struct{ Cached, Hosted, Removed int64 }
+
+// WatchStorage reports, at each collection, the size of the stored objects and
+// the limit of the cached ones, pool's connections, and the requests to the bucket, uploads
 // and downloads in progress with their limits.
-func (t *Telemetry) WatchStorage(sizes func(context.Context) (cached, hosted int64, err error), pool *pgxpool.Pool, requests, uploads, downloads Limit) error {
+func (t *Telemetry) WatchStorage(sizes func(context.Context) (Usage, error), cacheLimit int64, pool *pgxpool.Pool, requests, uploads, downloads Limit) error {
 	m := t.instruments.meter
 	usage, err1 := m.Int64ObservableGauge("larder.storage.usage", metric.WithUnit("By"), metric.WithDescription("Bytes stored in the bucket."))
-	var errs []error
+	cacheMost, err0 := m.Int64ObservableGauge("larder.storage.limit", metric.WithUnit("By"), metric.WithDescription("Bytes of cached content that cleanup keeps."))
+	errs := []error{err0}
 	level := func(name, unit, desc string) metric.Int64ObservableUpDownCounter {
 		c, err := m.Int64ObservableUpDownCounter(name, metric.WithUnit(unit), metric.WithDescription(desc))
 		errs = append(errs, err)
@@ -214,6 +236,7 @@ func (t *Telemetry) WatchStorage(sizes func(context.Context) (cached, hosted int
 		o.ObserveInt64(count, int64(stats.AcquiredConns()), state("used"))
 		o.ObserveInt64(count, int64(stats.IdleConns()), state("idle"))
 		o.ObserveInt64(most, int64(stats.MaxConns()), metric.WithAttributes(name))
+		o.ObserveInt64(cacheMost, cacheLimit, metric.WithAttributes(attribute.String("kind", "cache")))
 		o.ObserveInt64(active, requests.Active())
 		o.ObserveInt64(waiting, requests.Waiting())
 		o.ObserveInt64(limit, requests.Max)
@@ -227,16 +250,17 @@ func (t *Telemetry) WatchStorage(sizes func(context.Context) (cached, hosted int
 		done := t.StorageOperation(ctx, BackendPostgres, "measure")
 		// ponytail: sums every row at each export. Keep a running total if the
 		// table grows past what that costs.
-		cached, hosted, err := sizes(ctx)
+		stored, err := sizes(ctx)
 		done(err)
 		if err == nil {
-			o.ObserveInt64(usage, cached, metric.WithAttributes(attribute.String("kind", "cache")))
-			o.ObserveInt64(usage, hosted, metric.WithAttributes(attribute.String("kind", "hosted")))
+			for kind, size := range map[string]int64{"cache": stored.Cached, "hosted": stored.Hosted, "removed": stored.Removed} {
+				o.ObserveInt64(usage, size, metric.WithAttributes(attribute.String("kind", kind)))
+			}
 		}
 		// Not returned: the failed operation is already counted, and an error
 		// here would be logged as a failed export.
 		return nil
-	}, usage, active, waiting, limit, transfers, transferLimit, count, most)
+	}, usage, cacheMost, active, waiting, limit, transfers, transferLimit, count, most)
 	if err != nil {
 		return fmt.Errorf("register the storage gauges: %w", err)
 	}
@@ -263,6 +287,32 @@ func (t *Telemetry) WatchReplicas(configs func(context.Context) (int64, error)) 
 	}
 	if err != nil {
 		return fmt.Errorf("create the replica gauge: %w", err)
+	}
+	return nil
+}
+
+// WatchJobs reports, at each collection, how many seconds ago each background
+// job last succeeded on any server.
+func (t *Telemetry) WatchJobs(ages func(context.Context) (map[string]float64, error)) error {
+	gauge, err := t.instruments.meter.Float64ObservableGauge("larder.job.last_success.age", metric.WithUnit("s"), metric.WithDescription("Time since a background job last succeeded."))
+	if err == nil {
+		_, err = t.instruments.meter.RegisterCallback(func(ctx context.Context, o metric.Observer) error {
+			ctx, cancel := context.WithTimeout(ctx, watchTimeout)
+			defer cancel()
+			done := t.StorageOperation(ctx, BackendPostgres, "measure")
+			found, err := ages(ctx)
+			done(err)
+			if err == nil {
+				for job, age := range found {
+					o.ObserveFloat64(gauge, age, metric.WithAttributes(attribute.String("job", job)))
+				}
+			}
+			// Not returned, as in WatchStorage.
+			return nil
+		}, gauge)
+	}
+	if err != nil {
+		return fmt.Errorf("create the job gauge: %w", err)
 	}
 	return nil
 }

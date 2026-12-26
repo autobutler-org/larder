@@ -38,13 +38,14 @@ RETURNING name;
 DELETE FROM uploads WHERE id = $1;
 
 -- name: HeldReferences :many
--- Which of these digests a hosted repository has. They cannot be deleted
--- until the transaction ends.
-SELECT kind, digest FROM contents
-WHERE upstream = '' AND repository = sqlc.arg(repository)
-    AND (kind = 'blob' AND digest = ANY (sqlc.arg(blobs)::text[]) OR kind = 'manifest' AND digest = ANY (sqlc.arg(manifests)::text[]))
-ORDER BY kind, digest
-FOR KEY SHARE;
+-- Which of these digests a hosted repository has. Neither they nor their
+-- objects can be removed until the transaction ends.
+SELECT contents.kind, contents.digest FROM contents
+JOIN objects ON objects.name = contents.object
+WHERE contents.upstream = '' AND contents.repository = sqlc.arg(repository)
+    AND (contents.kind = 'blob' AND contents.digest = ANY (sqlc.arg(blobs)::text[]) OR contents.kind = 'manifest' AND contents.digest = ANY (sqlc.arg(manifests)::text[]))
+ORDER BY contents.kind, contents.digest
+FOR KEY SHARE OF contents, objects;
 
 -- name: UpsertTag :exec
 INSERT INTO hosted_tags (repository, tag, digest, mac) VALUES ($1, $2, $3, $4)

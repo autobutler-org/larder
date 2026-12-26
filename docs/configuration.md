@@ -15,6 +15,7 @@ storage:
   endpoint: https://nyc3.digitaloceanspaces.com
   bucket: example-larder
   credentials_file: /etc/larder/s3
+  max_cache_bytes: 500GiB
 encryption:
   root_key_files: [/etc/larder/root.key]
 age_gate:
@@ -39,6 +40,7 @@ oci:
 | `storage.region` | `us-east-1` | The region to sign requests for |
 | `storage.bucket` | none, required | The bucket. It must exist, and larder must be its only user |
 | `storage.credentials_file` | none, required | Absolute path of a file with one line, `access_key:secret_key` |
+| `storage.max_cache_bytes` | `100GiB` | How much cached content to keep, in `MiB`, `GiB` or `TiB`. Hosted content does not count; see [below](#what-larder-removes) |
 | `encryption.root_key_files` | none, at least one | Absolute paths of files with one root key each. Every key opens what is stored, and the first one encrypts new data keys |
 | `encryption.recovery_recipient` | none | The public half of a key kept offline, which can open the data keys too. It starts with `age1pq1` |
 | `age_gate.mode` | `enforce` | `enforce` refuses what is too young. `observe` serves it, and logs and counts what it would refuse |
@@ -66,10 +68,36 @@ Larder keeps nothing on local disk. Any number of servers can share one database
 another cached. While the bucket is down, logins work, and pulls and pushes get 503 with `Retry-After`. Larder
 works again as soon as the bucket does, without a restart.
 
-A server that is killed while it stores something can leave an object nothing uses; larder does not remove those yet. A
-multipart upload it leaves is aborted by any other server, an hour after its last part. Set a lifecycle rule on the bucket
-that aborts unfinished multipart uploads after a day as well. It covers a server killed in the moment between starting an
-upload and recording it.
+### What larder removes
+
+One server at a time cleans up, every minute:
+
+| What | When it is removed |
+| --- | --- |
+| Cached content above `storage.max_cache_bytes` | The least recently used goes first. Its object is deleted from the bucket 6 hours later. The next pull fetches it again |
+| Hosted content that a client deleted | Its object is deleted 8 days later, unless another repository uses it |
+| A pushed blob that no manifest of its repository names | A day after it was last pushed or checked, at the next daily sweep. Its object goes 8 days later |
+| What a killed server left of a write | An hour after its last sign of life |
+| An upload that a client did not finish | A day after its last chunk |
+
+Hosted images and their layers are never removed to make room. Use times are kept to within 10 minutes.
+
+The limit counts bytes before encryption and is enforced once a minute. The bucket also holds what was evicted in the last
+6 hours. `larder.storage.usage`, with `kind="removed"` for the part waiting to be deleted, and `larder.storage.limit` show
+where the cache is. Every server needs the same limit, since any of them may clean up.
+
+A download may take 5 hours at most, so that no object is deleted while it is read.
+
+Once a day larder also lists the bucket and deletes objects under `o/` that no row names, once it has known of them for 48
+hours. It does not do so when the database is empty, nor for 8 days after it notices that the bucket was last used with
+another state of the database, such as after a restore, or in a new installation. To notice that, it keeps a random name in
+the object `larder/turn`, the only one that is not encrypted. If the log repeats that the bucket was last used with another
+state of the database, two databases share the bucket: stop one of them.
+
+Set a lifecycle rule on the bucket that aborts unfinished multipart uploads after a day as well. It covers a server killed
+in the moment between starting an upload and recording it.
+
+### Limits of a server
 
 Each server limits what it does at once. More has to wait:
 
@@ -126,13 +154,13 @@ Spaces, check it by hand:
    ```
 
 6. In the provider's console, look at the bucket. It has objects named `o/` and random letters, no unfinished uploads, and
-   nothing readable in them.
+   nothing readable in them. `larder/turn` holds a random name in clear.
 7. Take the key's write access away and run `larder doctor` again. It must name `s3:PutObject`.
 8. Delete the bucket's objects and the key.
 
 ## Encryption keys
 
-Everything larder puts in the bucket is encrypted first. Create the root key once and give the same file to every server:
+Everything larder stores is encrypted before it reaches the bucket. Create the root key once and give the same file to every server:
 
 ```sh
 larder key generate --out /etc/larder/root.key
@@ -299,8 +327,8 @@ cosign sign larder.example.com/autobutler/quark/runner@sha256:...
 - Digests must be SHA-256.
 
 Each request of an upload may reach another server. When one fails, only that request's bytes are lost, and the client
-sends them again. Larder does not yet remove deleted content from the bucket, nor uploads that clients never finish
-([issue 13](https://github.com/autobutler-org/larder/issues/13)).
+sends them again. A blob has to be named by a manifest within a day, or it is [removed](#what-larder-removes). The manifest
+then gets `MANIFEST_BLOB_UNKNOWN`, and the client pushes the blob again.
 
 ## Pulling
 

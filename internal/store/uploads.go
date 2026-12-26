@@ -112,7 +112,7 @@ func (s *Store) Append(ctx context.Context, repository, id string, chunk Chunk) 
 				return err
 			}
 			if n != 1 {
-				return errors.New("the row of the segment was removed during the write")
+				return pgx.ErrNoRows
 			}
 			if err := q.InsertSegment(ctx, db.InsertSegmentParams{
 				Upload: id, Start: size, Object: w.name, Mac: w.key.Sign(segmentFields(repository, id, size, w.name)...),
@@ -124,6 +124,9 @@ func (s *Store) Append(ctx context.Context, repository, id string, chunk Chunk) 
 	})
 	if isAnswer(err) {
 		s.discard(ctx, w.name, "")
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, fmt.Errorf("%w: the row of %s was removed during the write", ErrDatabase, w.name)
 	}
 	if err != nil {
 		return 0, err
@@ -260,19 +263,24 @@ func (j *joined) close() {
 // CancelUpload ends an upload and removes its segments, or returns
 // ErrNotFound. A blob made from it stays.
 func (s *Store) CancelUpload(ctx context.Context, repository, id string) error {
+	return s.endUpload(ctx, func(ctx context.Context, q *db.Queries) (string, error) {
+		_, err := q.LockUpload(ctx, db.LockUploadParams{ID: id, Repository: repository})
+		return id, err
+	})
+}
+
+// endUpload ends the upload that lock locks and names.
+func (s *Store) endUpload(ctx context.Context, lock func(context.Context, *db.Queries) (id string, err error)) error {
 	var left []string
-	if err := s.query(ctx, "upload_end", func(ctx context.Context, _ *db.Queries) error {
-		return pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
-			q := db.New(tx)
-			_, err := q.LockUpload(ctx, db.LockUploadParams{ID: id, Repository: repository})
-			if err != nil {
-				return notFound(err)
-			}
-			if left, err = q.AbandonSegments(ctx, id); err != nil {
-				return err
-			}
-			return q.DeleteUpload(ctx, id)
-		})
+	if err := s.tx(ctx, "upload_end", func(ctx context.Context, q *db.Queries) error {
+		id, err := lock(ctx, q)
+		if err != nil {
+			return notFound(err)
+		}
+		if left, err = q.AbandonSegments(ctx, id); err != nil {
+			return err
+		}
+		return q.DeleteUpload(ctx, id)
 	}); err != nil {
 		return err
 	}

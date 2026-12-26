@@ -1,6 +1,7 @@
 -- name: FindContent :one
 -- The data key comes with the object it opens, so no server can hold an old one.
 SELECT objects.name, objects.size::bigint AS size, objects.header_sha256, objects.mac AS object_mac, contents.media_type, contents.mac,
+    (contents.used_at < now() - interval '10 minutes')::boolean AS idle,
     data_keys.id AS key_id, data_keys.wrapped, data_keys.mac AS key_mac
 FROM contents
 JOIN objects ON objects.name = contents.object
@@ -34,14 +35,24 @@ FOR KEY SHARE OF objects;
 
 -- name: UpsertContent :exec
 INSERT INTO contents (upstream, repository, kind, digest, object, media_type, mac) VALUES ($1, $2, $3, $4, $5, $6, $7)
-ON CONFLICT (upstream, repository, kind, digest) DO UPDATE SET object = excluded.object, media_type = excluded.media_type, mac = excluded.mac;
+ON CONFLICT (upstream, repository, kind, digest) DO UPDATE SET object = excluded.object, media_type = excluded.media_type, mac = excluded.mac, used_at = now();
+
+-- name: UseContent :execrows
+UPDATE contents SET used_at = now() WHERE upstream = $1 AND repository = $2 AND kind = $3 AND digest = $4;
+
+-- name: MarkHosted :exec
+UPDATE objects SET hosted = true WHERE name = $1 AND NOT hosted;
+
+-- name: ShareObject :one
+-- Keeps the object from being removed until the transaction ends.
+SELECT name FROM objects WHERE name = $1 AND state = 'ready' FOR KEY SHARE;
 
 -- name: DeleteObject :exec
 DELETE FROM objects WHERE name = $1;
 
 -- name: ForgetCached :exec
 -- Forgets an object the bucket does not have, unless a hosted repository needs
--- it: that one cannot be fetched again.
+-- it: that one cannot be fetched again. Call it after HoldObject.
 DELETE FROM objects WHERE name = $1
     AND NOT EXISTS (SELECT 1 FROM contents WHERE contents.object = objects.name AND contents.upstream = '');
 
@@ -50,7 +61,8 @@ SELECT EXISTS (SELECT 1 FROM objects WHERE name = $1);
 
 -- name: TotalSize :one
 -- What a hosted repository needs, or an upload may still become, is hosted.
-SELECT coalesce(sum(size) FILTER (WHERE NOT hosted), 0)::bigint AS cached, coalesce(sum(size) FILTER (WHERE hosted), 0)::bigint AS hosted
+SELECT coalesce(sum(size) FILTER (WHERE NOT hosted), 0)::bigint AS cached, coalesce(sum(size) FILTER (WHERE hosted), 0)::bigint AS hosted,
+    (SELECT coalesce(sum(removed_objects.size), 0)::bigint FROM removed_objects) AS removed
 FROM (
     SELECT size, state = 'segment' OR EXISTS (SELECT 1 FROM contents WHERE contents.object = objects.name AND contents.upstream = '') AS hosted
     FROM objects WHERE state <> 'writing'
@@ -59,12 +71,3 @@ FROM (
 -- name: KeepUpload :execrows
 -- Records the multipart upload of an object, and later that it goes on.
 UPDATE objects SET upload_id = sqlc.arg(upload_id)::text, upload_seen_at = now() WHERE name = sqlc.arg(name) AND state = 'writing';
-
--- name: AbandonedUpload :one
--- Locks the row, so its writer can no longer finish, and skips one that another
--- server is removing. A fetch ends after 30 minutes. A client that pushes one part
--- for longer than an hour has to send it again.
-SELECT name, upload_id::text AS upload_id FROM objects
-WHERE state = 'writing' AND upload_id IS NOT NULL AND upload_seen_at < now() - interval '1 hour'
-ORDER BY upload_seen_at LIMIT 1
-FOR UPDATE SKIP LOCKED;

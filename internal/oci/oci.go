@@ -271,6 +271,11 @@ func unavailable(w http.ResponseWriter, info *telemetry.Request, err error) bool
 func send(w http.ResponseWriter, r *http.Request, content *store.Content) {
 	info := telemetry.Describe(r.Context())
 	defer content.Close()
+	// A client that stops reading must not hold the answer open for longer than
+	// the store lets it read. It fails only where there is no connection to time.
+	conn := http.NewResponseController(w)
+	_ = conn.SetWriteDeadline(time.Now().Add(store.ReadLimit + time.Minute))
+	defer func() { _ = conn.SetWriteDeadline(time.Time{}) }()
 	h := w.Header()
 	h.Set("Content-Type", content.MediaType)
 	h.Set("Docker-Content-Digest", content.Digest)
@@ -278,7 +283,9 @@ func send(w http.ResponseWriter, r *http.Request, content *store.Content) {
 	h.Set("X-Content-Type-Options", "nosniff")
 	stored := &checkedReader{Content: content, header: h}
 	http.ServeContent(w, r, "", time.Time{}, stored)
-	if stored.err != nil {
+	if errors.Is(stored.err, store.ErrTooSlow) {
+		info.Outcome, info.Err = telemetry.OutcomeClientError, stored.err
+	} else if stored.err != nil {
 		// The answer is cut short, and net/http closes the connection because
 		// it promised more bytes.
 		info.Outcome, info.Err = telemetry.OutcomeServerError, stored.err

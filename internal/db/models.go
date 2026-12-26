@@ -10,6 +10,11 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+type BucketTurn struct {
+	Name      string
+	CreatedAt time.Time
+}
+
 type Content struct {
 	// Empty for a hosted repository, whose whole name is in repository.
 	Upstream   string
@@ -20,6 +25,8 @@ type Content struct {
 	MediaType  string
 	CreatedAt  time.Time
 	Mac        []byte
+	UsedAt     time.Time
+	Needs      []string
 }
 
 type DataKey struct {
@@ -58,6 +65,13 @@ type HostedTag struct {
 	Kind       string
 }
 
+type Job struct {
+	Name        string
+	Until       time.Time
+	SucceededAt time.Time
+	HoldUntil   time.Time
+}
+
 type Manifest struct {
 	Upstream   string
 	Repository string
@@ -82,11 +96,19 @@ type Object struct {
 	Mac          []byte
 	UploadID     pgtype.Text
 	UploadSeenAt pgtype.Timestamptz
+	Hosted       bool
 }
 
 type Pause struct {
 	Upstream string
 	Until    time.Time
+}
+
+type RemovedObject struct {
+	Name        string
+	Size        int64
+	Hosted      bool
+	DeleteAfter time.Time
 }
 
 type Server struct {
@@ -130,6 +152,13 @@ type TokenKey struct {
 	Mac               []byte
 	RecoveryRecipient string
 	CreatedAt         time.Time
+}
+
+type UnknownObject struct {
+	Name      string
+	Size      int64
+	NoticedAt time.Time
+	SeenAt    time.Time
 }
 
 type Upload struct {
