@@ -27,6 +27,12 @@ func writeConfig(t *testing.T, text string) string {
 func TestDispatch(t *testing.T) {
 	good := writeConfig(t, "database: {url_file: /d}\nstorage: {endpoint: https://s3, bucket: b, credentials_file: /s}\nencryption: {root_key_files: [/k]}\noci:\n  upstreams:\n    docker.io: {url: https://registry-1.docker.io}\n")
 	unknown := writeConfig(t, "listen_on: x\n")
+	list := writeConfig(t, "allow: [{protocol: oci, name: docker.io/library/caddy, digest: 'sha256:"+strings.Repeat("a", 64)+"', reason: r, approved_by: a, expires: 2999-01-01}]\n")
+	raw, err := os.ReadFile(good)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exceptions := writeConfig(t, string(raw)+"age_gate: {exceptions_file: "+list+"}\n")
 	tests := []struct {
 		name           string
 		args           []string
@@ -43,6 +49,8 @@ func TestDispatch(t *testing.T) {
 		{"unexpected argument", []string{"version", "extra"}, 2, "", `unexpected argument "extra"`},
 		{"version", []string{"version"}, 0, "larder dev (commit none", ""},
 		{"good config", []string{"config", "check", "--config", good}, 0, "is valid", ""},
+		{"bad exceptions", []string{"config", "check", "--config", exceptions}, 1, "", "allow[0]: expires"},
+		{"doctor help", []string{"doctor", "--help"}, 0, "--wait-config", ""},
 		{"unknown key", []string{"config", "check", "--config", unknown}, 1, "", `unknown key "listen_on"`},
 		{"key generate where it cannot write", []string{"key", "generate", "--out", good + "/x"}, 1, "", "create the key file"},
 		{"migrate help", []string{"migrate", "--help"}, 0, "database.url_file", ""},

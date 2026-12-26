@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 const minimal = `
@@ -26,6 +27,9 @@ func TestParse(t *testing.T) {
 	}
 	if cfg.Storage.Region != "us-east-1" {
 		t.Errorf("region defaults to %q, want us-east-1", cfg.Storage.Region)
+	}
+	if cfg.AgeGate.Mode != Enforce || time.Duration(cfg.AgeGate.MinAge) != 7*24*time.Hour {
+		t.Errorf("the age gate defaults to %+v, want enforce and 7 days", cfg.AgeGate)
 	}
 	if got := cfg.OCI.Upstreams["docker.io"].URL; got != "https://registry-1.docker.io" {
 		t.Errorf("upstream url %q", got)
@@ -57,6 +61,14 @@ func TestParseRejects(t *testing.T) {
 		{"upstream url with a path", "oci: {upstreams: {a.io: {url: https://a.io/v2}}}\n", "path"},
 		{"upstream url with credentials", "oci: {upstreams: {a.io: {url: 'https://u:hunter2@a.io'}}}\n", "a.io"},
 		{"upstream url scheme", "oci: {upstreams: {a.io: {url: ftp://a.io}}}\n", "http"},
+		{"unknown age gate mode", "age_gate: {mode: off}\n", "age_gate.mode"},
+		{"no minimum age", "age_gate: {min_age: 0d}\n", `"0d" must be a time such as`},
+		{"minimum age without a unit", "age_gate: {min_age: 7}\n", `"7" must be a time such as`},
+		{"empty minimum age", "age_gate: {min_age: }\noci: {trusted: [x]}\n", "oci.trusted"},
+		{"relative exceptions file", "age_gate: {exceptions_file: x}\n", "age_gate.exceptions_file"},
+		{"trust everything", "oci: {trusted: ['*'], upstreams: {a.io: {url: https://a.io}}}\n", "oci.trusted"},
+		{"trust a whole word", "oci: {trusted: [a.io], upstreams: {a.io: {url: https://a.io}}}\n", "oci.trusted"},
+		{"trust an unknown upstream", "oci: {trusted: [b.io/x/], upstreams: {a.io: {url: https://a.io}}}\n", "oci.trusted"},
 		{"upstream name with a slash", "oci: {upstreams: {a.io/x: {url: https://a.io}}}\n", "a.io/x"},
 	}
 	for _, tt := range tests {

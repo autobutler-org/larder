@@ -85,19 +85,12 @@ type Access struct {
 
 // CanRead reports whether name, such as docker.io/library/alpine, may be
 // pulled. Whoever may push a name may read it.
-func (a Access) CanRead(name string) bool { return covers(a.Read, name) || covers(a.Push, name) }
+func (a Access) CanRead(name string) bool {
+	return config.Covers(a.Read, name) || config.Covers(a.Push, name)
+}
 
 // CanPush reports whether name may be pushed.
-func (a Access) CanPush(name string) bool { return covers(a.Push, name) }
-
-func covers(list []string, name string) bool {
-	for _, entry := range list {
-		if entry == "*" || entry == name || strings.HasSuffix(entry, "/") && strings.HasPrefix(name, entry) {
-			return true
-		}
-	}
-	return false
-}
+func (a Access) CanPush(name string) bool { return config.Covers(a.Push, name) }
 
 // Caller is someone who has logged in.
 type Caller struct {

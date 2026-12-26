@@ -15,7 +15,9 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
 
 	"filippo.io/age"
 	"go.yaml.in/yaml/v3"
@@ -33,6 +35,7 @@ type Config struct {
 	Database   Database   `yaml:"database"`
 	Storage    Storage    `yaml:"storage"`
 	Encryption Encryption `yaml:"encryption"`
+	AgeGate    AgeGate    `yaml:"age_gate"`
 	OCI        OCI        `yaml:"oci"`
 	Auth       Auth       `yaml:"auth"`
 }
@@ -99,8 +102,54 @@ type Encryption struct {
 	RecoveryRecipient string `yaml:"recovery_recipient"`
 }
 
+// Modes of the age gate.
+const (
+	Enforce = "enforce"
+	Observe = "observe"
+)
+
+// AgeGate says how old a release must be.
+type AgeGate struct {
+	// Mode is Enforce, or Observe to only report what would be refused.
+	Mode   string   `yaml:"mode"`
+	MinAge Duration `yaml:"min_age"`
+	// ExceptionsFile lists releases to allow early or to deny, or is empty.
+	ExceptionsFile string `yaml:"exceptions_file"`
+}
+
+// Duration is a time.Duration that can be written in days, such as 7d.
+type Duration time.Duration
+
+// UnmarshalText reads what ParseDuration does.
+func (d *Duration) UnmarshalText(text []byte) error {
+	parsed, err := ParseDuration(string(text))
+	*d = Duration(parsed)
+	return err
+}
+
+// maxDays is the longest duration, in days.
+const maxDays = 3650
+
+// ParseDuration reads a positive time such as 7d or 12h.
+func ParseDuration(text string) (time.Duration, error) {
+	parsed, err := time.ParseDuration(text)
+	if number, ok := strings.CutSuffix(text, "d"); ok {
+		var days int
+		if days, err = strconv.Atoi(number); err == nil && days <= maxDays {
+			parsed = time.Duration(days) * 24 * time.Hour
+		}
+	}
+	if err != nil || parsed < time.Second || parsed > maxDays*24*time.Hour {
+		return 0, fmt.Errorf("%q must be a time such as 90d or 12h, at most %dd", text, maxDays)
+	}
+	return parsed, nil
+}
+
 // OCI configures the container registry side.
 type OCI struct {
+	// Trusted lists names, or prefixes that end in a slash, whose images need
+	// no age.
+	Trusted []string `yaml:"trusted"`
 	// Upstreams are the registries to cache, by the first path segment
 	// clients use for them, such as docker.io.
 	Upstreams map[string]Upstream `yaml:"upstreams"`
@@ -125,7 +174,7 @@ var (
 // Parse reads and validates a configuration file's contents. The error lists
 // every problem found.
 func Parse(raw []byte) (Config, error) {
-	cfg := Config{Listen: "127.0.0.1:8080", Storage: Storage{Region: "us-east-1"}}
+	cfg := Config{Listen: "127.0.0.1:8080", Storage: Storage{Region: "us-east-1"}, AgeGate: AgeGate{Mode: Enforce, MinAge: Duration(7 * 24 * time.Hour)}}
 	dec := yaml.NewDecoder(bytes.NewReader(raw))
 	dec.KnownFields(true)
 	if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
@@ -170,6 +219,7 @@ func (c Config) validate() error {
 	if len(c.OCI.Upstreams) == 0 {
 		errs = append(errs, errors.New("oci.upstreams needs at least one registry, for example docker.io: {url: https://registry-1.docker.io}"))
 	}
+	errs = append(errs, c.checkAgeGate())
 	names := make([]string, 0, len(c.OCI.Upstreams))
 	for name := range c.OCI.Upstreams {
 		names = append(names, name)
@@ -181,6 +231,26 @@ func (c Config) validate() error {
 		}
 		if err := c.OCI.Upstreams[name].validate(); err != nil {
 			errs = append(errs, fmt.Errorf("oci.upstreams: %s: %w", name, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (c Config) checkAgeGate() error {
+	var errs []error
+	if c.AgeGate.Mode != Enforce && c.AgeGate.Mode != Observe {
+		errs = append(errs, fmt.Errorf("age_gate.mode %q must be enforce, or observe to report refusals and serve anyway", c.AgeGate.Mode))
+	}
+	if c.AgeGate.MinAge <= 0 {
+		errs = append(errs, errors.New("age_gate.min_age must be a time such as 7d"))
+	}
+	if path := c.AgeGate.ExceptionsFile; path != "" && !filepath.IsAbs(path) {
+		errs = append(errs, errors.New("age_gate.exceptions_file must be an absolute path"))
+	}
+	for _, name := range c.OCI.Trusted {
+		registry, _, ok := strings.Cut(name, "/")
+		if _, known := c.OCI.Upstreams[registry]; !ok || !known || !accessName.MatchString(name) {
+			errs = append(errs, fmt.Errorf("oci.trusted: %q must start with a name from oci.upstreams, and be a prefix that ends in a slash such as ghcr.io/autobutler-org/, or one full name", name))
 		}
 	}
 	return errors.Join(errs...)
@@ -322,6 +392,13 @@ func CheckAccess(name string) error {
 		return fmt.Errorf("access %q must be * for everything, a prefix that ends in a slash such as docker.io/library/, or one full name such as docker.io/library/alpine", name)
 	}
 	return nil
+}
+
+// Covers reports whether name is in a list of such entries.
+func Covers(list []string, name string) bool {
+	return slices.ContainsFunc(list, func(entry string) bool {
+		return entry == "*" || entry == name || strings.HasSuffix(entry, "/") && strings.HasPrefix(name, entry)
+	})
 }
 
 func (u Upstream) validate() error {

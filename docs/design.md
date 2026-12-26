@@ -103,7 +103,7 @@ encryption:
   recovery_recipient: age1pq1…       # optional; the private half stays offline
 
 age_gate:
-  mode: enforce                      # or: observe, which records and allows
+  mode: enforce                      # the default; or: observe, which records and allows
   min_age: 7d
   exceptions_file: /etc/larder/exceptions.yaml
 
@@ -172,7 +172,7 @@ decide(protocol, name, version or digest):
   allowed by an unexpired exception         -> allow, log its reason
   hosted here, or from a trusted prefix     -> allow
   released = trustworthy time for the protocol
-  released unknown                          -> refuse
+  released unknown                          -> refuse, or allow and log in observe mode
   now - released < min_age                  -> refuse, or allow and log in observe mode
   otherwise                                 -> allow
 ```
@@ -187,10 +187,12 @@ decide(protocol, name, version or digest):
 Details that are easy to get wrong:
 
 - **Every path is gated**, including files already in the cache, HEAD requests and digest pulls.
-- **OCI children inherit.** Child manifests and layers are served only through a manifest that passed the gate. Signatures and attestations follow the image they describe.
+- **OCI children inherit.** Child manifests and layers are served only through a manifest that passed the gate. Signatures and attestations follow the image they describe, if they hold nothing else: anyone can push an image that claims to describe an old one. What a denied manifest names is denied, unless an allowed one names it.
+- **Refused content is not stored.** Only its digest, the digests it names and the time are recorded, each row with an HMAC. A release removed upstream before it is old enough is therefore gone.
 - **OCI tag watch.** Hourly, Larder lists tags for image repositories used in the last 30 days and records new or moved ones. Their clock then starts at release instead of at first use. The first listing of a repository is a baseline and grants no age.
 - **Go index.** Larder keeps the entries younger than `min_age`. A version seen for the first time is refused until the index has been read past that moment, so a brand-new version cannot slip through. Until the first read completes, which takes minutes, Go requests return 503. Go toolchain downloads are modules too, so an urgent Go release needs an exception.
-- **Clock.** Age depends on the server's clock. `larder doctor` and a startup check compare it with an upstream's `Date` header.
+- **Clock.** Ages and expiries use the clock of Postgres, never a server's own, so all servers decide the same. A decision is never stored.
+- **Same rules everywhere.** Each server records a hash of its configuration and exceptions. `larder.replica.configs` counts the different ones, and `larder doctor --wait-config` returns when all servers use the files it reads.
 
 A refusal says what to do:
 

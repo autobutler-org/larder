@@ -3,8 +3,10 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"log"
 	"maps"
@@ -76,6 +78,33 @@ func (f *fakeUpstream) push(t *testing.T, repository string, img v1.Image) {
 	}
 }
 
+// pushIndex stores an index and what it lists under repository:tag.
+func pushIndex(t *testing.T, f *fakeUpstream, repository, tag string, index v1.ImageIndex) {
+	t.Helper()
+	direct := httptest.NewServer(f.backend)
+	defer direct.Close()
+	ref, err := name.ParseReference(strings.TrimPrefix(direct.URL, "http://") + "/" + repository + ":" + tag)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.WriteIndex(ref, index); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// putManifest stores an image manifest as it is and returns its digest.
+func putManifest(t *testing.T, f *fakeUpstream, repository, tag, manifest string) string {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPut, "/v2/"+repository+"/manifests/"+tag, strings.NewReader(manifest))
+	req.Header.Set("Content-Type", "application/vnd.oci.image.manifest.v1+json")
+	rec := httptest.NewRecorder()
+	f.backend.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("put %s: %d %s", tag, rec.Code, rec.Body)
+	}
+	return fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(manifest)))
+}
+
 // requests returns the recorded requests whose path contains part.
 func (f *fakeUpstream) requests(part string) []*http.Request {
 	f.mu.Lock()
@@ -124,6 +153,7 @@ func firstLayer(t *testing.T, img v1.Image) (digest string, content []byte) {
 type larder struct {
 	*httptest.Server
 	services
+	srv  *Server
 	tel  *telemetry.Telemetry
 	logs *syncBuffer
 }
@@ -156,16 +186,22 @@ func start(t *testing.T, upstreams map[string]config.Upstream) *larder {
 // set up from the environment as it is now.
 func (s services) start(t *testing.T, upstreams map[string]config.Upstream) *larder {
 	t.Helper()
+	return s.startWith(t, s.config(t, upstreams))
+}
+
+// startWith runs a server with exactly this configuration.
+func (s services) startWith(t *testing.T, cfg config.Config) *larder {
+	t.Helper()
 	l := &larder{services: s, logs: new(syncBuffer)}
 	tel, err := telemetry.New(t.Context(), "test", l.logs)
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv, err := New(t.Context(), s.config(t, upstreams), tel)
+	srv, err := New(t.Context(), cfg, tel)
 	if err != nil {
 		t.Fatal(err)
 	}
-	l.tel, l.Server = tel, httptest.NewServer(srv)
+	l.srv, l.tel, l.Server = srv, tel, httptest.NewServer(srv)
 	t.Cleanup(func() {
 		l.Close()
 		srv.Close()
