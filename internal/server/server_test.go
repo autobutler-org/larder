@@ -432,7 +432,7 @@ func TestCatalog(t *testing.T) {
 	img := randomImage(t)
 	up.push(t, "r", img)
 	digest, _ := firstLayer(t, img)
-	s, modules := newServices(t), newGo(t)
+	s, modules := newBackups(t), newGo(t)
 	s.golang = modules.config()
 	l := s.start(t, map[string]config.Upstream{"a.io": {URL: up.URL}})
 	l.pull(t, "a.io/r:latest")

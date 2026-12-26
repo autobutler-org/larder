@@ -50,6 +50,7 @@ pub:
 | `storage.bucket` | none, required | The bucket. It must exist, and larder must be its only user |
 | `storage.credentials_file` | none, required | Absolute path of a file with one line, `access_key:secret_key` |
 | `storage.max_cache_bytes` | `100GiB` | How much cached content to keep, in `MiB`, `GiB` or `TiB`. Hosted content does not count; see [below](#what-larder-removes) |
+| `backup` | none | A second bucket for [backups](#backups), with the keys of `storage`: `backup.endpoint`, `backup.region`, `backup.bucket` and `backup.credentials_file`. Without it there are none |
 | `encryption.root_key_files` | none, at least one | Absolute paths of files with one root key each. Every key opens what is stored, and the first one encrypts new data keys |
 | `encryption.recovery_recipient` | none | The public half of a key kept offline, which can open the data keys too. It starts with `age1pq1` |
 | `age_gate.mode` | `enforce` | `enforce` refuses what is too young. `observe` serves it, and logs and counts what it would refuse |
@@ -111,8 +112,8 @@ where the cache is. Every server needs the same limit, since any of them may cle
 A download may take 5 hours at most, so that no object is deleted while it is read.
 
 Once a day larder also lists the bucket and deletes objects under `o/` that no row names, once it has known of them for 48
-hours. It does not do so when the database is empty, nor for 8 days after it notices that the bucket was last used with
-another state of the database, such as after a restore, or in a new installation. To notice that, it keeps a random name in
+hours. It does not do so when the database is empty, nor after a [restore](recovery.md) until `larder cleanup allow`, nor for 8 days after it notices that the bucket was last used with
+another state of the database, or in a new installation. To notice that, it keeps a random name in
 the object `larder/turn`, the only one that is not encrypted. If the log repeats that the bucket was last used with another
 state of the database, two databases share the bucket: stop one of them.
 
@@ -192,8 +193,8 @@ The command never overwrites a file. **Keep a copy of the root key outside larde
 nothing in the bucket can be read again.
 
 A recovery key opens the same data keys by hand, as shown below. It cannot stand in for the root key: a server refuses to
-start with it, because larder signs what it stores with the root key. A command that moves everything to a new root key
-with the recovery key comes with [issue 14](https://github.com/autobutler-org/larder/issues/14). Create it with `age-keygen -pq` (age 1.3 or later) on a machine that is not a larder
+start with it, because larder signs what it stores with the root key. If the root key is lost, [recovery.md](recovery.md#when-the-root-key-is-lost) says how to move
+everything to a new one with the recovery key. Create it with `age-keygen -pq` (age 1.3 or later) on a machine that is not a larder
 server, keep the file offline, and set `encryption.recovery_recipient` to the public key it prints. The next start of a
 server encrypts the existing data keys to it as well.
 
@@ -211,6 +212,36 @@ To read an object without larder, save the `wrapped` column of its `data_keys` r
 age -d -i root.key -o data.key wrapped.age
 age -d -i data.key object.age
 ```
+
+[recovery.md](recovery.md#changing-the-root-key) says how to change the root key and the data key while servers run.
+
+## Backups
+
+Without the database nobody can tell which object is which, and without the bucket the hosted images are gone. Name a
+second bucket, best at another provider, and larder backs up both:
+
+```yaml
+backup:
+  endpoint: https://s3.example.net
+  bucket: example-larder-backup
+  credentials_file: /etc/larder/backup-s3
+```
+
+- Every hour one of the servers copies the new hosted objects, and then writes a snapshot of the database. A snapshot
+  names only objects that the backup bucket has. Cached content is not copied.
+- Snapshots are kept for 7 days, and an object for a day longer than the last snapshot that names it. Larder deletes old
+  ones only after a new one was written.
+- Snapshots are encrypted to the root key and to the recovery key.
+- Each database writes to a folder of its own. A restored one starts a new folder and leaves the old one alone, so
+  delete that by hand once you do not need it.
+- `larder backup` takes one at once, and `larder restore --list` lists them.
+- Watch `larder.job.last_success.age{job="backup"}`.
+
+The key needs the same permissions on this bucket as on the other one, and `larder doctor` checks them. Without
+`s3:DeleteObject` backups still work, and larder logs that it could not delete old ones. Set a lifecycle rule that aborts
+unfinished multipart uploads after a day. A backup takes 32 MiB of memory on the server that makes it.
+
+[recovery.md](recovery.md) has the procedure for restoring. Try it before you need it.
 
 ## Logins
 

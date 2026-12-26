@@ -23,6 +23,9 @@ const (
 	BackendBucket   = "bucket"
 )
 
+// JobBackup is the job that takes backups.
+const JobBackup = "backup"
+
 // Kinds of removed objects, for StorageRemoved.
 const (
 	RemovedCache   = "cache"
@@ -52,6 +55,7 @@ type instruments struct {
 	waitingFetches  metric.Int64UpDownCounter
 	fetchLimit      metric.Int64UpDownCounter
 	leasesLost      metric.Int64Counter
+	jobFailures     metric.Int64Counter
 	removed         metric.Int64Counter
 }
 
@@ -90,6 +94,7 @@ func newInstruments(m metric.Meter) (*instruments, error) {
 		waitingFetches:  active("larder.fetches.waiting", "{fetch}", "Fetches that wait for others from the same upstream to end."),
 		fetchLimit:      active("larder.fetches.limit", "{fetch}", "The most fetches from an upstream at once."),
 		leasesLost:      counter("larder.lease.lost", "{lease}", "Fetches whose lease ran out before they were done."),
+		jobFailures:     counter("larder.job.failures", "{failure}", "Runs of a background job that failed."),
 		removed:         counter("larder.storage.removed", "By", "Bytes that cleanup deleted from the bucket."),
 	}
 	if err := errors.Join(errs...); err != nil {
@@ -332,8 +337,14 @@ func (t *Telemetry) WatchJobs(ages func(context.Context) (map[string]float64, er
 
 // WatchJob is WatchJobs for one job. job is from a fixed list.
 func (t *Telemetry) WatchJob(job string, age func(context.Context) (float64, error)) error {
+	t.instruments.jobFailures.Add(context.Background(), 0, metric.WithAttributes(attribute.String("job", job)))
 	return t.WatchJobs(func(ctx context.Context) (map[string]float64, error) {
 		seconds, err := age(ctx)
 		return map[string]float64{job: seconds}, err
 	})
+}
+
+// JobFailed counts a run of a background job that failed.
+func (t *Telemetry) JobFailed(ctx context.Context, name string) {
+	t.instruments.jobFailures.Add(context.WithoutCancel(ctx), 1, metric.WithAttributes(attribute.String("job", name)))
 }

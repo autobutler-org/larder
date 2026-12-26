@@ -9,6 +9,8 @@
 // still holds. Get only sees ready objects, so a
 // server killed at any point leaves nothing that can be served, and a row that
 // names what it left. Cleanup removes that, and evicts cached objects (cleanup.go).
+// A change of the data key adds one for new objects, and Reencrypt moves the
+// hosted ones to it (rotate.go).
 //
 // The number of requests, uploads and downloads at once is limited (bucket.go),
 // and an upload holds one part in memory.
@@ -141,7 +143,7 @@ func Open(ctx context.Context, cfg config.Config, tel *telemetry.Telemetry) (_ *
 		return nil, err
 	}
 	requests := newLimiter(maxRequests)
-	client, err := newClient(cfg.Storage, requests, tel.StorageThrottled)
+	client, err := newClient("storage", cfg.Storage, requests, tel.StorageThrottled)
 	if err != nil {
 		return nil, err
 	}
@@ -558,14 +560,12 @@ type also func(ctx context.Context, q *db.Queries, signer *keys.DataKey) error
 // commit makes w ready and records it under key. If the digest has a ready
 // object already, that one is used and w is removed.
 func (s *Store) commit(ctx context.Context, w written, key Key, mediaType string, also also) error {
-	if key.Upstream == Hosted {
-		if err := s.checkReady(ctx, key.Digest); err != nil {
-			// A segment stays, so the client can try to finish again.
-			if w.state == "writing" {
-				s.discard(ctx, w.name, "")
-			}
-			return err
+	if err := s.checkReady(ctx, key.Digest); err != nil {
+		// A segment stays, so the client can try to finish again.
+		if w.state == "writing" {
+			s.discard(ctx, w.name, "")
 		}
+		return err
 	}
 	var kept string
 	forged := false

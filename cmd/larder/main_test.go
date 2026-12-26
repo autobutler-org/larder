@@ -55,6 +55,8 @@ func TestDispatch(t *testing.T) {
 		{"key generate where it cannot write", []string{"key", "generate", "--out", good + "/x"}, 1, "", "create the key file"},
 		{"migrate help", []string{"migrate", "--help"}, 0, "database.url_file", ""},
 		{"migrate without a database", []string{"migrate", "--config", good}, 1, "", "read database.url_file"},
+		{"restore help", []string{"restore", "--help"}, 0, "--recovery-key FILE", ""},
+		{"rotate help", []string{"key", "rotate-root", "--help"}, 0, "larder key generate", ""},
 		{"token create help", []string{"token", "create", "--help"}, 0, "--read NAMES", ""},
 		{"token without a name", []string{"token", "create", "--read", "*"}, 2, "", "--name is required"},
 		{"token without access", []string{"token", "create", "--name", "x"}, 2, "", "set --read or --push"},
