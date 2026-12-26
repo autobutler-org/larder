@@ -143,7 +143,7 @@ func Restore(ctx context.Context, cfg config.Config, pool *pgxpool.Pool, root *k
 			return err
 		}
 		q := db.New(tx)
-		if err := q.HoldCleanup(ctx, "restored"); err != nil {
+		if err := q.HoldCleanup(ctx); err != nil {
 			return fmt.Errorf("hold the cleanup: %w", err)
 		}
 		hosted, err := q.HostedObjects(ctx)

@@ -20,9 +20,9 @@ type BackupSet struct {
 	CreatedAt time.Time
 }
 
-type CleanupHold struct {
-	Reason string
-	Since  time.Time
+type BucketTurn struct {
+	Name      string
+	CreatedAt time.Time
 }
 
 type Content struct {
@@ -35,6 +35,8 @@ type Content struct {
 	MediaType  string
 	CreatedAt  time.Time
 	Mac        []byte
+	UsedAt     time.Time
+	Needs      []string
 }
 
 type DataKey struct {
@@ -101,12 +103,12 @@ type HostedTag struct {
 }
 
 type Job struct {
-	Name          string
-	Fence         int64
-	Until         pgtype.Timestamptz
-	DueAt         time.Time
-	LastSuccessAt pgtype.Timestamptz
-	CreatedAt     time.Time
+	Name        string
+	Until       time.Time
+	SucceededAt time.Time
+	HoldUntil   time.Time
+	Fence       int64
+	DueAt       time.Time
 }
 
 type Manifest struct {
@@ -133,12 +135,19 @@ type Object struct {
 	Mac          []byte
 	UploadID     pgtype.Text
 	UploadSeenAt pgtype.Timestamptz
-	ReplacedAt   pgtype.Timestamptz
+	Hosted       bool
 }
 
 type Pause struct {
 	Upstream string
 	Until    time.Time
+}
+
+type RemovedObject struct {
+	Name        string
+	Size        int64
+	Hosted      bool
+	DeleteAfter time.Time
 }
 
 type Repository struct {
@@ -201,6 +210,13 @@ type TokenKey struct {
 	Mac               []byte
 	RecoveryRecipient string
 	CreatedAt         time.Time
+}
+
+type UnknownObject struct {
+	Name      string
+	Size      int64
+	NoticedAt time.Time
+	SeenAt    time.Time
 }
 
 type Upload struct {

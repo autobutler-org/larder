@@ -162,18 +162,6 @@ func (q *Queries) OldHostedObject(ctx context.Context, after string) (OldHostedO
 	return i, err
 }
 
-const replaceObject = `-- name: ReplaceObject :execrows
-UPDATE objects SET state = 'replaced', replaced_at = now() WHERE name = $1 AND state = 'ready'
-`
-
-func (q *Queries) ReplaceObject(ctx context.Context, name string) (int64, error) {
-	result, err := q.db.Exec(ctx, replaceObject, name)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
-}
-
 const signHostedTag = `-- name: SignHostedTag :exec
 UPDATE hosted_tags SET mac = $3 WHERE repository = $1 AND tag = $2
 `

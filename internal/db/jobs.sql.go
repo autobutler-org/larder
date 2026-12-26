@@ -10,7 +10,7 @@ import (
 )
 
 const allowCleanup = `-- name: AllowCleanup :execrows
-DELETE FROM cleanup_holds
+UPDATE jobs SET hold_until = now() WHERE name = 'sweep' AND hold_until > now()
 `
 
 func (q *Queries) AllowCleanup(ctx context.Context) (int64, error) {
@@ -21,68 +21,62 @@ func (q *Queries) AllowCleanup(ctx context.Context) (int64, error) {
 	return result.RowsAffected(), nil
 }
 
-const claimJob = `-- name: ClaimJob :one
+const backupAge = `-- name: BackupAge :one
+SELECT extract(epoch FROM clock_timestamp() - succeeded_at)::float8 AS seconds FROM jobs WHERE name = 'backup'
+`
+
+// Counts from the first time a server knew of the job until it succeeds.
+func (q *Queries) BackupAge(ctx context.Context) (float64, error) {
+	row := q.db.QueryRow(ctx, backupAge)
+	var seconds float64
+	err := row.Scan(&seconds)
+	return seconds, err
+}
+
+const claimBackup = `-- name: ClaimBackup :one
 UPDATE jobs SET fence = fence + 1, until = clock_timestamp() + make_interval(secs => $1::float8)
-WHERE name = $2 AND (until IS NULL OR until <= clock_timestamp()) AND ($3::boolean OR due_at <= clock_timestamp())
+WHERE name = 'backup' AND until <= clock_timestamp() AND ($2::boolean OR due_at <= clock_timestamp())
 RETURNING fence
 `
 
-type ClaimJobParams struct {
+type ClaimBackupParams struct {
 	Seconds float64
-	Name    string
 	Force   bool
 }
 
 // Returns no row while another claim runs, or before the job is due unless it
 // is forced. Every time in this file is the database's.
-func (q *Queries) ClaimJob(ctx context.Context, arg ClaimJobParams) (int64, error) {
-	row := q.db.QueryRow(ctx, claimJob, arg.Seconds, arg.Name, arg.Force)
+func (q *Queries) ClaimBackup(ctx context.Context, arg ClaimBackupParams) (int64, error) {
+	row := q.db.QueryRow(ctx, claimBackup, arg.Seconds, arg.Force)
 	var fence int64
 	err := row.Scan(&fence)
 	return fence, err
 }
 
-const cleanupHeld = `-- name: CleanupHeld :one
-SELECT EXISTS (SELECT 1 FROM cleanup_holds)
+const createBackupJob = `-- name: CreateBackupJob :exec
+INSERT INTO jobs (name) VALUES ('backup') ON CONFLICT DO NOTHING
 `
 
-func (q *Queries) CleanupHeld(ctx context.Context) (bool, error) {
-	row := q.db.QueryRow(ctx, cleanupHeld)
-	var exists bool
-	err := row.Scan(&exists)
-	return exists, err
-}
-
-const createJob = `-- name: CreateJob :exec
-INSERT INTO jobs (name) VALUES ($1) ON CONFLICT DO NOTHING
-`
-
-func (q *Queries) CreateJob(ctx context.Context, name string) error {
-	_, err := q.db.Exec(ctx, createJob, name)
+func (q *Queries) CreateBackupJob(ctx context.Context) error {
+	_, err := q.db.Exec(ctx, createBackupJob)
 	return err
 }
 
-const endJob = `-- name: EndJob :execrows
-UPDATE jobs SET until = NULL, due_at = clock_timestamp() + make_interval(secs => $3::float8),
-    last_success_at = CASE WHEN $4::boolean THEN clock_timestamp() ELSE last_success_at END
-WHERE name = $1 AND fence = $2 AND until > clock_timestamp()
+const endBackup = `-- name: EndBackup :execrows
+UPDATE jobs SET until = clock_timestamp(), due_at = clock_timestamp() + make_interval(secs => $2::float8),
+    succeeded_at = CASE WHEN $3::boolean THEN clock_timestamp() ELSE succeeded_at END
+WHERE name = 'backup' AND fence = $1 AND until > clock_timestamp()
 `
 
-type EndJobParams struct {
-	Name      string
+type EndBackupParams struct {
 	Fence     int64
 	Seconds   float64
 	Succeeded bool
 }
 
 // Gives the job up until it is due again.
-func (q *Queries) EndJob(ctx context.Context, arg EndJobParams) (int64, error) {
-	result, err := q.db.Exec(ctx, endJob,
-		arg.Name,
-		arg.Fence,
-		arg.Seconds,
-		arg.Succeeded,
-	)
+func (q *Queries) EndBackup(ctx context.Context, arg EndBackupParams) (int64, error) {
+	result, err := q.db.Exec(ctx, endBackup, arg.Fence, arg.Seconds, arg.Succeeded)
 	if err != nil {
 		return 0, err
 	}
@@ -90,39 +84,27 @@ func (q *Queries) EndJob(ctx context.Context, arg EndJobParams) (int64, error) {
 }
 
 const holdCleanup = `-- name: HoldCleanup :exec
-INSERT INTO cleanup_holds (reason) VALUES ($1) ON CONFLICT DO NOTHING
+UPDATE jobs SET hold_until = 'infinity' WHERE name = 'sweep'
 `
 
-func (q *Queries) HoldCleanup(ctx context.Context, reason string) error {
-	_, err := q.db.Exec(ctx, holdCleanup, reason)
+// Keeps unknown objects until someone allows larder to delete them.
+func (q *Queries) HoldCleanup(ctx context.Context) error {
+	_, err := q.db.Exec(ctx, holdCleanup)
 	return err
 }
 
-const jobAge = `-- name: JobAge :one
-SELECT extract(epoch FROM clock_timestamp() - coalesce(last_success_at, created_at))::float8 AS seconds FROM jobs WHERE name = $1
+const renewBackup = `-- name: RenewBackup :execrows
+UPDATE jobs SET until = clock_timestamp() + make_interval(secs => $2::float8)
+WHERE name = 'backup' AND fence = $1 AND until > clock_timestamp()
 `
 
-// Counts from the first time a server knew of the job until it succeeds.
-func (q *Queries) JobAge(ctx context.Context, name string) (float64, error) {
-	row := q.db.QueryRow(ctx, jobAge, name)
-	var seconds float64
-	err := row.Scan(&seconds)
-	return seconds, err
-}
-
-const renewJob = `-- name: RenewJob :execrows
-UPDATE jobs SET until = clock_timestamp() + make_interval(secs => $3::float8)
-WHERE name = $1 AND fence = $2 AND until > clock_timestamp()
-`
-
-type RenewJobParams struct {
-	Name    string
+type RenewBackupParams struct {
 	Fence   int64
 	Seconds float64
 }
 
-func (q *Queries) RenewJob(ctx context.Context, arg RenewJobParams) (int64, error) {
-	result, err := q.db.Exec(ctx, renewJob, arg.Name, arg.Fence, arg.Seconds)
+func (q *Queries) RenewBackup(ctx context.Context, arg RenewBackupParams) (int64, error) {
+	result, err := q.db.Exec(ctx, renewBackup, arg.Fence, arg.Seconds)
 	if err != nil {
 		return 0, err
 	}

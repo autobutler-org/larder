@@ -21,7 +21,7 @@ import (
 // A snapshot is an age file. Inside are lines of JSON and the tables as COPY
 // writes them:
 //
-//	{"format":1,"schema":10,"taken":"…"}
+//	{"format":1,"schema":11,"taken":"…"}
 //	{"table":"data_keys","columns":["id",…]}
 //	<length><bytes> … <length 0>
 //	… more tables …
@@ -49,7 +49,7 @@ func tables() []table {
 		{"data_keys", ""},
 		{"token_keys", ""},
 		{"tokens", ""},
-		// The other states are writes in progress, and replaced objects.
+		// The other states are writes in progress.
 		{"objects", "state = 'ready'"},
 		{"contents", ""},
 		{"manifests", ""},
@@ -61,6 +61,7 @@ func tables() []table {
 		{"sightings", ""},
 		{"repositories", ""},
 		{"watched_tags", ""},
+		{"removed_objects", ""},
 	}
 }
 
@@ -78,7 +79,8 @@ func leftOut() map[string]string {
 		"jobs":              "claims of servers that ran then",
 		"backup_sets":       "a restored database begins a set of its own",
 		"backup_drops":      "it is about the set that is left out",
-		"cleanup_holds":     "a restore sets its own",
+		"unknown_objects":   "the bucket is listed again",
+		"bucket_turns":      "without them larder notices that the database is older than the bucket",
 	}
 }
 

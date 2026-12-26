@@ -26,7 +26,6 @@ import (
 	"github.com/autobutler-org/larder/internal/db"
 	"github.com/autobutler-org/larder/internal/keys"
 	"github.com/autobutler-org/larder/internal/store"
-	"github.com/autobutler-org/larder/internal/telemetry"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/minio/minio-go/v7"
@@ -140,7 +139,7 @@ func New(cfg config.Config, pool *pgxpool.Pool, root *keys.Root) (*Backup, error
 func (b *Backup) Prepare(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, opTimeout)
 	defer cancel()
-	if err := db.New(b.pool).CreateJob(ctx, telemetry.JobBackup); err != nil {
+	if err := db.New(b.pool).CreateBackupJob(ctx); err != nil {
 		return fmt.Errorf("prepare the backup job: %w", err)
 	}
 	return nil
@@ -177,7 +176,7 @@ func (b *Backup) Run(ctx context.Context, force bool) (Result, error) {
 	q := db.New(b.pool)
 	claiming, cancel := context.WithTimeout(ctx, opTimeout)
 	defer cancel()
-	fence, err := q.ClaimJob(claiming, db.ClaimJobParams{Name: telemetry.JobBackup, Force: force, Seconds: leaseTime.Seconds()})
+	fence, err := q.ClaimBackup(claiming, db.ClaimBackupParams{Force: force, Seconds: leaseTime.Seconds()})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Result{}, ErrNotDue
 	}
@@ -197,7 +196,7 @@ func (b *Backup) Run(ctx context.Context, force bool) (Result, error) {
 	}
 	ending, cancel := context.WithTimeout(context.WithoutCancel(ctx), opTimeout)
 	defer cancel()
-	n, ended := q.EndJob(ending, db.EndJobParams{Name: telemetry.JobBackup, Fence: fence, Seconds: wait.Seconds(), Succeeded: err == nil})
+	n, ended := q.EndBackup(ending, db.EndBackupParams{Fence: fence, Seconds: wait.Seconds(), Succeeded: err == nil})
 	if err != nil {
 		return Result{}, err
 	}
@@ -224,7 +223,7 @@ func (b *Backup) hold(ctx context.Context, fence int64, version int) (Result, er
 				return
 			case <-ticker.C:
 				limited, done := context.WithTimeout(working, opTimeout)
-				n, err := db.New(b.pool).RenewJob(limited, db.RenewJobParams{Name: telemetry.JobBackup, Fence: fence, Seconds: leaseTime.Seconds()})
+				n, err := db.New(b.pool).RenewBackup(limited, db.RenewBackupParams{Fence: fence, Seconds: leaseTime.Seconds()})
 				done()
 				// Any error may pass before the claim ends.
 				if err == nil && n == 0 {

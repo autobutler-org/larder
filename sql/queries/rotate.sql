@@ -13,9 +13,6 @@ ORDER BY objects.name LIMIT 1;
 SELECT count(*) FROM objects
 WHERE state IN ('writing', 'segment') AND data_key < (SELECT max(id) FROM data_keys) AND coalesce(upload_seen_at, created_at) > now() - interval '1 hour';
 
--- name: ReplaceObject :execrows
-UPDATE objects SET state = 'replaced', replaced_at = now() WHERE name = $1 AND state = 'ready';
-
 -- name: ObjectContents :many
 -- Locked against a delete, and not against a manifest that names them.
 SELECT upstream, repository, kind, digest, media_type, mac FROM contents WHERE object = $1

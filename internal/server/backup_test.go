@@ -163,14 +163,13 @@ func TestRestoreIntoNothing(t *testing.T) {
 				t.Errorf("a second restore gave %v, want it refused", err)
 			}
 			q := db.New(to.pool(t))
-			if held, err := q.CleanupHeld(t.Context()); err != nil || !held {
-				t.Errorf("unknown objects may be deleted after a restore: %v, %v", held, err)
+			const held = "SELECT count(*) FROM jobs WHERE name = 'sweep' AND hold_until > now() + interval '1 year'"
+			// Noticing that the bucket has another past must not shorten it.
+			if err := q.HoldUnknown(t.Context()); err != nil || to.number(t, held) != 1 {
+				t.Errorf("unknown objects may be deleted after a restore: %v", err)
 			}
-			if n, err := q.AllowCleanup(t.Context()); err != nil || n != 1 {
+			if n, err := q.AllowCleanup(t.Context()); err != nil || n != 1 || to.number(t, held) != 0 {
 				t.Errorf("allow the cleanup: %d, %v", n, err)
-			}
-			if held, err := q.CleanupHeld(t.Context()); err != nil || held {
-				t.Errorf("it is still not allowed: %v, %v", held, err)
 			}
 			serving := to
 			serving.backups = nil
@@ -486,7 +485,7 @@ func TestOneServerTakesTheBackup(t *testing.T) {
 		}
 		return n
 	}
-	for deadline := time.Now().Add(20 * time.Second); shared.number(t, "SELECT count(*) FROM jobs WHERE last_success_at IS NOT NULL") == 0; time.Sleep(50 * time.Millisecond) {
+	for deadline := time.Now().Add(20 * time.Second); shared.number(t, "SELECT count(*) FROM jobs WHERE name = 'backup' AND due_at > now()") == 0; time.Sleep(50 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatal("no server took a backup")
 		}
@@ -496,18 +495,18 @@ func TestOneServerTakesTheBackup(t *testing.T) {
 		t.Errorf("%v with %d snapshots, want one until the next is due", err, snapshots())
 	}
 	// A server that has the job and is alive.
-	shared.exec(t, "UPDATE jobs SET due_at = now(), until = now() + interval '1 minute'")
+	shared.exec(t, "UPDATE jobs SET due_at = now(), until = now() + interval '1 minute' WHERE name = 'backup'")
 	if _, err := b.Run(t.Context(), true); !errors.Is(err, backup.ErrNotDue) {
 		t.Errorf("while another server has the job: %v, want ErrNotDue", err)
 	}
 	// One that died.
-	shared.exec(t, "UPDATE jobs SET until = now()")
+	shared.exec(t, "UPDATE jobs SET until = now() WHERE name = 'backup'")
 	if _, err := b.Run(t.Context(), false); err != nil || snapshots() != 2 {
 		t.Errorf("after the other server died: %v, %d snapshots", err, snapshots())
 	}
 
 	// The age rises while backups fail.
-	shared.exec(t, "UPDATE jobs SET due_at = now(), last_success_at = now() - interval '3 hours'")
+	shared.exec(t, "UPDATE jobs SET due_at = now(), succeeded_at = now() - interval '3 hours' WHERE name = 'backup'")
 	broken := shared
 	bucket := shared.backups.Through(t, func(w http.ResponseWriter, _ *http.Request) bool { testenv.Denies(w); return true })
 	broken.backups = &bucket
@@ -665,13 +664,21 @@ func TestRotateDataKey(t *testing.T) {
 	two.expect(t, 200, "GET", "/v2/ours/before/blobs/"+big)
 
 	// The old objects go once nobody can need them.
-	replaced := shared.names(t, "replaced")
-	if n, err := worker.srv.store.AbortAbandoned(t.Context()); err != nil || n != 0 || len(replaced) == 0 {
-		t.Errorf("deleted %d of %d replaced objects at once, %v", n, len(replaced), err)
+	inBucket := func() (n int) {
+		for _, name := range shared.bucket.Objects(t) {
+			if strings.HasPrefix(name, "o/") {
+				n++
+			}
+		}
+		return n
 	}
-	shared.exec(t, "UPDATE objects SET replaced_at = replaced_at - interval '9 days' WHERE state = 'replaced'")
-	if n, err := worker.srv.store.AbortAbandoned(t.Context()); err != nil || n != len(replaced) {
-		t.Errorf("deleted %d of %d replaced objects, %v", n, len(replaced), err)
+	replaced, all := shared.number(t, "SELECT count(*) FROM removed_objects WHERE hosted AND delete_after > now() + interval '7 days'"), inBucket()
+	if err := worker.srv.store.Cleanup(t.Context()); err != nil || replaced == 0 || inBucket() != all {
+		t.Errorf("%d of %d objects are left, with %d replaced: %v", inBucket(), all, replaced, err)
+	}
+	shared.exec(t, "UPDATE removed_objects SET delete_after = now()")
+	if err := worker.srv.store.Cleanup(t.Context()); err != nil || inBucket() != all-replaced {
+		t.Errorf("%d of %d objects are left, with %d replaced: %v", inBucket(), all, replaced, err)
 	}
 	two.pullAll(t, images)
 }

@@ -29,8 +29,8 @@ import (
 	"github.com/autobutler-org/larder/internal/telemetry"
 )
 
-// abortInterval is how often a server looks for uploads others left unfinished.
-const abortInterval = 10 * time.Minute
+// jobInterval is how often a server looks whether a background job is due.
+const jobInterval = 15 * time.Second
 
 // backupInterval is how often a server looks whether a backup is due.
 const backupInterval = time.Minute
@@ -133,10 +133,12 @@ func New(ctx context.Context, cfg config.Config, tel *telemetry.Telemetry) (*Ser
 	running, stop := context.WithCancel(context.WithoutCancel(ctx))
 	s.stop = stop
 	s.done.Go(func() { s.keepAnnouncing(running) })
+	for _, job := range s.jobs() {
+		s.done.Go(func() { s.keepRunning(running, job) })
+	}
 	if s.index != nil {
 		s.done.Go(func() { s.index.Run(running) })
 	}
-	s.done.Go(func() { s.keepAborting(running) })
 	if backups != nil {
 		s.done.Go(func() { s.keepBackingUp(running, backups) })
 	}
@@ -152,9 +154,7 @@ func watchBackups(ctx context.Context, cfg config.Config, st *store.Store, tel *
 	if err := b.Prepare(ctx); err != nil {
 		return nil, err
 	}
-	return b, tel.WatchJob(telemetry.JobBackup, func(ctx context.Context) (float64, error) {
-		return db.New(st.Database()).JobAge(ctx, telemetry.JobBackup)
-	})
+	return b, tel.WatchJob(telemetry.JobBackup, db.New(st.Database()).BackupAge)
 }
 
 // loadRules reads the exceptions file and returns the age gate's rules, and
@@ -241,18 +241,22 @@ func (s *Server) keepBackingUp(ctx context.Context, b *backup.Backup) {
 	}
 }
 
-// keepAborting removes the uploads other servers left unfinished, and objects
-// that were replaced long ago.
-func (s *Server) keepAborting(ctx context.Context) {
-	ticker := time.NewTicker(abortInterval)
+// jobs are the background work the servers share.
+func (s *Server) jobs() []store.Job {
+	return []store.Job{
+		{Name: "cleanup", Every: time.Minute, Limit: 5 * time.Minute, Do: s.store.Cleanup},
+		{Name: "sweep", Every: 24 * time.Hour, Limit: time.Hour, Do: func(ctx context.Context) error { return s.store.Sweep(ctx, registry.BlobsOf) }},
+	}
+}
+
+// keepRunning does job whenever it is due and no other server does it.
+func (s *Server) keepRunning(ctx context.Context, job store.Job) {
+	ticker := time.NewTicker(jobInterval)
 	defer ticker.Stop()
 	for {
-		n, err := s.store.AbortAbandoned(ctx)
-		if n > 0 {
-			s.tel.Logger().InfoContext(ctx, "removed unfinished uploads and replaced objects", "objects", n)
-		}
-		if err != nil && ctx.Err() == nil {
-			s.tel.Logger().WarnContext(ctx, "larder tries again later", "err", err)
+		if err := s.store.Run(ctx, job); err != nil && ctx.Err() == nil {
+			s.tel.JobFailed(ctx, job.Name)
+			s.tel.Logger().WarnContext(ctx, "a background job failed, and larder tries again later", "job", job.Name, "err", err)
 		}
 		select {
 		case <-ctx.Done():

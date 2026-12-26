@@ -1,32 +1,30 @@
--- name: CreateJob :exec
-INSERT INTO jobs (name) VALUES ($1) ON CONFLICT DO NOTHING;
+-- name: CreateBackupJob :exec
+INSERT INTO jobs (name) VALUES ('backup') ON CONFLICT DO NOTHING;
 
--- name: ClaimJob :one
+-- name: ClaimBackup :one
 -- Returns no row while another claim runs, or before the job is due unless it
 -- is forced. Every time in this file is the database's.
 UPDATE jobs SET fence = fence + 1, until = clock_timestamp() + make_interval(secs => sqlc.arg(seconds)::float8)
-WHERE name = sqlc.arg(name) AND (until IS NULL OR until <= clock_timestamp()) AND (sqlc.arg(force)::boolean OR due_at <= clock_timestamp())
+WHERE name = 'backup' AND until <= clock_timestamp() AND (sqlc.arg(force)::boolean OR due_at <= clock_timestamp())
 RETURNING fence;
 
--- name: RenewJob :execrows
+-- name: RenewBackup :execrows
 UPDATE jobs SET until = clock_timestamp() + make_interval(secs => sqlc.arg(seconds)::float8)
-WHERE name = $1 AND fence = $2 AND until > clock_timestamp();
+WHERE name = 'backup' AND fence = $1 AND until > clock_timestamp();
 
--- name: EndJob :execrows
+-- name: EndBackup :execrows
 -- Gives the job up until it is due again.
-UPDATE jobs SET until = NULL, due_at = clock_timestamp() + make_interval(secs => sqlc.arg(seconds)::float8),
-    last_success_at = CASE WHEN sqlc.arg(succeeded)::boolean THEN clock_timestamp() ELSE last_success_at END
-WHERE name = $1 AND fence = $2 AND until > clock_timestamp();
+UPDATE jobs SET until = clock_timestamp(), due_at = clock_timestamp() + make_interval(secs => sqlc.arg(seconds)::float8),
+    succeeded_at = CASE WHEN sqlc.arg(succeeded)::boolean THEN clock_timestamp() ELSE succeeded_at END
+WHERE name = 'backup' AND fence = $1 AND until > clock_timestamp();
 
--- name: JobAge :one
+-- name: BackupAge :one
 -- Counts from the first time a server knew of the job until it succeeds.
-SELECT extract(epoch FROM clock_timestamp() - coalesce(last_success_at, created_at))::float8 AS seconds FROM jobs WHERE name = $1;
+SELECT extract(epoch FROM clock_timestamp() - succeeded_at)::float8 AS seconds FROM jobs WHERE name = 'backup';
 
 -- name: HoldCleanup :exec
-INSERT INTO cleanup_holds (reason) VALUES ($1) ON CONFLICT DO NOTHING;
-
--- name: CleanupHeld :one
-SELECT EXISTS (SELECT 1 FROM cleanup_holds);
+-- Keeps unknown objects until someone allows larder to delete them.
+UPDATE jobs SET hold_until = 'infinity' WHERE name = 'sweep';
 
 -- name: AllowCleanup :execrows
-DELETE FROM cleanup_holds;
+UPDATE jobs SET hold_until = now() WHERE name = 'sweep' AND hold_until > now();

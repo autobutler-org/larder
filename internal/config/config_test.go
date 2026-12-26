@@ -28,6 +28,9 @@ func TestParse(t *testing.T) {
 	if cfg.Storage.Region != "us-east-1" {
 		t.Errorf("region defaults to %q, want us-east-1", cfg.Storage.Region)
 	}
+	if cfg.Storage.MaxCacheBytes != 100<<30 {
+		t.Errorf("max_cache_bytes defaults to %d, want 100 GiB", cfg.Storage.MaxCacheBytes)
+	}
 	if cfg.OCI.FreshFor != Duration(5*time.Minute) {
 		t.Errorf("fresh_for defaults to %s, want 5m", time.Duration(cfg.OCI.FreshFor))
 	}
@@ -47,6 +50,15 @@ func TestBackup(t *testing.T) {
 	cfg, err = Parse([]byte(minimal + "backup: {endpoint: https://s3.example.net, bucket: backups, credentials_file: /etc/larder/backup}\n"))
 	if err != nil || cfg.Backup.Bucket != "backups" || cfg.Backup.Region != "us-east-1" {
 		t.Errorf("got %+v, %v", cfg.Backup, err)
+	}
+}
+
+func TestBytes(t *testing.T) {
+	for text, want := range map[string]Bytes{"1MiB": 1 << 20, "500GiB": 500 << 30, "999999TiB": 999999 << 40} {
+		var got Bytes
+		if err := got.UnmarshalText([]byte(text)); err != nil || got != want {
+			t.Errorf("%s is %d, %v; want %d", text, got, err, want)
+		}
 	}
 }
 
@@ -78,6 +90,9 @@ func TestParseRejects(t *testing.T) {
 		{"database url in the file", "database: {url: 'postgres://u:hunter2@h/d'}\n", `unknown key "url"`},
 		{"no endpoint", "storage: {bucket: b}\n", "storage.endpoint"},
 		{"endpoint with credentials", "storage: {endpoint: 'https://u:hunter2@h'}\n", "storage.endpoint must not contain credentials"},
+		{"cache limit without a unit", "storage: {max_cache_bytes: 500}\n", "such as 500GiB"},
+		{"no cache", "storage: {max_cache_bytes: 0GiB}\n", "such as 500GiB"},
+		{"huge cache limit", "storage: {max_cache_bytes: 9999999TiB}\n", "such as 500GiB"},
 		{"no bucket", "storage: {endpoint: https://h}\n", "storage.bucket is required"},
 		{"empty backup section", minimal + "backup: {}\n", "backup.bucket is required"},
 		{"no backup credentials", minimal + "backup: {endpoint: https://h, bucket: b}\n", "backup.credentials_file is required"},

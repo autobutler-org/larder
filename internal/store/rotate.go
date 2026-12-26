@@ -109,8 +109,8 @@ type Reencrypted struct {
 
 // Reencrypt writes every hosted object that has an older data key again, to
 // the newest one. It can be stopped at any time and started again, and servers
-// serve and store everything meanwhile. The old objects are removed after 8
-// days, by AbortAbandoned.
+// serve and store everything meanwhile. Cleanup deletes the old objects after
+// 8 days.
 func (s *Store) Reencrypt(ctx context.Context) (done Reencrypted, err error) {
 	for again := true; again; {
 		again, done.Failed = false, 0
@@ -162,7 +162,7 @@ func (s *Store) reencrypt(ctx context.Context, old db.OldHostedObjectRow) error 
 	defer s.uploads.release()
 	content, err := s.open(ctx, old.Name, old.Size, old.HeaderSha256, was, true)
 	if errors.Is(err, errGone) {
-		return s.gone(ctx, old.Name)
+		return s.gone(ctx, old.Name, old.Digest)
 	}
 	if err != nil {
 		return err
@@ -180,12 +180,7 @@ func (s *Store) reencrypt(ctx context.Context, old db.OldHostedObjectRow) error 
 		return err
 	}
 	ctx = context.WithoutCancel(ctx)
-	err = s.query(ctx, "reencrypt", func(ctx context.Context, _ *db.Queries) error {
-		// Read committed, so what follows the lock sees what its last holder did.
-		return pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
-			return s.replace(ctx, db.New(tx), old, was, w)
-		})
-	})
+	err = s.tx(ctx, "reencrypt", func(ctx context.Context, q *db.Queries) error { return s.replace(ctx, q, old, was, w) })
 	if isAnswer(err) {
 		// Undone, so the new object belongs to nothing.
 		s.discard(ctx, w.name, "")
@@ -200,17 +195,7 @@ func (s *Store) reencrypt(ctx context.Context, old db.OldHostedObjectRow) error 
 // it. It returns pgx.ErrNoRows when old is not ready any more.
 func (s *Store) replace(ctx context.Context, q *db.Queries, old db.OldHostedObjectRow, was *keys.DataKey, w written) error {
 	// Everything that records content of this digest takes the same lock.
-	if err := q.LockDigest(ctx, old.Digest); err != nil {
-		return err
-	}
-	n, err := q.ReplaceObject(ctx, old.Name)
-	if err == nil && n == 0 {
-		err = pgx.ErrNoRows
-	}
-	if err != nil {
-		return err
-	}
-	if err := q.FinishObject(ctx, db.FinishObjectParams{Name: w.name, Digest: w.digest, State: w.state, Size: w.size, HeaderSha256: w.header, Mac: w.mac()}); err != nil {
+	if err := hold(ctx, q, old.Name, old.Digest); err != nil {
 		return err
 	}
 	contents, err := q.ObjectContents(ctx, old.Name)
@@ -250,5 +235,16 @@ func (s *Store) replace(ctx context.Context, q *db.Queries, old db.OldHostedObje
 			}
 		}
 	}
-	return nil
+	// Only one object of a digest can be ready, so the old one goes first.
+	n, err := q.RemoveObject(ctx, db.RemoveObjectParams{Name: old.Name})
+	if err == nil && n == 0 {
+		err = pgx.ErrNoRows
+	}
+	if err != nil {
+		return err
+	}
+	if err := q.MarkHosted(ctx, w.name); err != nil {
+		return err
+	}
+	return q.FinishObject(ctx, db.FinishObjectParams{Name: w.name, Digest: w.digest, State: w.state, Size: w.size, HeaderSha256: w.header, Mac: w.mac()})
 }

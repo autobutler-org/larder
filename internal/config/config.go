@@ -98,6 +98,32 @@ type Storage struct {
 	Bucket   string `yaml:"bucket"`
 	// CredentialsFile holds one line, access_key:secret_key.
 	CredentialsFile string `yaml:"credentials_file"`
+	// MaxCacheBytes is how much cached content to keep. Hosted content does not
+	// count.
+	MaxCacheBytes Bytes `yaml:"max_cache_bytes"`
+}
+
+// Bytes is a size that is written with a unit, such as 500GiB.
+type Bytes int64
+
+// DefaultMaxCacheBytes is the limit of a configuration that sets none.
+const DefaultMaxCacheBytes = Bytes(100 << 30)
+
+var (
+	sizePattern = regexp.MustCompile(`^([1-9][0-9]{0,5})(MiB|GiB|TiB)$`)
+	sizeUnits   = map[string]int64{"MiB": 1 << 20, "GiB": 1 << 30, "TiB": 1 << 40}
+)
+
+// UnmarshalText reads a whole number and a unit.
+func (b *Bytes) UnmarshalText(text []byte) error {
+	match := sizePattern.FindSubmatch(text)
+	if match == nil {
+		return fmt.Errorf("%q must be a size such as 500GiB, in MiB, GiB or TiB", text)
+	}
+	// Six digits of the largest unit fit.
+	n, _ := strconv.ParseInt(string(match[1]), 10, 64)
+	*b = Bytes(n * sizeUnits[string(match[2])])
+	return nil
 }
 
 // Encryption configures the key everything stored is protected by.
@@ -311,7 +337,7 @@ var (
 // Parse reads and validates a configuration file's contents. The error lists
 // every problem found.
 func Parse(raw []byte) (Config, error) {
-	cfg := Config{Listen: "127.0.0.1:8080", Storage: Storage{Region: defaultRegion}, AgeGate: AgeGate{Mode: Enforce, MinAge: Duration(7 * 24 * time.Hour)}, OCI: OCI{FreshFor: Duration(5 * time.Minute)}, NPM: Packages{FreshFor: Duration(5 * time.Minute)}, Pub: Packages{FreshFor: Duration(5 * time.Minute)}}
+	cfg := Config{Listen: "127.0.0.1:8080", Storage: Storage{Region: defaultRegion, MaxCacheBytes: DefaultMaxCacheBytes}, AgeGate: AgeGate{Mode: Enforce, MinAge: Duration(7 * 24 * time.Hour)}, OCI: OCI{FreshFor: Duration(5 * time.Minute)}, NPM: Packages{FreshFor: Duration(5 * time.Minute)}, Pub: Packages{FreshFor: Duration(5 * time.Minute)}}
 	dec := yaml.NewDecoder(bytes.NewReader(raw))
 	dec.KnownFields(true)
 	if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {

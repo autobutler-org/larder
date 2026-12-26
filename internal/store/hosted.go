@@ -26,6 +26,9 @@ type HostedManifest struct {
 	Tag string
 	// Blobs and Manifests are the digests it needs in the same repository.
 	Blobs, Manifests []string
+	// Named are all blobs it names, also ones that may be missing. Cleanup
+	// keeps them.
+	Named []string
 	// Subject is the digest of the manifest it is about, or empty. That one
 	// need not exist.
 	Subject string
@@ -46,6 +49,9 @@ func (s *Store) PutManifest(ctx context.Context, m HostedManifest) error {
 					return fmt.Errorf("%w: %s %s", ErrMissingReference, kind, digest)
 				}
 			}
+		}
+		if err := setNeeds(ctx, q, m.Repository, m.Digest, m.Named); err != nil {
+			return err
 		}
 		if m.Subject != "" {
 			if err := q.InsertReferrer(ctx, db.InsertReferrerParams{Repository: m.Repository, Subject: m.Subject, Digest: m.Digest}); err != nil {
@@ -88,7 +94,7 @@ func (s *Store) checkReady(ctx context.Context, digest string) error {
 	_, err = s.client.StatObject(limited, s.bucket, name, minio.StatObjectOptions{})
 	if minio.ToErrorResponse(err).Code == minio.NoSuchKey {
 		done(nil)
-		if err := s.gone(ctx, name); !errors.Is(err, ErrNotFound) {
+		if err := s.gone(ctx, name, digest); !errors.Is(err, ErrNotFound) {
 			return err
 		}
 		return nil
@@ -107,26 +113,26 @@ func (s *Store) Mount(ctx context.Context, from, to, digest string) error {
 	target := source
 	target.Repository = to
 	forged := false
-	err := s.query(ctx, "mount", func(ctx context.Context, _ *db.Queries) error {
-		// Read committed, so what follows the lock sees what its last holder did.
-		return pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
-			q := db.New(tx)
-			// Or the object could be replaced before the new row names it.
-			if err := q.LockDigest(ctx, digest); err != nil {
-				return err
-			}
-			row, err := q.FindContent(ctx, db.FindContentParams{Upstream: source.Upstream, Repository: source.Repository, Kind: source.Kind, Digest: source.Digest})
-			if err != nil {
-				return notFound(err)
-			}
-			dataKey, err := s.root.DataKey(keys.Wrapped{ID: row.KeyID, Sealed: row.Wrapped, MAC: row.KeyMac})
-			if err != nil || !dataKey.Signed(row.ObjectMac, objectFields(row.Name, digest, row.Size, row.HeaderSha256)...) ||
-				!dataKey.Signed(row.Mac, contentFields(source, row.Name, row.MediaType)...) {
-				forged = true
-				return nil
-			}
-			return record(ctx, q, target, row.Name, row.MediaType, dataKey)
-		})
+	err := s.tx(ctx, "mount", func(ctx context.Context, q *db.Queries) error {
+		// Or the object could be replaced before the new row names it.
+		if err := q.LockDigest(ctx, digest); err != nil {
+			return err
+		}
+		row, err := q.FindContent(ctx, db.FindContentParams{Upstream: source.Upstream, Repository: source.Repository, Kind: source.Kind, Digest: source.Digest})
+		if err != nil {
+			return notFound(err)
+		}
+		dataKey, err := s.root.DataKey(keys.Wrapped{ID: row.KeyID, Sealed: row.Wrapped, MAC: row.KeyMac})
+		if err != nil || !dataKey.Signed(row.ObjectMac, objectFields(row.Name, digest, row.Size, row.HeaderSha256)...) ||
+			!dataKey.Signed(row.Mac, contentFields(source, row.Name, row.MediaType)...) {
+			forged = true
+			return nil
+		}
+		// Cleanup may have removed it since.
+		if _, err := q.ShareObject(ctx, row.Name); err != nil {
+			return notFound(err)
+		}
+		return record(ctx, q, target, row.Name, row.MediaType, dataKey)
 	})
 	if forged {
 		return s.forged(ctx, source)
@@ -183,8 +189,8 @@ func (s *Store) Referrers(ctx context.Context, repository, subject string) (dige
 }
 
 // Delete removes content from a hosted repository, and with a manifest its
-// tags, or returns ErrNotFound. The object stays in the bucket until cleanup
-// (issue 13), since other repositories may use it.
+// tags, or returns ErrNotFound. Cleanup removes the object once no other
+// repository uses it.
 func (s *Store) Delete(ctx context.Context, repository, kind, digest string) error {
 	return s.query(ctx, "remove", func(ctx context.Context, q *db.Queries) error {
 		return one(q.DeleteContent(ctx, db.DeleteContentParams{Repository: repository, Kind: kind, Digest: digest}))
