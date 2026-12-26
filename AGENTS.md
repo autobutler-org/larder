@@ -18,19 +18,23 @@ internal/server/  puts the parts below together; its tests run larder against a 
 internal/auth/    who a caller is and what they may use: tokens, OpenID Connect issuers, access rules; no HTTP serving
 internal/login/   the HTTP side of internal/auth: challenges, /token and /auth/oidc
 internal/oci/     the HTTP handlers for the OCI distribution API, pulls and pushes; no caching rules
+internal/npm/     the HTTP handlers for the npm registry API; no caching rules
 internal/agegate/ the age decision, a pure function, and the exceptions file; no clock, no storage
-internal/registry/ the pull-through cache: age gate, store, then upstream, verify, store, serve; also which names are hosted, and
-                  the rules for pushed manifests; no HTTP serving
-internal/upstream/ requests to a remote registry, and its login (go-containerregistry); no digests, no storage
+internal/registry/ the pull-through cache: age gate, store, then upstream, verify, store, serve; npm.go and
+                  packument.go do it for packages; also which names are hosted, and the rules for pushed manifests;
+                  no HTTP serving
+internal/upstream/ requests to a remote registry, and its login (go-containerregistry); npm.go for npm; no digests, no storage
 internal/store/   stored content: encrypted objects in the bucket and their rows in Postgres, and the order both are written in;
                   the bucket's limits, retries, uploads and doctor check (bucket.go); the signed records of when a manifest was
-                  first seen (seen.go); uploads that span requests, tags and referrers of hosted repositories
-internal/replica/ which configuration each running server uses; no server acts on it
+                  first seen (seen.go); uploads that span requests, tags and referrers of hosted repositories; key rotation (rotate.go)
+internal/backup/  snapshots of the database and copies of hosted objects in a second bucket, and restoring them; a new table
+                  goes into tables or leftOut in snapshot.go
+internal/replica/ which configuration each running server uses; no server acts on it, but key rotation asks it first
 internal/keys/    the root key file, and the secrets in Postgres that are encrypted to it; no database access
 internal/db/      the Postgres pool, migrations/ and the sqlc output of sql/queries/; no rules
 internal/telemetry/ OpenTelemetry providers, instruments, and the HTTP server and client instrumentation
 docs/             design.md (the v1 plan), configuration.md (the settings that work today), observability.md (the
-                  metric catalog, which a test checks)
+                  metric catalog, which a test checks), recovery.md (restoring and changing keys)
 ```
 
 ## Make targets

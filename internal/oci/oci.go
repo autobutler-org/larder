@@ -193,8 +193,18 @@ type lookup func(ctx context.Context, upstreamName, repository, reference string
 
 // serve answers with what find returns for a repository of an upstream.
 func serve(w http.ResponseWriter, r *http.Request, upstreamName, repository, reference, unknown string, find lookup) {
+	answer, err := find(r.Context(), upstreamName, repository, reference, Whole(r))
+	if err != nil {
+		Refuse(w, r, upstreamName, unknown, err)
+		return
+	}
+	Send(w, r, answer)
+}
+
+// Refuse answers a request that internal/registry returned err for. unknown is
+// the code for content the upstream does not have.
+func Refuse(w http.ResponseWriter, r *http.Request, upstreamName, unknown string, err error) {
 	info := telemetry.Describe(r.Context())
-	answer, err := find(r.Context(), upstreamName, repository, reference, whole(r))
 	if errors.Is(err, registry.ErrUnknownUpstream) {
 		login.Fail(w, http.StatusNotFound, "NAME_UNKNOWN", "larder has no upstream of that name; the first path segment must be one from oci.upstreams")
 		return
@@ -205,48 +215,54 @@ func serve(w http.ResponseWriter, r *http.Request, upstreamName, repository, ref
 		return
 	}
 	info.Cache, info.Upstream = telemetry.CacheMiss, upstreamName
-	if err != nil {
-		info.Err = err
-		limit, limited := errors.AsType[*upstream.LimitedError](err)
-		switch {
-		case r.Context().Err() != nil:
-			// The client left while larder worked. Nobody reads this answer.
-			info.Outcome = telemetry.OutcomeClientError
-			w.WriteHeader(telemetry.StatusClientGone)
-		case unavailable(w, info, err):
-		case errors.Is(err, registry.ErrNotFound):
-			login.Fail(w, http.StatusNotFound, unknown, "the upstream does not have it")
-		case limited:
-			info.Outcome = telemetry.OutcomeUpstreamError
-			w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(limit.Wait.Seconds()))))
-			login.Fail(w, http.StatusServiceUnavailable, "UNAVAILABLE", "the upstream limits larder's requests and there is no copy; try again after the time in Retry-After")
-		case errors.Is(err, context.DeadlineExceeded):
-			info.Outcome = telemetry.OutcomeUpstreamError
-			login.Fail(w, http.StatusGatewayTimeout, "UNKNOWN", "the upstream took too long")
-		case errors.Is(err, upstream.ErrDenied):
-			info.Outcome = telemetry.OutcomeUpstreamError
-			login.Fail(w, http.StatusBadGateway, "UNKNOWN", upstream.ErrDenied.Error())
-		case errors.Is(err, registry.ErrUpstream):
-			info.Outcome = telemetry.OutcomeUpstreamError
-			login.Fail(w, http.StatusBadGateway, "UNKNOWN", "the upstream failed or sent content that does not match its digest; larder's log has the cause")
-		default:
-			info.Outcome = telemetry.OutcomeServerError
-			login.Fail(w, http.StatusInternalServerError, "UNKNOWN", "larder failed; its log has the cause")
-		}
-		return
+	info.Err = err
+	limit, limited := errors.AsType[*upstream.LimitedError](err)
+	switch {
+	case r.Context().Err() != nil:
+		// The client left while larder worked. Nobody reads this answer.
+		info.Outcome = telemetry.OutcomeClientError
+		w.WriteHeader(telemetry.StatusClientGone)
+	case unavailable(w, info, err):
+	case errors.Is(err, registry.ErrNotFound):
+		login.Fail(w, http.StatusNotFound, unknown, "the upstream does not have it")
+	case limited:
+		info.Outcome = telemetry.OutcomeUpstreamError
+		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(limit.Wait.Seconds()))))
+		login.Fail(w, http.StatusServiceUnavailable, "UNAVAILABLE", "the upstream limits larder's requests and there is no copy; try again after the time in Retry-After")
+	case errors.Is(err, context.DeadlineExceeded):
+		info.Outcome = telemetry.OutcomeUpstreamError
+		login.Fail(w, http.StatusGatewayTimeout, "UNKNOWN", "the upstream took too long")
+	case errors.Is(err, upstream.ErrDenied):
+		info.Outcome = telemetry.OutcomeUpstreamError
+		login.Fail(w, http.StatusBadGateway, "UNKNOWN", upstream.ErrDenied.Error())
+	case errors.Is(err, registry.ErrUpstream):
+		info.Outcome = telemetry.OutcomeUpstreamError
+		login.Fail(w, http.StatusBadGateway, "UNKNOWN", "the upstream failed or sent content that does not match its digest; larder's log has the cause")
+	default:
+		info.Outcome = telemetry.OutcomeServerError
+		login.Fail(w, http.StatusInternalServerError, "UNKNOWN", "larder failed; its log has the cause")
 	}
+}
+
+// StaleWarning is the Warning header of an answer the upstream did not confirm.
+const StaleWarning = `110 larder "the upstream did not confirm this answer, which may have changed since"`
+
+// Send answers with content, or the part of it that is asked for, and closes
+// it.
+func Send(w http.ResponseWriter, r *http.Request, answer *registry.Answer) {
+	info := telemetry.Describe(r.Context())
 	info.Cache = answer.Cache
 	if answer.Stale != nil {
 		info.Err = answer.Stale
-		w.Header().Set("Warning", `110 larder "the upstream did not confirm this tag, which may have moved since"`)
+		w.Header().Set("Warning", StaleWarning)
 	}
 	send(w, r, answer.Content)
 }
 
-// whole reports whether r asks for content from start to end. It makes r do so
+// Whole reports whether r asks for content from start to end. It makes r do so
 // when r wants several ranges: for those net/http reads from a goroutine that
 // can outlive the request, and so the content. No registry client asks for them.
-func whole(r *http.Request) bool {
+func Whole(r *http.Request) bool {
 	if strings.Contains(r.Header.Get("Range"), ",") {
 		r.Header.Del("Range")
 	}

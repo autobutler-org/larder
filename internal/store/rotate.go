@@ -210,7 +210,7 @@ func (s *Store) replace(ctx context.Context, q *db.Queries, old db.OldHostedObje
 	if err != nil {
 		return err
 	}
-	if err := q.FinishObject(ctx, db.FinishObjectParams{Name: w.name, State: w.state, Size: w.size, HeaderSha256: w.header, Mac: w.mac()}); err != nil {
+	if err := q.FinishObject(ctx, db.FinishObjectParams{Name: w.name, Digest: w.digest, State: w.state, Size: w.size, HeaderSha256: w.header, Mac: w.mac()}); err != nil {
 		return err
 	}
 	contents, err := q.ObjectContents(ctx, old.Name)

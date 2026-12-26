@@ -204,6 +204,10 @@ Details that are easy to get wrong:
 - **Every path is gated**, including files already in the cache, HEAD requests and digest pulls.
 - **OCI children inherit.** Child manifests and layers are served only through a manifest that passed the gate. Signatures and attestations follow the image they describe, if they hold nothing else: anyone can push an image that claims to describe an old one. What a denied manifest names is denied, unless an allowed one names it.
 - **Refused content is not stored.** Only its digest, the digests it names and the time are recorded, each row with an HMAC. A release removed upstream before it is old enough is therefore gone.
+- **npm times count as of the last answer.** A stale document proves only that a version existed when the registry sent it.
+  So a version must have been old enough then. Once one was, a signed record of its publish time and checksum lets larder
+  serve its tarball without the document, also after the registry removes it. When the registry was last asked is not
+  signed, as [Claims](#claims) says, so someone who can write to the database could hide such a removal.
 - **OCI tag watch.** Hourly, Larder lists tags for image repositories used in the last 30 days and records new or moved ones. Their clock then starts at release instead of at first use. The first listing of a repository is a baseline and grants no age.
 - **Go index.** Larder keeps the entries younger than `min_age`. A version seen for the first time is refused until the index has been read past that moment, so a brand-new version cannot slip through. Until the first read completes, which takes minutes, Go requests return 503. Go toolchain downloads are modules too, so an urgent Go release needs an exception.
 - **Clock.** Ages and expiries use the clock of Postgres, never a server's own, so all servers decide the same. A decision is never stored.
@@ -244,9 +248,9 @@ root key        an age post-quantum identity, in a file outside the data
 - **Never cached.** A wrapped data key is read in the same query as the object it opens and unwrapped for that request, so rotation and removal take effect at once.
 - **Signed, not only encrypted.** Anyone can encrypt to a public key, so a wrapped key counts only with a valid HMAC over its purpose, its ID and its bytes. The HMAC key is derived from the root key's private half with HKDF. It is checked before anything is decrypted.
 - **Rows are signed too.** Each object's row (name, digest, size, header hash) and each repository's row (repository, kind, digest, object, media type) carries an HMAC under a key derived from the object's data key. Changing the root key therefore does not touch them.
-- **Rotate the root key:** decrypt the data keys, encrypt them to the new root key, and commit in one transaction. No object changes. Take a new backup, then destroy the old key and the old backups.
-- **Rotate the data key:** new objects use a new key. Old objects stay readable under theirs. After a suspected leak, purge the cache and re-encrypt hosted objects. Changing only the root key does not help someone who already copied a data key.
-- The recovery key is why public-key wrapping is useful at all. The server can encrypt to it and cannot read its private half. It cannot be used as the root key, whose signature it cannot make. Moving to a new root key with it takes an explicit offline command, which [issue 14](https://github.com/autobutler-org/larder/issues/14) adds.
+- **Rotate the root key:** decrypt the data and token keys, encrypt them to the new root key, and commit in one transaction. No object changes. During the change servers accept two root keys, and the command refuses to run until each running one encrypts to the new key. Take a new backup, then destroy the old key and the old backups.
+- **Rotate the data key:** new objects use a new key. Old objects stay readable under theirs. After a suspected leak, purge the cache and re-encrypt hosted objects with `larder key reencrypt`. It writes each one again under a new name and moves its rows in one transaction, so it can stop anywhere. The old object stays for 8 days. Cached objects and the signed records of the age gate keep their key. Changing only the root key does not help someone who already copied a data key.
+- The recovery key is why public-key wrapping is useful at all. The server can encrypt to it and cannot read its private half. It cannot be used as the root key, whose signature it cannot make. Moving to a new root key with it takes an explicit offline command, `larder key rotate-root --recovery-key` or `larder restore --recovery-key`. Those cannot check the HMAC, which only the lost root key could, so they trust whoever could write to the database or the backup bucket.
 
 ### Object format
 
@@ -345,7 +349,7 @@ OpenTelemetry is part of the walking skeleton. Factory's `internal/telemetry` is
 | | `http.server.active_requests` | up-down counter | method |
 | | `db.client.connection.count`, `.max` | up-down counter | state |
 | | Go runtime memory and goroutines | standard | |
-| Background work | `larder.job.last_success.age` | gauge, s | `job` (`tag_watch`, `go_index`, `cleanup`) |
+| Background work | `larder.job.last_success.age` | gauge, s | `job` (`tag_watch`, `go_index`, `cleanup`, `backup`) |
 
 Time to first byte is separate because the total time of a large layer mostly measures the client's connection. Splitting it by `cache` keeps slow upstreams from hiding a slow Larder.
 
@@ -429,11 +433,14 @@ Tags are signed as well, with the data key of the manifest's object. The list of
 
 ### Backup
 
-[Issue 14](https://github.com/autobutler-org/larder/issues/14) builds this.
-
 - **Every hour,** the replica holding the lease copies the tables in one read-only `REPEATABLE READ` transaction, encrypts the copy to the root and recovery keys, and writes it to a separate backup bucket. Snapshots are kept for 7 days.
-- **Before each snapshot is written,** new hosted objects are copied to the backup bucket as they are, already encrypted. A finished snapshot therefore names only hosted objects that the backup bucket has. Cached objects are not copied.
+- **Before each snapshot is written,** new hosted objects are copied to the backup bucket as they are, already encrypted. A finished snapshot therefore names only hosted objects that the backup bucket has. Cached objects are not copied. If a hosted object is missing from the live bucket and from the backup, the backup fails and says so.
+- **A snapshot is signed** with an HMAC under a key derived from the root key, since anyone can encrypt to a public key.
+- **Every database has its own folder.** A restored database starts a new one. So a test restore, or a server started by mistake on an empty database, never deletes the backups of another.
+- **A new table** is either in the snapshot or on a list of those left out, and a test fails when it is in neither.
 - **Use another provider for the backup bucket.** In the same account it protects against mistakes, not against losing the account.
+
+**Restoring** needs a database with no tables. The snapshot is loaded in one transaction, which ends after the hosted objects that the live bucket lacks were copied back, so a restore that fails leaves nothing. Its keys are encrypted to the first configured root key again. Rows of cached objects that the bucket lacks are dropped when someone asks for them. Objects that no row names must not be deleted until `larder cleanup allow` ends the hold a restore sets.
 
 Hosted images pushed after the last snapshot need another push. Cached content refills itself, but first-seen times newer than the snapshot start again, which errs toward refusing.
 

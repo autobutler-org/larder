@@ -107,6 +107,21 @@ func TestDataKeysOpenWithRootAndRecovery(t *testing.T) {
 	if _, err := load(t, "", path).DataKey(wrapped); err == nil || !strings.Contains(err.Error(), "recovery key cannot stand in") {
 		t.Errorf("a recovery key as the root key: %v", err)
 	}
+	// Unless an operator says so, to move everything to a new root key.
+	with, err := load(t, "", second).WithRecovery(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	moved, err := with.Rewrap(wrapped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := load(t, "", second).DataKey(moved); err != nil || got.String() != want.String() {
+		t.Errorf("moved to the second root key: %v", err)
+	}
+	if _, err := load(t, "", first).DataKey(moved); err == nil {
+		t.Error("the first root key still opens it")
+	}
 	// The stock format: the private half alone opens it, with any age tool.
 	r, err := age.Decrypt(bytes.NewReader(wrapped.Sealed), recovery)
 	if err != nil {

@@ -119,18 +119,22 @@ func combine(own agegate.Decision, from []agegate.Decision) agegate.Decision {
 	return own
 }
 
-// settle counts and logs the decision about digest, and returns an error if
+// settle counts and logs the decision about a digest or a package's version, and returns an error if
 // it may not be served.
-func (r *Registry) settle(ctx context.Context, name, digest string, d agegate.Decision) error {
-	r.tel.AgeGateDecision(ctx, agegate.OCI, string(d.Verdict), d.Mode)
+func (r *Registry) settle(ctx context.Context, name, version string, d agegate.Decision) error {
+	r.tel.AgeGateDecision(ctx, d.Protocol, string(d.Verdict), d.Mode)
 	if d.Verdict == agegate.Accept {
 		return nil
 	}
+	what, since := "digest", "first_seen"
+	if d.Protocol == agegate.NPM {
+		what, since = "version", "published"
+	}
 	attrs := []slog.Attr{
 		slog.String("decision", string(d.Verdict)), slog.String("mode", d.Mode), slog.Bool("served", d.Allowed()),
-		slog.String("name", name), slog.String("digest", digest), slog.String("caller", telemetry.Describe(ctx).Caller),
+		slog.String("name", name), slog.String(what, version), slog.String("caller", telemetry.Describe(ctx).Caller),
 	}
-	if d.Version != digest {
+	if d.Version != version {
 		attrs = append(attrs, slog.String("decided_by", d.Version))
 	}
 	if d.Reason != "" {
@@ -140,7 +144,7 @@ func (r *Registry) settle(ctx context.Context, name, digest string, d agegate.De
 		attrs = append(attrs, slog.String("approved_by", d.ApprovedBy), slog.Time("expires", d.Expires))
 	}
 	if d.Verdict == agegate.Refuse && !d.Released.IsZero() {
-		attrs = append(attrs, slog.Time("first_seen", d.Released), slog.Time("available", d.Available()))
+		attrs = append(attrs, slog.Time(since, d.Released), slog.Time("available", d.Available()))
 	}
 	r.tel.Logger().LogAttrs(ctx, slog.LevelInfo, "age gate", attrs...)
 	if d.Allowed() {

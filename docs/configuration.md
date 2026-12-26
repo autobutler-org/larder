@@ -27,6 +27,9 @@ oci:
     ghcr.io: {url: https://ghcr.io}
   trusted: [ghcr.io/autobutler-org/]
   hosted: [autobutler/]
+npm:
+  url: https://registry.npmjs.org
+  private: ["@autobutler/*"]
 ```
 
 | Key | Default | Meaning |
@@ -39,19 +42,24 @@ oci:
 | `storage.region` | `us-east-1` | The region to sign requests for |
 | `storage.bucket` | none, required | The bucket. It must exist, and larder must be its only user |
 | `storage.credentials_file` | none, required | Absolute path of a file with one line, `access_key:secret_key` |
+| `backup` | none | A second bucket for [backups](#backups), with the keys of `storage`: `backup.endpoint`, `backup.region`, `backup.bucket` and `backup.credentials_file`. Without it there are none |
 | `encryption.root_key_files` | none, at least one | Absolute paths of files with one root key each. Every key opens what is stored, and the first one encrypts new data keys |
 | `encryption.recovery_recipient` | none | The public half of a key kept offline, which can open the data keys too. It starts with `age1pq1` |
 | `age_gate.mode` | `enforce` | `enforce` refuses what is too young. `observe` serves it, and logs and counts what it would refuse |
-| `age_gate.min_age` | `7d` | How long ago larder must have seen an image first, such as `7d` or `12h` |
+| `age_gate.min_age` | `7d` | How long ago larder must have seen an image first, or a package version must have been published, such as `7d` or `12h` |
 | `age_gate.exceptions_file` | none | Absolute path of the [exceptions file](#exceptions) |
 | `oci.trusted` | none | Images that need no age: prefixes that end in a slash, or full names, each starting with a name from `oci.upstreams` |
 | `oci.fresh_for` | `5m` | How long a tag is served before larder asks its upstream again, at most `7d` |
-| `oci.upstreams` | none | Registries to cache, by the first path segment clients use. There must be an upstream or a hosted prefix |
+| `oci.upstreams` | none | Registries to cache, by the first path segment clients use. None can be called `npm`. There must be an upstream, a hosted prefix or `npm.url` |
 | `oci.upstreams.<name>.url` | none, required | The registry's `https` or `http` address, with no path and no credentials |
 | `oci.upstreams.<name>.credentials_file` | none | Absolute path of a file with one line, `username:password`. Without it larder pulls anonymously |
 | `oci.upstreams.<name>.trace` | `false` | Send the W3C `traceparent` header to this upstream. Only for registries you run |
 | `oci.upstreams.<name>.max_fetches` | `16` | The most fetches from it at once, for each server. More wait |
-| `oci.hosted` | none | Prefixes of the repositories clients push to, such as `autobutler/`. Each ends in a slash, and none may start with the name of an upstream; see [below](#pushing) |
+| `oci.hosted` | none | Prefixes of the repositories clients push to, such as `autobutler/`. Each ends in a slash, and none may start with the name of an upstream or `npm`; see [below](#pushing) |
+| `npm.url` | none | The npm registry to cache, an `https` or `http` address with no path and no credentials. Without it larder serves no packages |
+| `npm.private` | none | Packages larder never asks the registry for: scopes such as `@autobutler/*`, or full names. Capital letters make no difference |
+| `npm.fresh_for` | `5m` | How long a package document is served before larder asks the registry again, at most `7d` |
+| `npm.max_fetches` | `16` | As for `oci.upstreams`. A package document can take 128 MiB in memory |
 | `auth.issuers`, `auth.rules` | none | Logins from GitHub Actions and Kubernetes; see [below](#logins-without-a-stored-token) |
 
 No secret goes in this file. Each `_file` setting names a file the platform provides, such as a mounted Kubernetes
@@ -79,9 +87,9 @@ Each server limits what it does at once. More has to wait:
 | Downloads | 200 | The next one waits for 10 seconds, then gets 503 |
 | Requests to the bucket | 256 | The next one waits as long as its operation may take |
 
-**Memory:** plan 640 MiB for a server, 256 MiB of it for 16 uploads that hold one part of 16 MiB each. The rest is for the
-garbage collector and everything else. Setting `GOMEMLIMIT=576MiB` makes the collector work harder before it gets there.
-An object can have 156 GiB.
+**Memory:** plan 640 MiB for a server, 256 MiB of it for 16 uploads that hold one part of 16 MiB each. The rest is for
+the garbage collector and everything else. Package documents come on top, up to 128 MiB each. Setting
+`GOMEMLIMIT=576MiB` makes the collector work harder before it gets there. An object can have 156 GiB.
 
 A request that the bucket refuses with 503 or 429, or that fails on the way, is tried up to five times within a few
 seconds. Refusals count in `larder.storage.throttled`.
@@ -142,8 +150,8 @@ The command never overwrites a file. **Keep a copy of the root key outside larde
 nothing in the bucket can be read again.
 
 A recovery key opens the same data keys by hand, as shown below. It cannot stand in for the root key: a server refuses to
-start with it, because larder signs what it stores with the root key. A command that moves everything to a new root key
-with the recovery key comes with [issue 14](https://github.com/autobutler-org/larder/issues/14). Create it with `age-keygen -pq` (age 1.3 or later) on a machine that is not a larder
+start with it, because larder signs what it stores with the root key. If the root key is lost, [recovery.md](recovery.md#when-the-root-key-is-lost) says how to move
+everything to a new one with the recovery key. Create it with `age-keygen -pq` (age 1.3 or later) on a machine that is not a larder
 server, keep the file offline, and set `encryption.recovery_recipient` to the public key it prints. The next start of a
 server encrypts the existing data keys to it as well.
 
@@ -161,6 +169,36 @@ To read an object without larder, save the `wrapped` column of its `data_keys` r
 age -d -i root.key -o data.key wrapped.age
 age -d -i data.key object.age
 ```
+
+[recovery.md](recovery.md#changing-the-root-key) says how to change the root key and the data key while servers run.
+
+## Backups
+
+Without the database nobody can tell which object is which, and without the bucket the hosted images are gone. Name a
+second bucket, best at another provider, and larder backs up both:
+
+```yaml
+backup:
+  endpoint: https://s3.example.net
+  bucket: example-larder-backup
+  credentials_file: /etc/larder/backup-s3
+```
+
+- Every hour one of the servers copies the new hosted objects, and then writes a snapshot of the database. A snapshot
+  names only objects that the backup bucket has. Cached content is not copied.
+- Snapshots are kept for 7 days, and an object for a day longer than the last snapshot that names it. Larder deletes old
+  ones only after a new one was written.
+- Snapshots are encrypted to the root key and to the recovery key.
+- Each database writes to a folder of its own. A restored one starts a new folder and leaves the old one alone, so
+  delete that by hand once you do not need it.
+- `larder backup` takes one at once, and `larder restore --list` lists them.
+- Watch `larder.job.last_success.age{job="backup"}`.
+
+The key needs the same permissions on this bucket as on the other one, and `larder doctor` checks them. Without
+`s3:DeleteObject` backups still work, and larder logs that it could not delete old ones. Set a lifecycle rule that aborts
+unfinished multipart uploads after a day. A backup takes 32 MiB of memory on the server that makes it.
+
+[recovery.md](recovery.md) has the procedure for restoring. Try it before you need it.
 
 ## Logins
 
@@ -182,7 +220,9 @@ A name in `--read`, `--push` or a rule is one of:
 - a prefix that ends in a slash, such as `docker.io/library/`
 - one full name, such as `docker.io/library/alpine`
 
-Access to push includes access to read and to delete.
+Names of packages start with `npm/`: `npm/` for all, `npm/@babel/` for a scope, `npm/left-pad` for one.
+
+Access to push includes access to read and to delete. Packages can only be read.
 
 ### Logins without a stored token
 
@@ -246,7 +286,9 @@ seen and when it becomes available.
 - **A lost record** starts the clock again. A record that something else than larder changed is ignored, which refuses the
   image and logs an error, until someone deletes the row.
 
-Larder starts with no records, so under `enforce` every image is refused at first. Run with `mode: observe` for one
+- **npm packages** go by the time the registry says a version was published; see [npm packages](#npm-packages).
+
+Larder starts with no records of images, so under `enforce` every image is refused at first. Run with `mode: observe` for one
 `min_age` first. Then set `enforce` and restart the servers.
 
 ### Exceptions
@@ -259,15 +301,22 @@ allow:
     reason: CVE-2026-0000
     approved_by: alice
     expires: 2027-01-08
+  - protocol: npm
+    name: next
+    version: 16.2.1
+    reason: CVE-2026-0000
+    approved_by: alice
+    expires: 2027-01-08
 deny:
+  - {protocol: npm, name: bad-package, version: "*", reason: malware report}
   - {protocol: oci, name: docker.io/evil/app, version: "*", reason: malware report}
   - {protocol: oci, name: docker.io/evil/other, digest: "sha256:…", reason: malware report}
 ```
 
-An allow entry needs every key shown. `expires` is a date, meaning its first moment in UTC, or a time such as
-`2027-01-08T15:00:00Z`, at most 30 days away. The entry stops working then without a restart, and may stay in the file.
-A deny entry names one digest, or everything of a name with `version: "*"`. It beats an allow entry and `oci.trusted`, and
-holds in `observe` mode too. What a denied index or image names is denied as well, unless an allowed one names it.
+An allow entry needs every key shown: an exact `digest` for an image, an exact `version` for a package.
+`expires` is a date, meaning its first moment in UTC, or a time such as `2027-01-08T15:00:00Z`, at most 30 days away.
+The entry stops working then without a restart, and may stay in the file. A deny entry names one digest or version, or
+everything of a name with `version: "*"`. It beats an allow entry and `oci.trusted`, and holds in `observe` mode too. What a denied index or image names is denied as well, unless an allowed one names it.
 
 `larder config check` checks this file too. After a change, send SIGHUP to every server, which reloads this file and
 nothing else. If it is not valid, the server keeps its previous rules and logs an error. Then wait until all servers use it:
@@ -319,10 +368,36 @@ With `age_gate.mode: enforce` the first pull of an image is refused; see [Minimu
 Docker Hub's official images need the `library/` prefix. An `http` upstream is not protected in transit: a digest
 protects a pull by digest, and nothing protects a tag.
 
-### When an upstream is slow, limited or down
+## npm packages
 
-- **What is cached keeps working.** A digest never needs the upstream again. A tag the upstream does not confirm is
-  served as it last was, for up to 7 days, with a `Warning` header. Clients wait at most 5 seconds for that. This
+Set `npm.url`, and put this into the `.npmrc` of each user or CI job:
+
+```ini
+registry=https://larder.example.com/npm/
+//larder.example.com/npm/:_authToken=${LARDER_TOKEN}
+```
+
+- **Lockfiles do not change.** They keep naming `registry.npmjs.org`, and npm downloads those files through larder. This
+  is npm's default, `replace-registry-host=npmjs`. A lockfile that names another host goes around larder.
+- **A version that is too new is left out** of the package's document, so `npm install` picks an older one. If `latest`
+  points at one, it moves to the highest stable version left. Other tags that do are dropped.
+- **Asking for exactly such a version**, or for its tarball, gets 403. The message says when it was published, when it
+  becomes available, and to use the exceptions file. `npm ci` shows it for a pinned version. `npm install pkg@version`
+  reads the document, so npm says that there is no matching version.
+- **A version without a publish time is refused**, and so is one the registry has not confirmed since it became old
+  enough. If the registry removes a version before that, larder never serves it. One that was served as old enough stays
+  available; add a deny entry to stop it.
+- **Tarballs are checked** against the checksum in the package's document before larder stores or serves them. Checksums
+  and signatures reach clients as the registry sent them.
+- **Private names** get 404 without a request to the registry.
+
+Larder serves packages, single versions, tags and tarballs. Publishing, `npm login`, `npm search` and `npm audit` get
+an error that says what to do instead. The audit that `npm install` runs by itself does not make it fail.
+
+## When an upstream is slow, limited or down
+
+- **What is cached keeps working.** A digest never needs the upstream again. A tag or a package document the upstream does
+  not confirm is served as it last was, for up to 7 days, with a `Warning` header. Clients wait at most 5 seconds for that. This
   includes an upstream that refuses larder's credentials. Only "not found" ends a tag at once.
 - **What is not cached** gets 502 when the upstream fails, 504 when it takes too long, or 503 with `Retry-After` when
   it limits requests.

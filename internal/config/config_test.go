@@ -39,6 +39,17 @@ func TestParse(t *testing.T) {
 	}
 }
 
+func TestBackup(t *testing.T) {
+	cfg, err := Parse([]byte(minimal))
+	if err != nil || cfg.Backup != nil {
+		t.Fatalf("without the section: %+v, %v", cfg.Backup, err)
+	}
+	cfg, err = Parse([]byte(minimal + "backup: {endpoint: https://s3.example.net, bucket: backups, credentials_file: /etc/larder/backup}\n"))
+	if err != nil || cfg.Backup.Bucket != "backups" || cfg.Backup.Region != "us-east-1" {
+		t.Errorf("got %+v, %v", cfg.Backup, err)
+	}
+}
+
 func TestHostedAlone(t *testing.T) {
 	text, _, _ := strings.Cut(minimal, "  upstreams:")
 	text += "  hosted: [autobutler/, team/images/]\n"
@@ -68,6 +79,9 @@ func TestParseRejects(t *testing.T) {
 		{"no endpoint", "storage: {bucket: b}\n", "storage.endpoint"},
 		{"endpoint with credentials", "storage: {endpoint: 'https://u:hunter2@h'}\n", "storage.endpoint must not contain credentials"},
 		{"no bucket", "storage: {endpoint: https://h}\n", "storage.bucket is required"},
+		{"empty backup section", minimal + "backup: {}\n", "backup.bucket is required"},
+		{"no backup credentials", minimal + "backup: {endpoint: https://h, bucket: b}\n", "backup.credentials_file is required"},
+		{"backup in the same bucket", minimal + "backup: {endpoint: https://nyc3.example.com, bucket: artifacts, credentials_file: /c}\n", "another bucket"},
 		{"no storage credentials", "storage: {endpoint: https://h, bucket: b}\n", "storage.credentials_file is required"},
 		{"no root key", "storage: {}\n", "larder key generate --out"},
 		{"relative root key", "encryption: {root_key_files: [root.key]}\n", "encryption.root_key_files must be an absolute path"},
@@ -91,6 +105,15 @@ func TestParseRejects(t *testing.T) {
 		{"hosted prefix for everything", minimal + "  hosted: ['*']\n", "ends in a slash"},
 		{"hosted prefix with capitals", minimal + "  hosted: [Autobutler/]\n", "ends in a slash"},
 		{"hosted prefix of an upstream", minimal + "  hosted: [docker.io/autobutler/]\n", "docker.io is in oci.upstreams"},
+		{"hosted prefix for packages", minimal + "  hosted: [npm/]\n", "npm is taken"},
+		{"upstream called npm", "oci: {upstreams: {npm: {url: https://a.io}}}\n", "the name npm is taken"},
+		{"npm url with a path", "npm: {url: https://a.io/npm}\n", "npm.url must have no path"},
+		{"npm without url", "npm: {private: ['@a/*']}\n", "npm.url is required"},
+		{"private wildcard", "npm: {url: https://a.io, private: ['auto*']}\n", "npm.private"},
+		{"everything private", "npm: {url: https://a.io, private: ['*']}\n", "npm.private"},
+		{"private scope without a wildcard", "npm: {url: https://a.io, private: ['@a/']}\n", "npm.private"},
+		{"npm fetch limit", "npm: {url: https://a.io, max_fetches: -1}\n", "npm.max_fetches"},
+		{"npm freshness", "npm: {url: https://a.io, fresh_for: 8d}\n", "npm.fresh_for"},
 		{"upstream name with a slash", "oci: {upstreams: {a.io/x: {url: https://a.io}}}\n", "a.io/x"},
 	}
 	for _, tt := range tests {
@@ -163,6 +186,32 @@ func TestLogins(t *testing.T) {
 				t.Errorf("got %v, want it to contain %q", err, tt.want)
 			}
 		})
+	}
+}
+
+func TestNPM(t *testing.T) {
+	head, _, _ := strings.Cut(minimal, "oci:")
+	cfg, err := Parse([]byte(head + "npm: {url: https://registry.npmjs.org, private: ['@ours/*', secret-thing]}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.NPM.FreshFor != Duration(5*time.Minute) {
+		t.Errorf("fresh_for defaults to %s, want 5m", time.Duration(cfg.NPM.FreshFor))
+	}
+	for name, want := range map[string]bool{
+		"@ours/a": true, "@OURS/a": true, "@ours2/a": false, "ours": false, "secret-thing": true, "Secret-Thing": true, "secret-thing2": false,
+	} {
+		if got := cfg.NPM.IsPrivate(name); got != want {
+			t.Errorf("%s is private: %v, want %v", name, got, want)
+		}
+	}
+	for name, ok := range map[string]bool{
+		"npm/": true, "npm/left-pad": true, "npm/@babel/": true, "npm/@babel/core": true, "npm/JSONStream": true,
+		"npm/@babel": false, "npm/@babel/*": false, "npm/a/b/c": true, "npm/A/b": false,
+	} {
+		if err := CheckAccess(name); (err == nil) != ok {
+			t.Errorf("access to %s: %v, want it accepted: %v", name, err, ok)
+		}
 	}
 }
 

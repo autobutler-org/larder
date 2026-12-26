@@ -432,7 +432,7 @@ func TestCatalog(t *testing.T) {
 	img := randomImage(t)
 	up.push(t, "r", img)
 	digest, _ := firstLayer(t, img)
-	l := start(t, map[string]config.Upstream{"a.io": {URL: up.URL}})
+	l := newBackups(t).start(t, map[string]config.Upstream{"a.io": {URL: up.URL}})
 	l.pull(t, "a.io/r:latest")
 	l.get(t, "/v2/a.io/r/manifests/nope")
 	up.intercept = func(w http.ResponseWriter, _ *http.Request) bool {
@@ -569,6 +569,9 @@ func TestSecretsAreNotExported(t *testing.T) {
 	if err := os.WriteFile(credentials, []byte(secrets["registry user"]+":"+secrets["registry pass"]+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	packages := newNPMRegistry(t)
+	packages.publish("r", "1.0.0", 30*day)
+	backing.npm = config.NPM{URL: packages.URL}
 	l := backing.start(t, map[string]config.Upstream{"a.io": {URL: up.URL, CredentialsFile: credentials}})
 	header := []string{
 		"Authorization", "Basic " + base64.StdEncoding.EncodeToString([]byte("dana:"+secrets["static token"])),
@@ -584,6 +587,11 @@ func TestSecretsAreNotExported(t *testing.T) {
 		"/v2/a.io/r/blobs/" + unknownDigest:    502,
 		"/v2/a.io/r/manifests/missing":         404,
 		"/v2/b.io/r/manifests/latest":          404,
+		"/npm/r":                               200,
+		"/npm/r/1.0.0":                         200,
+		"/npm/r/-/r-1.0.0.tgz":                 200,
+		"/npm/-/package/r/dist-tags":           200,
+		"/npm/missing":                         404,
 		"/healthz":                             200,
 		"/nowhere":                             404,
 		"/v2/a.io/r/manifests/not%20a%20thing": 404,
