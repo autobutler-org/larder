@@ -26,6 +26,7 @@ oci:
     docker.io: {url: https://registry-1.docker.io}
     ghcr.io: {url: https://ghcr.io}
   trusted: [ghcr.io/autobutler-org/]
+  hosted: [autobutler/]
 ```
 
 | Key | Default | Meaning |
@@ -44,10 +45,11 @@ oci:
 | `age_gate.min_age` | `7d` | How long ago larder must have seen an image first, such as `7d` or `12h` |
 | `age_gate.exceptions_file` | none | Absolute path of the [exceptions file](#exceptions) |
 | `oci.trusted` | none | Images that need no age: prefixes that end in a slash, or full names, each starting with a name from `oci.upstreams` |
-| `oci.upstreams` | none, at least one | Registries to cache, by the first path segment clients use |
+| `oci.upstreams` | none | Registries to cache, by the first path segment clients use. There must be an upstream or a hosted prefix |
 | `oci.upstreams.<name>.url` | none, required | The registry's `https` or `http` address, with no path and no credentials |
 | `oci.upstreams.<name>.credentials_file` | none | Absolute path of a file with one line, `username:password`. Without it larder pulls anonymously |
 | `oci.upstreams.<name>.trace` | `false` | Send the W3C `traceparent` header to this upstream. Only for registries you run |
+| `oci.hosted` | none | Prefixes of the repositories clients push to, such as `autobutler/`. Each ends in a slash, and none may start with the name of an upstream; see [below](#pushing) |
 | `auth.issuers`, `auth.rules` | none | Logins from GitHub Actions and Kubernetes; see [below](#logins-without-a-stored-token) |
 
 No secret goes in this file. Each `_file` setting names a file the platform provides, such as a mounted Kubernetes
@@ -62,7 +64,7 @@ Larder keeps nothing on local disk. Any number of servers can share one database
 another cached. A server that is killed while it stores something can leave an object nothing uses; larder does not
 remove those yet. Set a lifecycle rule on the bucket that aborts unfinished multipart uploads after a day.
 
-Each upload holds up to 16 MiB in memory.
+Each upload holds up to 16 MiB in memory. That goes for what clients push and for what larder fetches.
 
 ## Encryption keys
 
@@ -85,7 +87,9 @@ On its first start larder creates a data key in the database. Objects are encryp
 root key. A server whose root key does not open every data key refuses to start.
 
 An object that was changed in the bucket is refused with status 500, and `larder.integrity.failures{source="storage"}`
-rises. The log names the object. Remove it from the bucket and larder fetches the content again.
+rises. The log names the object. Remove a cached one from the bucket and larder fetches the content again. A hosted one
+has no other source: restore it, or delete its row in `objects` and push it again. Larder reports a hosted object that is
+missing from the bucket the same way.
 
 To read an object without larder, save the `wrapped` column of its `data_keys` row to a file, then use the `age` tool:
 
@@ -114,7 +118,7 @@ A name in `--read`, `--push` or a rule is one of:
 - a prefix that ends in a slash, such as `docker.io/library/`
 - one full name, such as `docker.io/library/alpine`
 
-Access to push includes access to read. Larder does not accept pushes yet.
+Access to push includes access to read and to delete.
 
 ### Logins without a stored token
 
@@ -210,6 +214,29 @@ larder doctor --config larder.yaml --wait-config
 
 `doctor` compares the two files it reads with what the running servers use, so it needs the same configuration file as
 they have. A server that was killed counts as running for one more minute.
+
+## Pushing
+
+Clients push images, charts and other OCI artifacts to repositories under a prefix from `oci.hosted`:
+
+```sh
+larder token create --config larder.yaml --name alice --push autobutler/
+docker login larder.example.com
+docker push larder.example.com/autobutler/quark/runner:v1
+helm push quark-1.0.0.tgz oci://larder.example.com/autobutler/charts
+cosign sign larder.example.com/autobutler/quark/runner@sha256:...
+```
+
+- The minimum age does not apply to hosted names.
+- Larder never looks a hosted name up anywhere else. One that does not exist is a 404.
+- A name under an upstream cannot be pushed to, whatever the token allows.
+- A manifest is accepted once its repository has every blob and manifest it names.
+- A tag can be moved at any time. Deleting a tag keeps its manifest, and deleting a manifest removes its tags.
+- Digests must be SHA-256.
+
+Each request of an upload may reach another server. When one fails, only that request's bytes are lost, and the client
+sends them again. Larder does not yet remove deleted content from the bucket, nor uploads that clients never finish
+([issue 13](https://github.com/autobutler-org/larder/issues/13)).
 
 ## Pulling
 

@@ -41,6 +41,7 @@ type instruments struct {
 	ageDecisions    metric.Int64Counter
 	activeRequests  metric.Int64UpDownCounter
 	activeFetches   metric.Int64UpDownCounter
+	activeUploads   metric.Int64UpDownCounter
 	bucketRequests  metric.Int64UpDownCounter
 }
 
@@ -74,6 +75,7 @@ func newInstruments(m metric.Meter) (*instruments, error) {
 		ageDecisions:    counter("larder.age_gate.decisions", "{decision}", "Decisions of the age gate."),
 		activeRequests:  active("http.server.active_requests", "{request}", "HTTP server requests in progress."),
 		activeFetches:   active("larder.fetches.active", "{fetch}", "Fetches from upstreams in progress."),
+		activeUploads:   active("larder.uploads.active", "{upload}", "Blobs, or chunks of them, being received from clients."),
 		bucketRequests:  active("larder.bucket.requests.active", "{request}", "Requests to the bucket in progress or waiting for a connection."),
 	}
 	if err := errors.Join(errs...); err != nil {
@@ -126,6 +128,14 @@ func (t *Telemetry) Fetch(ctx context.Context, upstream string) func() {
 	return func() { t.instruments.activeFetches.Add(ctx, -1, attrs) }
 }
 
+// Upload marks a blob, or a chunk of one, as being received until the result is
+// called.
+func (t *Telemetry) Upload(ctx context.Context) func() {
+	ctx = context.WithoutCancel(ctx)
+	t.instruments.activeUploads.Add(ctx, 1)
+	return func() { t.instruments.activeUploads.Add(ctx, -1) }
+}
+
 // BucketTransport counts the requests to the bucket from their start until
 // their body is closed.
 func (t *Telemetry) BucketTransport(next http.RoundTripper) http.RoundTripper {
@@ -153,9 +163,10 @@ func (b bucketTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 // export of every other metric.
 const watchTimeout = 5 * time.Second
 
-// WatchStorage reports, at each collection, the size of the cached objects,
-// pool's connections, and the most requests to the bucket allowed at once.
-func (t *Telemetry) WatchStorage(cached func(context.Context) (int64, error), pool *pgxpool.Pool, bucketLimit int64) error {
+// WatchStorage reports, at each collection, the size of the cached and the
+// hosted objects, pool's connections, and the most requests to the bucket
+// allowed at once.
+func (t *Telemetry) WatchStorage(sizes func(context.Context) (cached, hosted int64, err error), pool *pgxpool.Pool, bucketLimit int64) error {
 	m := t.instruments.meter
 	usage, err1 := m.Int64ObservableGauge("larder.storage.usage", metric.WithUnit("By"), metric.WithDescription("Bytes stored in the bucket."))
 	limit, err2 := m.Int64ObservableUpDownCounter("larder.bucket.requests.limit", metric.WithUnit("{request}"), metric.WithDescription("The most requests to the bucket at once."))
@@ -179,10 +190,11 @@ func (t *Telemetry) WatchStorage(cached func(context.Context) (int64, error), po
 		done := t.StorageOperation(ctx, BackendPostgres, "measure")
 		// ponytail: sums every row at each export. Keep a running total if the
 		// table grows past what that costs.
-		size, err := cached(ctx)
+		cached, hosted, err := sizes(ctx)
 		done(err)
 		if err == nil {
-			o.ObserveInt64(usage, size, metric.WithAttributes(attribute.String("kind", "cache")))
+			o.ObserveInt64(usage, cached, metric.WithAttributes(attribute.String("kind", "cache")))
+			o.ObserveInt64(usage, hosted, metric.WithAttributes(attribute.String("kind", "hosted")))
 		}
 		// Not returned: the failed operation is already counted, and an error
 		// here would be logged as a failed export.

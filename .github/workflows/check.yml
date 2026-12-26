@@ -59,8 +59,8 @@ jobs:
       - run: make services/up
       - run: make test/services
 
-  # A real pull from Docker Hub with the Docker CLI.
-  docker-pull:
+  # The suite of the OCI distribution specification.
+  conformance:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -68,6 +68,22 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+      - run: make services/up
+      - run: make test/conformance
+
+  # A real pull from Docker Hub with the Docker CLI, and pushes with docker,
+  # buildx, helm and cosign. The runner has all but cosign.
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.7
       - run: make services/up
       - run: make test/docker
 

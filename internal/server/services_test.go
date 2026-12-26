@@ -30,8 +30,9 @@ type services struct {
 	// token gives access to everything. The harness sends it unless a test
 	// sets its own login.
 	token string
-	// auth goes into the configuration.
-	auth config.Auth
+	// auth and hosted go into the configuration.
+	auth   config.Auth
+	hosted []string
 	// ageGate goes into the configuration too. Without a mode it observes, so
 	// a test about something else can pull at once.
 	ageGate config.AgeGate
@@ -41,14 +42,14 @@ type services struct {
 
 func newServices(t *testing.T) services {
 	t.Helper()
-	s := services{databaseURL: testenv.Postgres(t), rootKey: filepath.Join(t.TempDir(), "root.key"), bucket: testenv.NewBucket(t)}
+	s := services{hosted: []string{"ours/"}, databaseURL: testenv.Postgres(t), rootKey: filepath.Join(t.TempDir(), "root.key"), bucket: testenv.NewBucket(t)}
 	if err := keys.Generate(s.rootKey); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := db.Migrate(t.Context(), s.pool(t)); err != nil {
 		t.Fatal(err)
 	}
-	s.token, _ = s.create(t, "tester", auth.Access{Read: []string{"*"}}, time.Hour)
+	s.token, _ = s.create(t, "tester", auth.Access{Push: []string{"*"}}, time.Hour)
 	return s
 }
 
@@ -102,7 +103,7 @@ func (s services) config(t *testing.T, upstreams map[string]config.Upstream) con
 		Storage:    config.Storage{Endpoint: s.bucket.Endpoint, Region: "us-east-1", Bucket: s.bucket.Name, CredentialsFile: credentials},
 		Encryption: config.Encryption{RootKeyFiles: []string{s.rootKey}},
 		AgeGate:    s.ageGate,
-		OCI:        config.OCI{Upstreams: upstreams, Trusted: s.trusted},
+		OCI:        config.OCI{Upstreams: upstreams, Trusted: s.trusted, Hosted: s.hosted},
 		Auth:       s.auth,
 	}
 }

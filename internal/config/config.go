@@ -153,6 +153,9 @@ type OCI struct {
 	// Upstreams are the registries to cache, by the first path segment
 	// clients use for them, such as docker.io.
 	Upstreams map[string]Upstream `yaml:"upstreams"`
+	// Hosted are prefixes of repositories that clients push to, such as
+	// autobutler/. They are never fetched from anywhere.
+	Hosted []string `yaml:"hosted"`
 }
 
 // Upstream is one remote registry.
@@ -168,6 +171,7 @@ type Upstream struct {
 
 var (
 	unknownKey   = regexp.MustCompile(`field (\S+) not found in type \S+`)
+	hostedPrefix = regexp.MustCompile(`^([a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*/)+$`)
 	upstreamName = regexp.MustCompile(`^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]+)?$`)
 )
 
@@ -216,8 +220,17 @@ func (c Config) validate() error {
 			errs = append(errs, errors.New("encryption.recovery_recipient must be a post-quantum age public key, which starts with age1pq1"))
 		}
 	}
-	if len(c.OCI.Upstreams) == 0 {
-		errs = append(errs, errors.New("oci.upstreams needs at least one registry, for example docker.io: {url: https://registry-1.docker.io}"))
+	if len(c.OCI.Upstreams)+len(c.OCI.Hosted) == 0 {
+		errs = append(errs, errors.New("oci.upstreams needs at least one registry, for example docker.io: {url: https://registry-1.docker.io}, unless oci.hosted has a prefix"))
+	}
+	for _, prefix := range c.OCI.Hosted {
+		if !hostedPrefix.MatchString(prefix) {
+			errs = append(errs, fmt.Errorf("oci.hosted: %q must be a prefix in lowercase that ends in a slash, such as autobutler/", prefix))
+		}
+		first, _, _ := strings.Cut(prefix, "/")
+		if _, ok := c.OCI.Upstreams[first]; ok {
+			errs = append(errs, fmt.Errorf("oci.hosted: %q cannot be hosted, because %s is in oci.upstreams", prefix, first))
+		}
 	}
 	errs = append(errs, c.checkAgeGate())
 	names := make([]string, 0, len(c.OCI.Upstreams))

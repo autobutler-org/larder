@@ -216,7 +216,13 @@ func (l *larder) get(t *testing.T, path string, header ...string) (*http.Respons
 
 func (l *larder) do(t *testing.T, method, path string, header ...string) (*http.Response, []byte) {
 	t.Helper()
-	req, err := http.NewRequestWithContext(t.Context(), method, l.URL+path, nil)
+	return l.send(t, method, path, nil, header...)
+}
+
+// send makes a request with a body.
+func (l *larder) send(t *testing.T, method, path string, content io.Reader, header ...string) (*http.Response, []byte) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), method, l.URL+path, content)
 	if err != nil {
 		t.Fatal(err)
 	}
