@@ -58,6 +58,10 @@ func (g *Gate) Require(next http.Handler) http.Handler {
 			w.Header().Set("Docker-Distribution-Api-Version", "registry/2.0")
 			challenge = func() { g.challenge(w, r, "", "") }
 		}
+		if strings.HasPrefix(r.URL.Path, "/go/") {
+			info := telemetry.Describe(r.Context())
+			info.Protocol, info.Operation, info.Route = "go", "login", "/go/{other}"
+		}
 		caller, ok := g.check(w, r, challenge)
 		if !ok {
 			return

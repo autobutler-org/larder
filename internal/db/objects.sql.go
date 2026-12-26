@@ -86,12 +86,13 @@ func (q *Queries) FindContent(ctx context.Context, arg FindContentParams) (FindC
 }
 
 const finishObject = `-- name: FinishObject :exec
-UPDATE objects SET state = 'ready', size = $1::bigint, header_sha256 = $2::bytea, mac = $3::bytea
-WHERE objects.name = $4 AND objects.state = 'writing'
-    AND NOT EXISTS (SELECT 1 FROM objects AS other WHERE other.digest = objects.digest AND other.state = 'ready')
+UPDATE objects SET state = 'ready', digest = $1::text, size = $2::bigint, header_sha256 = $3::bytea, mac = $4::bytea
+WHERE objects.name = $5 AND objects.state = 'writing'
+    AND NOT EXISTS (SELECT 1 FROM objects AS other WHERE other.digest = $1::text AND other.state = 'ready')
 `
 
 type FinishObjectParams struct {
+	Digest       string
 	Size         int64
 	HeaderSha256 []byte
 	Mac          []byte
@@ -99,9 +100,10 @@ type FinishObjectParams struct {
 }
 
 // Does nothing when the digest already has a ready object. Call it after
-// LockDigest.
+// LockDigest. The digest may have been unknown until now.
 func (q *Queries) FinishObject(ctx context.Context, arg FinishObjectParams) error {
 	_, err := q.db.Exec(ctx, finishObject,
+		arg.Digest,
 		arg.Size,
 		arg.HeaderSha256,
 		arg.Mac,

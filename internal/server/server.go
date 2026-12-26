@@ -16,6 +16,8 @@ import (
 	"github.com/autobutler-org/larder/internal/auth"
 	"github.com/autobutler-org/larder/internal/config"
 	"github.com/autobutler-org/larder/internal/db"
+	"github.com/autobutler-org/larder/internal/goindex"
+	"github.com/autobutler-org/larder/internal/goproxy"
 	"github.com/autobutler-org/larder/internal/login"
 	"github.com/autobutler-org/larder/internal/oci"
 	"github.com/autobutler-org/larder/internal/registry"
@@ -31,13 +33,15 @@ type Server struct {
 	store *store.Store
 	reg   *registry.Registry
 	tel   *telemetry.Telemetry
+	// index is nil when larder serves no Go modules.
+	index *goindex.Reader
 	// id is what the other servers know this one by, and hash what its
 	// configuration is. mu keeps announcements of hash in order.
 	id   string
 	mu   sync.Mutex
 	hash string
 	stop context.CancelFunc
-	done chan struct{}
+	done sync.WaitGroup
 }
 
 // New connects to the database and the bucket and returns a server for cfg.
@@ -51,7 +55,7 @@ func New(ctx context.Context, cfg config.Config, tel *telemetry.Telemetry) (*Ser
 		st.Close()
 		return nil, err
 	}
-	reg, err := registry.New(cfg.OCI, policy, st, tel)
+	reg, err := registry.New(cfg.OCI, cfg.Go, policy, st, tel)
 	if err != nil {
 		st.Close()
 		return nil, err
@@ -73,6 +77,14 @@ func New(ctx context.Context, cfg config.Config, tel *telemetry.Telemetry) (*Ser
 	// Every path needs a login unless it is listed here without one.
 	mux.Handle("/", gate.Require(http.NotFoundHandler()))
 	mux.Handle("/v2/", oci.Handler(reg, gate))
+	var index *goindex.Reader
+	if cfg.Go != nil {
+		if index, err = goindex.New(*cfg.Go, policy.MinAge, st, tel); err != nil {
+			st.Close()
+			return nil, err
+		}
+		mux.Handle(goproxy.Prefix, goproxy.Handler(reg, gate))
+	}
 	mux.HandleFunc(login.TokenPath, gate.Token)
 	mux.HandleFunc(login.OIDCPath, gate.Exchange)
 	// Neither probe depends on Postgres or the bucket. Every server shares
@@ -85,10 +97,13 @@ func New(ctx context.Context, cfg config.Config, tel *telemetry.Telemetry) (*Ser
 		})
 	}
 	mux.Handle("GET /v1/larder/health", gate.Require(health(st)))
-	s := &Server{Handler: tel.Middleware(mux), cfg: cfg, store: st, reg: reg, tel: tel, id: rand.Text(), done: make(chan struct{})}
+	s := &Server{Handler: tel.Middleware(mux), cfg: cfg, store: st, reg: reg, tel: tel, index: index, id: rand.Text()}
 	err = s.announce(ctx, hash)
 	if err == nil {
 		err = tel.WatchReplicas(db.New(st.Database()).CountConfigs)
+	}
+	if err == nil && index != nil {
+		err = tel.WatchJob("go_index", st.GoIndexAge)
 	}
 	if err != nil {
 		st.Close()
@@ -96,7 +111,10 @@ func New(ctx context.Context, cfg config.Config, tel *telemetry.Telemetry) (*Ser
 	}
 	running, stop := context.WithCancel(context.WithoutCancel(ctx))
 	s.stop = stop
-	go s.keepAnnouncing(running)
+	s.done.Go(func() { s.keepAnnouncing(running) })
+	if s.index != nil {
+		s.done.Go(func() { s.index.Run(running) })
+	}
 	return s, nil
 }
 
@@ -143,7 +161,6 @@ func (s *Server) announce(ctx context.Context, hash string) error {
 }
 
 func (s *Server) keepAnnouncing(ctx context.Context) {
-	defer close(s.done)
 	ticker := time.NewTicker(replica.Interval)
 	defer ticker.Stop()
 	for {
@@ -183,7 +200,7 @@ func (s *Server) StopFetches() { s.reg.Close() }
 // telemetry is shut down, which reads the connection counts once more.
 func (s *Server) Close() {
 	s.stop()
-	<-s.done
+	s.done.Wait()
 	// If this fails, the others take it as gone in a minute.
 	_ = replica.Leave(context.Background(), s.store.Database(), s.id)
 	s.store.Close()

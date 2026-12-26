@@ -38,7 +38,9 @@ type services struct {
 	// a test about something else can pull at once.
 	ageGate config.AgeGate
 	trusted []string
-	bucket  testenv.Bucket
+	// golang goes into the configuration as well.
+	golang *config.Go
+	bucket testenv.Bucket
 }
 
 func newServices(t *testing.T) services {
@@ -105,6 +107,7 @@ func (s services) config(t *testing.T, upstreams map[string]config.Upstream) con
 		Encryption: config.Encryption{RootKeyFiles: []string{s.rootKey}},
 		AgeGate:    s.ageGate,
 		OCI:        config.OCI{Upstreams: upstreams, Trusted: s.trusted, FreshFor: config.Duration(s.freshFor)},
+		Go:         s.golang,
 		Auth:       s.auth,
 	}
 }

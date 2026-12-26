@@ -39,6 +39,33 @@ type Fetch struct {
 	Until      time.Time
 }
 
+type GoIndex struct {
+	Module   string
+	Version  string
+	CachedAt time.Time
+	DataKey  int64
+	Mac      []byte
+}
+
+type GoIndexState struct {
+	One         bool
+	Since       time.Time
+	Until       time.Time
+	Ready       bool
+	DataKey     int64
+	Mac         []byte
+	SucceededAt time.Time
+}
+
+type GoVersion struct {
+	Module      string
+	Version     string
+	FirstSeen   time.Time
+	CommittedAt time.Time
+	DataKey     int64
+	Mac         []byte
+}
+
 type Manifest struct {
 	Upstream   string
 	Repository string

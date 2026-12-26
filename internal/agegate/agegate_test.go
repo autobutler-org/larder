@@ -94,8 +94,8 @@ deny:
 	for _, tt := range []struct{ name, old, replacement, want string }{
 		{"no digest", `digest: "` + digest + `", reason: first`, "reason: first", "allow[0]: digest"},
 		{"short digest", digest + `", reason: first`, `sha256:11", reason: first`, "allow[0]: digest"},
-		{"a tag for a digest", `digest: "` + digest + `", reason: first`, "version: latest, reason: first", "field version not found"},
-		{"any version", `digest: "` + digest + `", reason: first`, `version: "*", reason: first`, "field version not found"},
+		{"a tag for a digest", `digest: "` + digest + `", reason: first`, "version: latest, reason: first", "allow[0]: digest"},
+		{"any version", `digest: "` + digest + `", reason: first`, `version: "*", reason: first`, "allow[0]: digest"},
 		{"no reason", "reason: first use, ", "", "allow[0]: reason"},
 		{"blank reason", "reason: first use", `reason: " "`, "allow[0]: reason"},
 		{"no approver", "approved_by: alice, expires: 2027-01-31", "expires: 2027-01-31", "allow[0]: approved_by"},
@@ -106,8 +106,8 @@ deny:
 		{"name without a registry", "docker.io/library/caddy, digest: \"" + digest, "caddy, digest: \"" + digest, "allow[0]: name"},
 		{"unknown protocol", "{protocol: oci", "{protocol: npm", "allow[0]: protocol"},
 		{"unknown key", "approved_by: alice", "approved: alice", "approved"},
-		{"deny without a digest", `version: "*", `, "", "deny[0]: set digest"},
-		{"deny a tag", `version: "*"`, "version: latest", "deny[0]: set digest"},
+		{"deny without a digest", `version: "*", `, "", "deny[0]: digest"},
+		{"deny a tag", `version: "*"`, "version: latest", "deny[0]: digest"},
 		{"deny without a reason", `"*", reason: malware report`, `"*"`, "deny[0]: reason"},
 		{"two documents", "\ndeny:", "\n---\ndeny:", "more than one"},
 	} {
@@ -120,5 +120,50 @@ deny:
 				t.Errorf("got %v, want it to contain %q", err, tt.want)
 			}
 		})
+	}
+}
+
+func TestGoModules(t *testing.T) {
+	const good = `
+allow:
+  - {protocol: go, name: golang.org/toolchain, version: v0.0.1-go1.27.9.linux-amd64, reason: CVE-2026-0000, approved_by: alice, expires: 2027-01-08}
+deny:
+  - {protocol: go, name: github.com/Evil/lib, version: v1.2.3, reason: malware report}
+  - {protocol: go, name: github.com/evil/all, version: "*", reason: malware report}
+`
+	e, err := ParseExceptions([]byte(good), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Trusted names are images, whatever a module is called.
+	p := Policy{Mode: Enforce, MinAge: 7 * day, Trusted: []string{"github.com/ours/"}, Exceptions: e}
+	for _, tt := range []struct {
+		name, version string
+		released      time.Time
+		want          Verdict
+	}{
+		{"golang.org/toolchain", "v0.0.1-go1.27.9.linux-amd64", now, Exception},
+		{"golang.org/toolchain", "v0.0.1-go1.27.9.darwin-arm64", now, Refuse},
+		{"github.com/Evil/lib", "v1.2.3", now.Add(-30 * day), Reject},
+		{"github.com/Evil/lib", "v1.2.4", now.Add(-30 * day), Accept},
+		{"github.com/evil/all", "v9.0.0", now.Add(-30 * day), Reject},
+		{"github.com/ours/lib", "v1.0.0", time.Time{}, Refuse},
+	} {
+		if d := p.Decide(now, Item{Go, tt.name, tt.version, tt.released}); d.Verdict != tt.want {
+			t.Errorf("%s %s: %s, want %s", tt.name, tt.version, d.Verdict, tt.want)
+		}
+	}
+	for _, tt := range []struct{ name, old, replacement, want string }{
+		{"any version", "v0.0.1-go1.27.9.linux-amd64", "'*'", "allow[0]: version"},
+		{"no version", "version: v0.0.1-go1.27.9.linux-amd64, ", "", "allow[0]: version"},
+		{"short version", "v0.0.1-go1.27.9.linux-amd64", "v1.2", "allow[0]: version"},
+		{"digest too", "version: v1.2.3", "version: v1.2.3, digest: '" + digest + "'", "deny[0]: version"},
+		{"another major version", "v1.2.3", "v2.0.0", "deny[0]: version"},
+		{"no module path", "github.com/evil/all", "evil", "deny[1]: name"},
+	} {
+		text := strings.Replace(good, tt.old, tt.replacement, 1)
+		if _, err := ParseExceptions([]byte(text), now); err == nil || !strings.Contains(err.Error(), tt.want) {
+			t.Errorf("%s: got %v, want it to contain %q", tt.name, err, tt.want)
+		}
 	}
 }

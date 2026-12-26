@@ -6,12 +6,14 @@ package config
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -37,7 +39,9 @@ type Config struct {
 	Encryption Encryption `yaml:"encryption"`
 	AgeGate    AgeGate    `yaml:"age_gate"`
 	OCI        OCI        `yaml:"oci"`
-	Auth       Auth       `yaml:"auth"`
+	// Go is nil when larder serves no Go modules.
+	Go   *Go  `yaml:"go"`
+	Auth Auth `yaml:"auth"`
 }
 
 // TLS is the server's certificate. Without one larder speaks plain HTTP.
@@ -171,6 +175,48 @@ type Upstream struct {
 	MaxFetches int `yaml:"max_fetches"`
 }
 
+// Go configures the Go module proxy.
+type Go struct {
+	// URL is the module mirror to cache.
+	URL string `yaml:"url"`
+	// Index is the server that says when the mirror first had each version.
+	Index string `yaml:"index"`
+	// SumDB is the checksum database to pass on, as GOSUMDB names it: a name,
+	// and an address if that is not https:// and the name.
+	SumDB string `yaml:"sumdb"`
+	// Private are patterns, as in GOPRIVATE, of modules that are never asked
+	// for upstream.
+	Private []string `yaml:"private"`
+}
+
+// The names of the servers behind Go, in metrics. No registry may have them.
+const (
+	GoMirror = "go"
+	GoIndex  = "go-index"
+	GoSumDB  = "go-sumdb"
+)
+
+// Checksums returns the name and the address of the checksum database.
+func (g Go) Checksums() (name, address string) {
+	name, address, _ = strings.Cut(g.SumDB, " ")
+	return name, cmp.Or(address, "https://"+name)
+}
+
+func (g Go) validate() error {
+	errs := []error{checkURL("go.url", g.URL, "https://proxy.golang.org"), checkURL("go.index", g.Index, "https://index.golang.org")}
+	name, address := g.Checksums()
+	if !upstreamName.MatchString(name) {
+		errs = append(errs, errors.New("go.sumdb must be the name of a checksum database, such as sum.golang.org, and can have its address after a space"))
+	}
+	errs = append(errs, checkURL("go.sumdb", address, "https://sum.golang.org"))
+	for _, pattern := range g.Private {
+		if _, err := path.Match(pattern, ""); err != nil || pattern == "" || strings.Contains(pattern, ",") {
+			errs = append(errs, fmt.Errorf("go.private: %q must be one module path or a pattern, such as github.com/autobutler-org/private-*", pattern))
+		}
+	}
+	return errors.Join(errs...)
+}
+
 // DefaultMaxFetches is the limit of an upstream that sets none. Each fetch can
 // hold 16 MiB in memory.
 const DefaultMaxFetches = 16
@@ -201,6 +247,10 @@ func Parse(raw []byte) (Config, error) {
 	}
 	if err := dec.Decode(new(yaml.Node)); !errors.Is(err, io.EOF) {
 		return Config{}, errors.New("the file holds more than one YAML document; keep one")
+	}
+	if cfg.Go != nil {
+		cfg.Go.Index = cmp.Or(cfg.Go.Index, "https://index.golang.org")
+		cfg.Go.SumDB = cmp.Or(cfg.Go.SumDB, "sum.golang.org")
 	}
 	if err := cfg.validate(); err != nil {
 		return Config{}, err
@@ -235,6 +285,9 @@ func (c Config) validate() error {
 		errs = append(errs, errors.New("oci.fresh_for must be a time such as 5m, at most 7d"))
 	}
 	errs = append(errs, c.checkAgeGate())
+	if c.Go != nil {
+		errs = append(errs, c.Go.validate())
+	}
 	names := make([]string, 0, len(c.OCI.Upstreams))
 	for name := range c.OCI.Upstreams {
 		names = append(names, name)
@@ -243,6 +296,9 @@ func (c Config) validate() error {
 	for _, name := range names {
 		if !upstreamName.MatchString(name) {
 			errs = append(errs, fmt.Errorf("oci.upstreams: %q is not a registry name such as docker.io", name))
+		}
+		if slices.Contains([]string{GoMirror, GoIndex, GoSumDB}, name) {
+			errs = append(errs, fmt.Errorf("oci.upstreams: the name %q is taken by Go modules; use another", name))
 		}
 		if err := c.OCI.Upstreams[name].validate(); err != nil {
 			errs = append(errs, fmt.Errorf("oci.upstreams: %s: %w", name, err))
@@ -400,10 +456,13 @@ func (r Rule) validate(issuerURL string) error {
 	return nil
 }
 
+// goAccess matches entries for Go modules. Their paths can have capitals.
+var goAccess = regexp.MustCompile(`^go/([A-Za-z0-9._~-]+/)*([A-Za-z0-9._~-]+)?$`)
+
 // CheckAccess checks one entry of a list of names someone may read or push:
 // "*" for everything, a prefix that ends in a slash, or one full name.
 func CheckAccess(name string) error {
-	if name != "*" && !accessName.MatchString(name) {
+	if name != "*" && !accessName.MatchString(name) && !goAccess.MatchString(name) {
 		return fmt.Errorf("access %q must be * for everything, a prefix that ends in a slash such as docker.io/library/, or one full name such as docker.io/library/alpine", name)
 	}
 	return nil

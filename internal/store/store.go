@@ -326,20 +326,21 @@ func (s *Store) Get(ctx context.Context, key Key) (*Content, error) {
 }
 
 // Save reads content to its end, stores it as what the leased item is, and ends
-// the lease. digest is the item's own, or what its tag points to. size is the
+// the lease. digest is the item's own, or what its tag points to, or empty if
+// nothing says what it must be: then it is the digest of the bytes. size is the
 // number of bytes r will give, or -1. When it fails it stores nothing: with
 // ErrDigestMismatch if the bytes do not have the digest, with ErrLeaseLost if
 // the lease ran out, and with a *SourceError if reading from r failed. Only
 // ErrLeaseLost and ErrDamaged end the lease.
 func (l *Lease) Save(ctx context.Context, digest, mediaType string, size int64, r io.Reader) error {
-	s, key := l.store, l.Item.Key(digest)
+	s := l.store
 	name := "o/" + rand.Text()
 	var current db.CurrentDataKeyRow
 	if err := s.query(ctx, "begin", func(ctx context.Context, q *db.Queries) (err error) {
 		if current, err = q.CurrentDataKey(ctx); err != nil {
 			return err
 		}
-		return q.BeginObject(ctx, db.BeginObjectParams{Name: name, Digest: key.Digest, DataKey: current.ID})
+		return q.BeginObject(ctx, db.BeginObjectParams{Name: name, Digest: digest, DataKey: current.ID})
 	}); err != nil {
 		return err
 	}
@@ -373,10 +374,15 @@ func (l *Lease) Save(ctx context.Context, digest, mediaType string, size int64, 
 		s.discard(ctx, name)
 		return fmt.Errorf("%w: write %s: %w", ErrBucket, name, err)
 	}
-	if "sha256:"+hex.EncodeToString(hash.Sum(nil)) != key.Digest {
+	got := "sha256:" + hex.EncodeToString(hash.Sum(nil))
+	if digest == "" {
+		digest = got
+	}
+	if got != digest {
 		s.discard(ctx, name)
 		return ErrDigestMismatch
 	}
+	key := l.Item.Key(digest)
 
 	var kept string
 	forged := false
@@ -391,7 +397,7 @@ func (l *Lease) Save(ctx context.Context, digest, mediaType string, size int64, 
 			if err := held(q.EndFetch(ctx, l.fence)); err != nil {
 				return err
 			}
-			if err := q.FinishObject(ctx, db.FinishObjectParams{Name: name, Size: src.n, HeaderSha256: header[:], Mac: dataKey.Sign(objectFields(name, key.Digest, src.n, header[:])...)}); err != nil {
+			if err := q.FinishObject(ctx, db.FinishObjectParams{Name: name, Digest: key.Digest, Size: src.n, HeaderSha256: header[:], Mac: dataKey.Sign(objectFields(name, key.Digest, src.n, header[:])...)}); err != nil {
 				return err
 			}
 			ready, err := q.ReadyObject(ctx, key.Digest)

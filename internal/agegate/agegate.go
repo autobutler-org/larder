@@ -6,6 +6,7 @@
 package agegate
 
 import (
+	"cmp"
 	"slices"
 	"strconv"
 	"time"
@@ -13,8 +14,13 @@ import (
 	"github.com/autobutler-org/larder/internal/config"
 )
 
-// OCI is the protocol of container images. A version of one is a digest.
-const OCI = "oci"
+// The protocols. Their values are metric labels.
+const (
+	// OCI is for container images. A version of one is a digest.
+	OCI = "oci"
+	// Go is for Go modules, named by their path.
+	Go = "go"
+)
 
 // Modes, as the configuration names them.
 const (
@@ -41,7 +47,7 @@ const (
 type Policy struct {
 	Mode   string
 	MinAge time.Duration
-	// Trusted lists names and prefixes that need no age.
+	// Trusted lists names and prefixes of images that need no age.
 	Trusted    []string
 	Exceptions Exceptions
 }
@@ -69,18 +75,18 @@ type Decision struct {
 func (p Policy) Decide(now time.Time, item Item) Decision {
 	d := Decision{Item: item, Verdict: Refuse, Mode: p.Mode, MinAge: p.MinAge}
 	for _, e := range p.Exceptions.Deny {
-		if e.Protocol == item.Protocol && e.Name == item.Name && (e.Version == "*" || e.Digest == item.Version) {
+		if e.Protocol == item.Protocol && e.Name == item.Name && (e.Version == "*" || cmp.Or(e.Digest, e.Version) == item.Version) {
 			d.Verdict, d.Reason = Reject, e.Reason
 			return d
 		}
 	}
 	for _, e := range p.Exceptions.Allow {
-		if e.Protocol == item.Protocol && e.Name == item.Name && e.Digest == item.Version && now.Before(e.Expires) {
+		if e.Protocol == item.Protocol && e.Name == item.Name && cmp.Or(e.Digest, e.Version) == item.Version && now.Before(e.Expires) {
 			d.Verdict, d.Reason, d.ApprovedBy, d.Expires = Exception, e.Reason, e.ApprovedBy, e.Expires
 			return d
 		}
 	}
-	if config.Covers(p.Trusted, item.Name) || !item.Released.IsZero() && now.Sub(item.Released) >= p.MinAge {
+	if item.Protocol == OCI && config.Covers(p.Trusted, item.Name) || !item.Released.IsZero() && now.Sub(item.Released) >= p.MinAge {
 		d.Verdict = Accept
 	}
 	return d
@@ -107,10 +113,17 @@ func (d Decision) Message() string {
 	switch {
 	case d.Verdict == Reject:
 		return what + " is denied by the exceptions file: " + d.Reason
+	case d.Released.IsZero() && d.Protocol == Go:
+		return what + " is new to larder, which serves it once the Go index shows that it is old enough (minimum age " + age(d.MinAge) +
+			"). Try again in a few minutes." + urgent
 	case d.Released.IsZero():
 		return what + " has no known release: larder has not seen an allowed manifest that names it, or cannot trust its record. Pull the image by its tag or by the digest of its manifest." + urgent
 	}
-	return what + " was first seen " + d.Released.UTC().Format(time.RFC3339) + " and is available after " +
+	verb := " was first seen "
+	if d.Protocol == Go {
+		verb = " was published "
+	}
+	return what + verb + d.Released.UTC().Format(time.RFC3339) + " and is available after " +
 		d.Available().UTC().Format(time.RFC3339) + " (minimum age " + age(d.MinAge) + ")." + urgent
 }
 

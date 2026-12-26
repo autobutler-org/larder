@@ -163,7 +163,7 @@ func TestEverythingButTheProbesNeedsALogin(t *testing.T) {
 	for _, login := range []string{"", "Bearer ", "Bearer nonsense", "Basic bm9uc2Vuc2U6bm9uc2Vuc2U=", "Digest x"} {
 		for _, path := range []string{
 			"/", "/nowhere", "/v2", "/v2/", "/v2/nowhere", "/v2/a.io/r/manifests/latest", "/v2/a.io/r/blobs/" + digest,
-			"/v2/a.io/r/blobs/bad", "/v1/larder/health", "/token", "//healthz/../v1/larder/health", "/healthz/x",
+			"/v2/a.io/r/blobs/bad", "/v1/larder/health", "/token", "//healthz/../v1/larder/health", "/healthz/x", "/go/", "/go/x.test/y/@v/list", "/go/sumdb/x/supported",
 		} {
 			resp, body := l.get(t, path, "Authorization", login)
 			if resp.StatusCode != http.StatusUnauthorized {
