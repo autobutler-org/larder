@@ -25,7 +25,9 @@ oci:
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `listen` | `127.0.0.1:8080` | Address to serve on. It must be a loopback address until larder has a login |
+| `listen` | `127.0.0.1:8080` | Address to serve on. Any address but a loopback one needs `tls` and `public_url`, since clients send their tokens to it |
+| `public_url` | the address a request was sent to | The `https` address clients use. Required unless `listen` is a loopback address |
+| `tls.cert_file`, `tls.key_file` | none | Absolute paths of a PEM certificate chain and its key. Larder uses renewed files without a restart, and speaks TLS 1.3 only |
 | `database.url_file` | none, required | Absolute path of a file with one line, a `postgres://` URL. Postgres 17 or later |
 | `storage.endpoint` | none, required | The `https` or `http` address of an S3-compatible service, with no path and no credentials |
 | `storage.region` | `us-east-1` | The region to sign requests for |
@@ -37,6 +39,7 @@ oci:
 | `oci.upstreams.<name>.url` | none, required | The registry's `https` or `http` address, with no path and no credentials |
 | `oci.upstreams.<name>.credentials_file` | none | Absolute path of a file with one line, `username:password`. Without it larder pulls anonymously |
 | `oci.upstreams.<name>.trace` | `false` | Send the W3C `traceparent` header to this upstream. Only for registries you run |
+| `auth.issuers`, `auth.rules` | none | Logins from GitHub Actions and Kubernetes; see [below](#logins-without-a-stored-token) |
 
 No secret goes in this file. Each `_file` setting names a file the platform provides, such as a mounted Kubernetes
 Secret. Larder reads them at startup.
@@ -82,13 +85,82 @@ age -d -i root.key -o data.key wrapped.age
 age -d -i data.key object.age
 ```
 
+## Logins
+
+Every request needs a token, except `/healthz` and `/readyz`. Clients send it as a bearer token or as the password of a
+Basic login, with any user name.
+
+```sh
+larder token create --name alice --read '*' --expires 90d
+larder token list
+larder token revoke --id <id>
+```
+
+`create` prints the token once; larder does not store it. A revoked token stops working on every server at the next
+request. These commands need the database and the root key, so run them where larder runs.
+
+A name in `--read`, `--push` or a rule is one of:
+
+- `*` for everything
+- a prefix that ends in a slash, such as `docker.io/library/`
+- one full name, such as `docker.io/library/alpine`
+
+Access to push includes access to read. Larder does not accept pushes yet.
+
+### Logins without a stored token
+
+A CI job or a pod can trade the token its platform gives it for a larder token that works for one hour:
+
+```yaml
+auth:
+  issuers:
+    - name: github
+      issuer: https://token.actions.githubusercontent.com
+      audience: https://larder.example.com
+    - name: cluster
+      issuer: https://kubernetes.default.svc.cluster.local
+      audience: https://larder.example.com
+      ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+      token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+  rules:
+    - issuer: github
+      match: {repository_id: "123456", ref: refs/heads/main}
+      push: [autobutler/quark/]
+    - issuer: cluster
+      match: {sub: "system:serviceaccount:ci-runners:errand-runner"}
+      read: ["*"]
+```
+
+```sh
+curl -sS https://larder.example.com/auth/oidc --json '{"token": "<the platform's token>"}'
+```
+
+The answer is `{"token": "...", "expires_in": 3600}`. The first rule whose claims all match decides. A value is compared
+exactly; there are no wildcards. A rule needs a claim that says who the token is for. For GitHub that is `sub`,
+`repository`, `repository_id`, `repository_owner` or `repository_owner_id`, because anyone can get a GitHub token with
+any other claim. Prefer the `_id` claims: a name can be taken by someone else after a rename.
+
+| Key of an issuer | Meaning |
+| --- | --- |
+| `name` | What logs and metrics call it: lowercase letters, digits and dashes |
+| `issuer` | The `iss` claim of its tokens, exactly. An `https` address |
+| `audience` | The `aud` claim a token must have |
+| `ca_file` | The only certificate authority to trust for the issuer. Without it, the system's |
+| `token_file` | A bearer token to send when asking for the keys, as a Kubernetes API server wants. It needs `ca_file` |
+| `keys_file` | A JSON Web Key Set to use instead of asking. For an issuer larder cannot reach. Restart larder after changing it |
+
+Larder asks an issuer for its keys at the first login. If the issuer is down, logins through it get 503 and everything
+else works. Signatures must be RS256, ES256 or ES384.
+
 ## Pulling
 
 Pull through larder by putting the upstream's name in front of the repository:
 
 ```sh
 larder migrate --config larder.yaml
+larder token create --config larder.yaml --name alice --read '*'
 larder serve --config larder.yaml
+docker login localhost:8080   # any user name, and the token as the password
 docker pull localhost:8080/docker.io/library/alpine:3.22
 ```
 

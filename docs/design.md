@@ -276,14 +276,20 @@ Fetches go only to configured hosts. Redirects are followed with a limit, never 
 
 Everything needs a login except `/healthz` and `/readyz`. There are two kinds of credential:
 
-- **Static tokens** for people and for Kubernetes pull secrets. `larder token create --name alice --read '*' --expires 90d` prints it once. The database keeps a SHA-256 of the 256-bit random value.
-- **OIDC tokens** from GitHub Actions or a Kubernetes service account. The caller posts one to `/auth/oidc` and gets a Larder token valid for one hour, limited by the first matching rule. Rules must match at least one identity claim in addition to the issuer and audience.
+- **Static tokens** for people and for Kubernetes pull secrets. `larder token create --name alice --read '*' --expires 90d` prints it once. The database never holds the token. It keeps an HMAC over the 260-bit random secret, the name, the access and the expiry, under a key that is stored encrypted to the root key. Someone who can only write to the database can delete rows, or bring back a revoked one they had copied, until it expires. They cannot make or change one.
+- **OIDC tokens** from GitHub Actions or a Kubernetes service account. The caller posts one to `/auth/oidc` and gets a Larder token valid for one hour, limited by the first matching rule. Rules must match at least one identity claim in addition to the issuer and audience. For GitHub it must be one that names the repository or its owner, because every GitHub user can get a token whose `ref` is `refs/heads/main`.
 
-A single function accepts a Larder token as a bearer token or as a Basic password, which covers npm, Go (netrc), pub and Docker. For OCI, `/v2/` answers with the usual challenge, and `/token` returns a short-lived token limited to the requested repositories.
+A single function accepts a Larder token as a bearer token or as a Basic password, which covers npm, Go (netrc), pub and Docker. For OCI, `/v2/` answers with the usual challenge, and `/token` returns a token for five minutes, limited to the requested repositories the caller may use. That token is signed and not stored. It names the login it came from, so revoking the login ends it too.
+
+**No access looks the same everywhere.** Access is checked before the upstream, the cache or the repository is looked up. A caller without it gets the same 403, or the same 401 with a scoped token, whatever exists.
+
+**TLS.** Larder refuses to listen on anything but a loopback address without a certificate and an `https` `public_url`. The challenge sends clients to `public_url`, never to the Host header, once it is set.
+
+**Issuers.** Their keys are fetched at the first login and kept for an hour. A token with an unknown key makes Larder ask again, at most once in five seconds, so nobody can use it to flood an issuer.
 
 GitHub does not give OIDC tokens to workflows from forks in the usual setup. Errand's runner pods therefore read with their service account, and only trusted branches get push rights through GitHub's token.
 
-Kubernetes nodes pull with a read-only static token in a pull secret. If the cluster's issuer keys cannot be fetched from where Larder runs, a rule can name a local key file.
+Kubernetes nodes pull with a read-only static token in a pull secret. If the cluster's issuer keys cannot be fetched from where Larder runs, the issuer's entry can name a local key file.
 
 **Fob is optional.** Larder reads its root key and credentials from files and never calls Fob. Fob may write those files or the Kubernetes Secret ahead of time. Neither needs the other to start: Larder's image is also published to GHCR, and a copy of the root or recovery key is kept outside both systems.
 

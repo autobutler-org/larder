@@ -440,6 +440,7 @@ func TestCatalog(t *testing.T) {
 	}
 	l.get(t, "/v2/a.io/r/blobs/"+unknownDigest)
 	l.get(t, "/v2/a.io/r/blobs/"+digest)
+	l.get(t, "/v2/", "Authorization", "Bearer nonsense")
 	l.flush(t)
 
 	raw, err := os.ReadFile("../../docs/observability.md")
@@ -511,7 +512,8 @@ func TestSecretsAreNotExported(t *testing.T) {
 	backing := newServices(t)
 	secrets := map[string]string{
 		"bucket key":       backing.bucket.SecretKey,
-		"client password":  "canary-client-password",
+		"static token":     backing.token,
+		"token secret":     backing.token[strings.LastIndex(backing.token, "_")+1:],
 		"client cookie":    "canary-client-cookie",
 		"client query":     "canary-client-query",
 		"client header":    "canary-client-header",
@@ -568,7 +570,7 @@ func TestSecretsAreNotExported(t *testing.T) {
 	}
 	l := backing.start(t, map[string]config.Upstream{"a.io": {URL: up.URL, CredentialsFile: credentials}})
 	header := []string{
-		"Authorization", "Basic " + base64.StdEncoding.EncodeToString([]byte("dana:"+secrets["client password"])),
+		"Authorization", "Basic " + base64.StdEncoding.EncodeToString([]byte("dana:"+secrets["static token"])),
 		"Cookie", "session=" + secrets["client cookie"], "X-Api-Key", secrets["client header"],
 		"User-Agent", secrets["client header"], "Baggage", "user=" + secrets["baggage"],
 		"Traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",

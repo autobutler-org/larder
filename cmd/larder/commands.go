@@ -39,6 +39,9 @@ func commands() []command {
 		keyGenerateCommand(),
 		migrateCommand(),
 		serveCommand(),
+		tokenCreateCommand(),
+		tokenListCommand(),
+		tokenRevokeCommand(),
 		versionCommand(),
 	}
 }
@@ -245,7 +248,11 @@ func (c command) usage() string {
 	var flags strings.Builder
 	fs.VisitAll(func(f *flag.Flag) {
 		arg, text := flag.UnquoteUsage(f)
-		fmt.Fprintf(&flags, "  --%s %s\n      %s (default %s)\n", f.Name, strings.ToUpper(arg), text, f.DefValue)
+		fmt.Fprintf(&flags, "  --%s %s\n      %s", f.Name, strings.ToUpper(arg), text)
+		if f.DefValue != "" {
+			fmt.Fprintf(&flags, " (default %s)", f.DefValue)
+		}
+		flags.WriteByte('\n')
 	})
 	usage := "Usage:\n  larder " + c.name
 	if flags.Len() == 0 {

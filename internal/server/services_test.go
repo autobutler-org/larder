@@ -12,7 +12,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/autobutler-org/larder/internal/auth"
 	"github.com/autobutler-org/larder/internal/config"
 	"github.com/autobutler-org/larder/internal/db"
 	"github.com/autobutler-org/larder/internal/keys"
@@ -25,7 +27,12 @@ import (
 type services struct {
 	databaseURL string
 	rootKey     string
-	bucket      testenv.Bucket
+	// token gives access to everything. The harness sends it unless a test
+	// sets its own login.
+	token string
+	// auth goes into the configuration.
+	auth   config.Auth
+	bucket testenv.Bucket
 }
 
 func newServices(t *testing.T) services {
@@ -37,7 +44,31 @@ func newServices(t *testing.T) services {
 	if _, _, err := db.Migrate(t.Context(), s.pool(t)); err != nil {
 		t.Fatal(err)
 	}
+	s.token, _ = s.create(t, "tester", auth.Access{Read: []string{"*"}}, time.Hour)
 	return s
+}
+
+func (s services) tokens(t *testing.T) *auth.Tokens {
+	t.Helper()
+	root, err := keys.Load([]string{s.rootKey}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokens, err := auth.Open(t.Context(), s.pool(t), root, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tokens
+}
+
+// create makes a static token.
+func (s services) create(t *testing.T, name string, access auth.Access, lifetime time.Duration) (secret, id string) {
+	t.Helper()
+	secret, token, err := s.tokens(t).Create(t.Context(), name, "", access, lifetime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return secret, token.ID
 }
 
 func (s services) pool(t *testing.T) *pgxpool.Pool {
@@ -64,6 +95,7 @@ func (s services) config(t *testing.T, upstreams map[string]config.Upstream) con
 		Storage:    config.Storage{Endpoint: s.bucket.Endpoint, Region: "us-east-1", Bucket: s.bucket.Name, CredentialsFile: credentials},
 		Encryption: config.Encryption{RootKeyFiles: []string{s.rootKey}},
 		OCI:        config.OCI{Upstreams: upstreams},
+		Auth:       s.auth,
 	}
 }
 

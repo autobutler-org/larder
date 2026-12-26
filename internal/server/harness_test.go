@@ -18,6 +18,7 @@ import (
 
 	"github.com/autobutler-org/larder/internal/config"
 	"github.com/autobutler-org/larder/internal/telemetry"
+	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
@@ -183,6 +184,7 @@ func (l *larder) do(t *testing.T, method, path string, header ...string) (*http.
 	if err != nil {
 		t.Fatal(err)
 	}
+	req.Header.Set("Authorization", "Bearer "+l.token)
 	for i := 0; i < len(header); i += 2 {
 		req.Header.Set(header[i], header[i+1])
 	}
@@ -206,7 +208,7 @@ func (l *larder) pull(t *testing.T, image string) v1.Image {
 	if err != nil {
 		t.Fatal(err)
 	}
-	img, err := remote.Image(ref)
+	img, err := remote.Image(ref, remote.WithAuth(&authn.Basic{Username: "anyone", Password: l.token}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -407,6 +409,7 @@ func (l *larder) raw(t *testing.T, path, byteRange string) (status int, body []b
 	if err != nil {
 		t.Fatal(err)
 	}
+	req.Header.Set("Authorization", "Bearer "+l.token)
 	if byteRange != "" {
 		req.Header.Set("Range", byteRange)
 	}

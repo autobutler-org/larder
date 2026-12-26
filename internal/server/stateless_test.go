@@ -195,7 +195,12 @@ func TestOutageIsServerErrorAndPasses(t *testing.T) {
 					t.Errorf("%s: %d during the outage, want 200", probe, resp.StatusCode)
 				}
 			}
-			if status, state := health(); status != http.StatusServiceUnavailable || state[name] != "unavailable" || len(state) != 2 {
+			if name == "database" {
+				// Nobody can log in, so the answer says only that.
+				if resp, body := l.get(t, "/v1/larder/health"); resp.StatusCode != http.StatusServiceUnavailable || !strings.Contains(string(body), "database is unavailable") {
+					t.Errorf("health %d %s during the outage", resp.StatusCode, body)
+				}
+			} else if status, state := health(); status != http.StatusServiceUnavailable || state[name] != "unavailable" || len(state) != 2 {
 				t.Errorf("health %d %v during the outage", status, state)
 			}
 

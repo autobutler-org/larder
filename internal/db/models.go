@@ -40,3 +40,23 @@ type Object struct {
 	HeaderSha256 []byte
 	Mac          []byte
 }
+
+type Token struct {
+	ID         string
+	Name       string
+	Issuer     string
+	ReadAccess []string
+	PushAccess []string
+	ExpiresAt  time.Time
+	CreatedAt  time.Time
+	TokenKey   int64
+	Mac        []byte
+}
+
+type TokenKey struct {
+	ID                int64
+	Wrapped           []byte
+	Mac               []byte
+	RecoveryRecipient string
+	CreatedAt         time.Time
+}

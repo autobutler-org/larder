@@ -3,9 +3,17 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
+	"log/slog"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/autobutler-org/larder/internal/config"
 	"github.com/autobutler-org/larder/internal/testenv"
 )
 
@@ -43,7 +52,7 @@ func TestServe(t *testing.T) {
 	if code, _, stderr := runCLI(t, "serve", "--config", path); code != 1 || !strings.Contains(stderr, "run `larder migrate`") {
 		t.Fatalf("on an empty database: exit code %d, stderr %q; want it refused with the command to run", code, stderr)
 	}
-	for _, want := range []string{"applied 2 migrations", "applied 0 migrations"} {
+	for _, want := range []string{"applied 3 migrations", "applied 0 migrations"} {
 		if code, stdout, stderr := runCLI(t, "migrate", "--config", path); code != 0 || !strings.Contains(stdout, want) {
 			t.Fatalf("migrate: exit code %d, %q, %q; want %q", code, stdout, stderr, want)
 		}
@@ -84,6 +93,107 @@ func TestServe(t *testing.T) {
 	cancel()
 	if got := <-code; got != 0 {
 		t.Errorf("exit code %d after an interrupt, want 0", got)
+	}
+}
+
+func TestTokenCommands(t *testing.T) {
+	path := serveConfig(t, "127.0.0.1:0", testenv.Postgres(t), testenv.NewBucket(t))
+	run := func(want int, args ...string) (stdout, stderr string) {
+		t.Helper()
+		code, stdout, stderr := runCLI(t, append(args, "--config", path)...)
+		if code != want {
+			t.Fatalf("%v: exit code %d, %q, %q", args, code, stdout, stderr)
+		}
+		return stdout, stderr
+	}
+	if _, stderr := run(1, "token", "list"); !strings.Contains(stderr, "run `larder migrate`") {
+		t.Errorf("on an empty database: %q", stderr)
+	}
+	run(0, "migrate")
+	if _, stderr := run(1, "token", "create", "--name", "alice", "--read", "docker.io/*"); !strings.Contains(stderr, "ends in a slash") {
+		t.Errorf("a bad name: %q", stderr)
+	}
+	secret, note := run(0, "token", "create", "--name", "alice", "--read", "docker.io/,ghcr.io/a/b", "--expires", "30d")
+	parts := strings.Split(strings.TrimSpace(secret), "_")
+	if len(parts) != 3 || parts[0] != "larder" || strings.Contains(note, parts[2]) || !strings.Contains(note, parts[1]) {
+		t.Fatalf("printed %q and %q, want the token alone on standard output", secret, note)
+	}
+	list, _ := run(0, "token", "list")
+	if !strings.Contains(list, parts[1]) || !strings.Contains(list, `"alice"  read=docker.io/,ghcr.io/a/b`) || strings.Contains(list, parts[2]) {
+		t.Errorf("listed %q", list)
+	}
+	run(0, "token", "revoke", "--id", parts[1])
+	if _, stderr := run(1, "token", "revoke", "--id", parts[1]); !strings.Contains(stderr, "no token with that id") {
+		t.Errorf("revoked twice: %q", stderr)
+	}
+	if list, _ := run(0, "token", "list"); list != "" {
+		t.Errorf("listed %q after revoking", list)
+	}
+}
+
+func TestRenewedCertificateIsServed(t *testing.T) {
+	dir := t.TempDir()
+	files := config.TLS{CertFile: filepath.Join(dir, "tls.crt"), KeyFile: filepath.Join(dir, "tls.key")}
+	if _, err := tlsConfig(files, slog.New(slog.DiscardHandler)); err == nil {
+		t.Error("missing files were accepted")
+	}
+	issue := func(serial int64) {
+		t.Helper()
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		template := &x509.Certificate{SerialNumber: big.NewInt(serial), NotAfter: time.Now().Add(time.Hour), IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)}}
+		cert, err := x509.CreateCertificate(rand.Reader, template, template, key.Public(), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		private, err := x509.MarshalPKCS8PrivateKey(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for path, block := range map[string]*pem.Block{files.CertFile: {Type: "CERTIFICATE", Bytes: cert}, files.KeyFile: {Type: "PRIVATE KEY", Bytes: private}} {
+			if err := os.WriteFile(path, pem.EncodeToMemory(block), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	issue(1)
+	cfg, err := tlsConfig(files, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewUnstartedServer(http.NotFoundHandler())
+	srv.TLS = cfg
+	// httptest adds a certificate of its own unless there is one.
+	listener := tls.NewListener(srv.Listener, cfg)
+	srv.Listener = listener
+	srv.Start()
+	defer srv.Close()
+	serial := func(version uint16) (int64, error) {
+		dialer := tls.Dialer{Config: &tls.Config{InsecureSkipVerify: true, MaxVersion: version}} //nolint:gosec // only the serial number is read
+		conn, err := dialer.DialContext(t.Context(), "tcp", listener.Addr().String())
+		if err != nil {
+			return 0, err
+		}
+		defer conn.Close()
+		return conn.(*tls.Conn).ConnectionState().PeerCertificates[0].SerialNumber.Int64(), nil
+	}
+	check := func(when string, want int64) {
+		t.Helper()
+		if got, err := serial(tls.VersionTLS13); err != nil || got != want {
+			t.Errorf("%s: certificate %d, %v; want %d", when, got, err, want)
+		}
+	}
+	check("at first", 1)
+	issue(2)
+	check("after renewal", 2)
+	if err := os.WriteFile(files.KeyFile, []byte("half written"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check("with a broken key file", 2)
+	if _, err := serial(tls.VersionTLS12); err == nil {
+		t.Error("TLS 1.2 was accepted")
 	}
 }
 

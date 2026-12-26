@@ -5,7 +5,6 @@ package oci
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -13,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/autobutler-org/larder/internal/login"
 	"github.com/autobutler-org/larder/internal/registry"
 	"github.com/autobutler-org/larder/internal/store"
 	"github.com/autobutler-org/larder/internal/telemetry"
@@ -29,25 +29,20 @@ const (
 
 const maxName = 255
 
-// retryAfter is how many seconds a client is asked to wait when larder's
-// database or bucket is down.
-const retryAfter = "5"
-
 var (
 	namePattern   = regexp.MustCompile(`^[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*(/[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*)*$`)
 	tagPattern    = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9._-]{0,127}$`)
 	digestPattern = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
 )
 
-// Handler serves every path under /v2/ from reg.
-func Handler(reg *registry.Registry) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+// Handler serves every path under /v2/ from reg, to callers gate lets in.
+func Handler(reg *registry.Registry, gate *login.Gate) http.Handler {
+	return gate.Require(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		info := telemetry.Describe(r.Context())
 		info.Protocol, info.Operation, info.Route = "oci", "other", routeOther
-		w.Header().Set("Docker-Distribution-Api-Version", "registry/2.0")
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			w.Header().Set("Allow", "GET, HEAD")
-			fail(w, http.StatusMethodNotAllowed, "UNSUPPORTED", "larder only serves pulls")
+			login.Fail(w, http.StatusMethodNotAllowed, "UNSUPPORTED", "larder only serves pulls")
 			return
 		}
 		path := strings.TrimPrefix(r.URL.Path, "/v2/")
@@ -60,23 +55,23 @@ func Handler(reg *registry.Registry) http.Handler {
 		if name, reference, ok := cutLast(path, "/manifests/"); ok {
 			info.Operation, info.Route = "manifest", routeManifest
 			if !tagPattern.MatchString(reference) && !digestPattern.MatchString(reference) {
-				fail(w, http.StatusBadRequest, "MANIFEST_INVALID", "the reference is neither a tag nor a sha256 digest")
+				login.Fail(w, http.StatusBadRequest, "MANIFEST_INVALID", "the reference is neither a tag nor a sha256 digest")
 				return
 			}
-			serve(w, r, name, reference, "MANIFEST_UNKNOWN", reg.Manifest)
+			serve(w, r, gate, name, reference, "MANIFEST_UNKNOWN", reg.Manifest)
 			return
 		}
 		if name, digest, ok := cutLast(path, "/blobs/"); ok {
 			info.Operation, info.Route = "blob", routeBlob
 			if !digestPattern.MatchString(digest) {
-				fail(w, http.StatusBadRequest, "DIGEST_INVALID", "the digest is not a sha256 digest")
+				login.Fail(w, http.StatusBadRequest, "DIGEST_INVALID", "the digest is not a sha256 digest")
 				return
 			}
-			serve(w, r, name, digest, "BLOB_UNKNOWN", reg.Blob)
+			serve(w, r, gate, name, digest, "BLOB_UNKNOWN", reg.Blob)
 			return
 		}
-		fail(w, http.StatusNotFound, "UNSUPPORTED", "larder does not serve this path")
-	})
+		login.Fail(w, http.StatusNotFound, "UNSUPPORTED", "larder does not serve this path")
+	}))
 }
 
 // cutLast cuts s at the last sep, since a repository may be named "blobs".
@@ -92,17 +87,21 @@ type lookup func(ctx context.Context, upstreamName, repository, reference string
 
 // serve answers with what find returns for name, whose first segment is the
 // upstream.
-func serve(w http.ResponseWriter, r *http.Request, name, reference, unknown string, find lookup) {
+func serve(w http.ResponseWriter, r *http.Request, gate *login.Gate, name, reference, unknown string, find lookup) {
 	info := telemetry.Describe(r.Context())
 	upstreamName, repository, _ := strings.Cut(name, "/")
 	if len(name) > maxName || !namePattern.MatchString(repository) {
-		fail(w, http.StatusBadRequest, "NAME_INVALID", "an image name is an upstream and a repository, such as docker.io/library/alpine")
+		login.Fail(w, http.StatusBadRequest, "NAME_INVALID", "an image name is an upstream and a repository, such as docker.io/library/alpine")
 		return
 	}
 	info.Name, info.Reference = name, reference
+	// Before anything is looked up, also the upstream.
+	if !gate.CanRead(w, r, name) {
+		return
+	}
 	content, cached, err := find(r.Context(), upstreamName, repository, reference)
 	if errors.Is(err, registry.ErrUnknownUpstream) {
-		fail(w, http.StatusNotFound, "NAME_UNKNOWN", "larder has no upstream of that name; the first path segment must be one from oci.upstreams")
+		login.Fail(w, http.StatusNotFound, "NAME_UNKNOWN", "larder has no upstream of that name; the first path segment must be one from oci.upstreams")
 		return
 	}
 	info.Cache = telemetry.CacheMiss
@@ -122,22 +121,22 @@ func serve(w http.ResponseWriter, r *http.Request, name, reference, unknown stri
 			if errors.Is(err, store.ErrBucket) {
 				message = "larder's bucket is unavailable"
 			}
-			w.Header().Set("Retry-After", retryAfter)
-			fail(w, http.StatusServiceUnavailable, "UNAVAILABLE", message+"; try again shortly")
+			w.Header().Set("Retry-After", login.RetryAfter)
+			login.Fail(w, http.StatusServiceUnavailable, "UNAVAILABLE", message+"; try again shortly")
 		case errors.Is(err, registry.ErrNotFound):
-			fail(w, http.StatusNotFound, unknown, "the upstream does not have it")
+			login.Fail(w, http.StatusNotFound, unknown, "the upstream does not have it")
 		case errors.Is(err, context.DeadlineExceeded):
 			info.Outcome = telemetry.OutcomeUpstreamError
-			fail(w, http.StatusGatewayTimeout, "UNKNOWN", "the upstream took too long")
+			login.Fail(w, http.StatusGatewayTimeout, "UNKNOWN", "the upstream took too long")
 		case errors.Is(err, upstream.ErrDenied):
 			info.Outcome = telemetry.OutcomeUpstreamError
-			fail(w, http.StatusBadGateway, "UNKNOWN", upstream.ErrDenied.Error())
+			login.Fail(w, http.StatusBadGateway, "UNKNOWN", upstream.ErrDenied.Error())
 		case errors.Is(err, registry.ErrUpstream):
 			info.Outcome = telemetry.OutcomeUpstreamError
-			fail(w, http.StatusBadGateway, "UNKNOWN", "the upstream failed or sent content that does not match its digest; larder's log has the cause")
+			login.Fail(w, http.StatusBadGateway, "UNKNOWN", "the upstream failed or sent content that does not match its digest; larder's log has the cause")
 		default:
 			info.Outcome = telemetry.OutcomeServerError
-			fail(w, http.StatusInternalServerError, "UNKNOWN", "larder failed; its log has the cause")
+			login.Fail(w, http.StatusInternalServerError, "UNKNOWN", "larder failed; its log has the cause")
 		}
 		return
 	}
@@ -173,15 +172,4 @@ func (c *checkedReader) Read(p []byte) (int, error) {
 		c.err = err
 	}
 	return n, err
-}
-
-// fail answers in the error format of the distribution specification.
-func fail(w http.ResponseWriter, status int, code, message string) {
-	type entry struct {
-		Code    string `json:"code"`
-		Message string `json:"message"`
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string][]entry{"errors": {{code, message}}})
 }

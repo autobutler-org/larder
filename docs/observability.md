@@ -23,11 +23,12 @@ down never delays a request; larder drops data and logs a warning. JSON logs go 
 | --- | --- | --- | --- |
 | `http.server.request.duration` | histogram | `http.request.method`, `http.response.status_code`, `http.route`, `url.scheme` | Latency: whole requests, in seconds |
 | `larder.request.time_to_first_byte` | histogram | `protocol`, `cache`, `outcome` | Latency: until the answer starts, in seconds |
-| `http.client.request.duration` | histogram | `upstream`, `http.request.method`, `http.response.status_code`, `error.type` | Latency: requests to upstreams with their bodies, in seconds. Logins count too |
-| `larder.storage.operation.duration` | histogram | `backend`, `operation`, `result` | Latency: `backend` is `postgres` (`find`, `begin`, `finish`, `forget`, `measure`) or `bucket` (`open`, `write`, `delete`). `write` includes waiting for the upstream. `result` is `ok`, `error` or `canceled`, in seconds |
+| `http.client.request.duration` | histogram | `upstream`, `http.request.method`, `http.response.status_code`, `error.type` | Latency: requests to upstreams with their bodies, in seconds. Logins count too. Requests to an issuer of `auth.issuers` carry its name as `upstream` |
+| `larder.storage.operation.duration` | histogram | `backend`, `operation`, `result` | Latency: `backend` is `postgres` (`login`, `find`, `begin`, `finish`, `forget`, `measure`) or `bucket` (`open`, `write`, `delete`). `write` includes waiting for the upstream. `result` is `ok`, `error` or `canceled`, in seconds |
 | `larder.requests` | counter | `protocol`, `operation`, `cache`, `outcome` | Traffic and errors: registry requests by how they ended |
 | `larder.transfer` | counter | `protocol`, `direction` | Traffic: bytes `to_client` and `from_upstream` |
 | `larder.integrity.failures` | counter | `source` | Errors: content from `upstream` that did not match its digest, or an object from `storage` or its database row that is not what larder wrote |
+| `larder.login.failures` | counter | `issuer`, `reason` | Errors: refused logins. `issuer` is `larder` for its own tokens, a name from `auth.issuers`, or `unknown`. `reason` is `malformed`, `unknown` (revoked or never made), `invalid` (a wrong secret or a changed row), `expired`, `issuer`, `audience`, `algorithm`, `signature`, `no_rule`, or `unavailable` (the issuer did not give its keys) |
 | `http.server.active_requests` | updowncounter | `http.request.method`, `url.scheme` | Saturation: requests in progress |
 | `larder.fetches.active` | updowncounter | `upstream` | Saturation: fetches in progress |
 | `larder.storage.usage` | gauge | `kind` | Saturation: bytes of `cache` objects in the bucket. Every server reports the same number, so take the maximum and never the sum |
@@ -45,14 +46,17 @@ down never delays a request; larder drops data and logs a warning. JSON logs go 
 
 `go.memory.limit` appears as well when `GOMEMLIMIT` is set.
 
+`protocol` is `oci`, or `auth` for the token endpoints, whose `operation` is `token` or `oidc`. A registry request without
+a working login has the operation `login`. Container clients send one first to learn how to log in, so those are normal.
+
 `cache` is `hit`, `miss` or `none`. `outcome` says whose fault a failure is:
 
 | `outcome` | Meaning | Uses error budget |
 | --- | --- | --- |
 | `ok` | Served | No |
 | `policy_denied` | Refused by the age gate, once there is one | No |
-| `client_error` | Bad request, not found, or the client left | No |
-| `upstream_error` | The upstream failed or sent content that does not match its digest | No |
+| `client_error` | Bad request, refused login, no access, not found, or the client left | No |
+| `upstream_error` | The upstream failed or sent content that does not match its digest, or an issuer is down | No |
 | `server_error` | larder's fault: Postgres or the bucket is down, damaged data or a bug | Yes |
 
 While Postgres or the bucket is down, requests get 503 with `Retry-After` and count as `server_error`.
@@ -60,11 +64,13 @@ While Postgres or the bucket is down, requests get 503 with `Retry-After` and co
 Health checks are in `http.server.request.duration` only.
 
 Label values come from fixed lists or the configuration file. Image names, tags, digests, paths and client addresses
-are never labels. They are on spans and log lines, where they help to trace one failure.
+are never labels. They are on spans and log lines, where they help to trace one failure. So is the caller: the name of
+a static token, or an issuer's name and the subject it vouched for.
 
 ## What is never recorded
 
-Credentials, cookies, any other request header, query strings, and the caller's baggage and tracestate. Upstream
+Credentials, tokens, their other claims, cookies, any other request header, query strings, and the caller's baggage and
+tracestate. Upstream
 redirects carry signatures in their query strings, so those are removed from spans and from error texts. The body of an
 upstream's error is dropped unread, since a redirect can lead anywhere. An upstream
 gets `traceparent` only when its `trace` setting is on.
@@ -79,4 +85,5 @@ Proposed, over 28 days:
 A server that is down counts nothing, so an outside probe has to cover that. `/healthz` and `/readyz` answer while the
 process serves, also when Postgres or the bucket is down: every server shares those, so taking servers out of rotation
 would help nobody. `/v1/larder/health` makes one round trip to each and answers 200 or 503, with
-`{"bucket":"ok","database":"unavailable"}` as the body. Point an alert at it, never a liveness or readiness probe.
+`{"bucket":"unavailable","database":"ok"}` as the body. It needs a token, and checking one needs Postgres, so while
+Postgres is down it answers 503 with an error that says so. Point an alert at it, never a liveness or readiness probe.

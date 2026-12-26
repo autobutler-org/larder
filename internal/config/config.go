@@ -25,11 +25,53 @@ import (
 // uses it; docs/design.md has the ones still to come.
 type Config struct {
 	// Listen is the address to serve on.
-	Listen     string     `yaml:"listen"`
+	Listen string `yaml:"listen"`
+	// PublicURL is the address clients use. It may be empty when listen is a
+	// loopback address.
+	PublicURL  string     `yaml:"public_url"`
+	TLS        TLS        `yaml:"tls"`
 	Database   Database   `yaml:"database"`
 	Storage    Storage    `yaml:"storage"`
 	Encryption Encryption `yaml:"encryption"`
 	OCI        OCI        `yaml:"oci"`
+	Auth       Auth       `yaml:"auth"`
+}
+
+// TLS is the server's certificate. Without one larder speaks plain HTTP.
+type TLS struct {
+	CertFile string `yaml:"cert_file"`
+	KeyFile  string `yaml:"key_file"`
+}
+
+// Auth says which outside logins larder accepts besides its own tokens.
+type Auth struct {
+	Issuers []Issuer `yaml:"issuers"`
+	// Rules are tried in order, and the first that matches decides.
+	Rules []Rule `yaml:"rules"`
+}
+
+// Issuer is an OpenID Connect issuer, such as GitHub Actions or a Kubernetes
+// cluster.
+type Issuer struct {
+	Name string `yaml:"name"`
+	// URL is the issuer exactly as tokens name it.
+	URL string `yaml:"issuer"`
+	// Audience is what tokens must be made for.
+	Audience string `yaml:"audience"`
+	// CAFile holds the only certificates to trust for the issuer's address.
+	CAFile string `yaml:"ca_file"`
+	// TokenFile holds a bearer token to send when asking for its keys.
+	TokenFile string `yaml:"token_file"`
+	// KeysFile is a JSON Web Key Set. With it larder never contacts the issuer.
+	KeysFile string `yaml:"keys_file"`
+}
+
+// Rule gives access to an issuer's tokens whose claims all match.
+type Rule struct {
+	Issuer string            `yaml:"issuer"`
+	Match  map[string]string `yaml:"match"`
+	Read   []string          `yaml:"read"`
+	Push   []string          `yaml:"push"`
 }
 
 // Database is the Postgres database that holds all metadata.
@@ -107,13 +149,7 @@ func Parse(raw []byte) (Config, error) {
 
 func (c Config) validate() error {
 	var errs []error
-	host, _, err := net.SplitHostPort(c.Listen)
-	switch ip := net.ParseIP(host); {
-	case err != nil:
-		errs = append(errs, fmt.Errorf("listen %q is not an address such as 127.0.0.1:8080", c.Listen))
-	case host != "localhost" && (ip == nil || !ip.IsLoopback()):
-		errs = append(errs, fmt.Errorf("listen %q must be a loopback address, because larder has no login yet", c.Listen))
-	}
+	errs = append(errs, c.checkAddresses(), c.Auth.validate())
 	errs = append(errs, checkFile("database.url_file", c.Database.URLFile),
 		checkURL("storage.endpoint", c.Storage.Endpoint, "https://nyc3.digitaloceanspaces.com"),
 		checkFile("storage.credentials_file", c.Storage.CredentialsFile))
@@ -148,6 +184,144 @@ func (c Config) validate() error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// checkAddresses makes sure that no login crosses a network unencrypted.
+func (c Config) checkAddresses() error {
+	var errs []error
+	host, _, err := net.SplitHostPort(c.Listen)
+	if err != nil {
+		errs = append(errs, fmt.Errorf("listen %q is not an address such as 127.0.0.1:8080", c.Listen))
+	}
+	if c.TLS != (TLS{}) {
+		errs = append(errs, checkFile("tls.cert_file", c.TLS.CertFile), checkFile("tls.key_file", c.TLS.KeyFile))
+	}
+	if err == nil && !isLoopback(host) {
+		if c.TLS == (TLS{}) {
+			errs = append(errs, fmt.Errorf("listen %q is not a loopback address, so tls.cert_file and tls.key_file are required: clients send their tokens to it", c.Listen))
+		}
+		if c.PublicURL == "" {
+			errs = append(errs, fmt.Errorf("listen %q is not a loopback address, so public_url is required, for example https://larder.example.com", c.Listen))
+		}
+	}
+	if c.PublicURL != "" {
+		errs = append(errs, checkURL("public_url", c.PublicURL, "https://larder.example.com"))
+		if public, err := url.Parse(c.PublicURL); err == nil && public.Scheme == "http" && !isLoopback(public.Hostname()) {
+			errs = append(errs, errors.New("public_url must be an https address: clients send their tokens to it"))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func isLoopback(host string) bool {
+	ip := net.ParseIP(host)
+	return host == "localhost" || ip != nil && ip.IsLoopback()
+}
+
+const githubIssuer = "https://token.actions.githubusercontent.com"
+
+var (
+	issuerName = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?$`)
+	// impersonal claims do not say who a token is for.
+	impersonal = []string{"iss", "aud", "exp", "iat", "nbf", "jti"}
+	// githubOwners are the claims of a GitHub token that say whose workflow it
+	// is. Anyone can get one with any other claim, such as ref.
+	githubOwners = []string{"sub", "repository", "repository_id", "repository_owner", "repository_owner_id"}
+	accessName   = regexp.MustCompile(`^[a-z0-9]+([._:/-]+[a-z0-9]+)*/?$`)
+)
+
+func (a Auth) validate() error {
+	var errs []error
+	urls := map[string]string{}
+	for i, issuer := range a.Issuers {
+		where := fmt.Sprintf("auth.issuers[%d]", i)
+		if !issuerName.MatchString(issuer.Name) || issuer.Name == "larder" || issuer.Name == "unknown" {
+			errs = append(errs, fmt.Errorf("%s: name %q must be lowercase letters, digits and dashes, and not larder or unknown", where, issuer.Name))
+		}
+		if _, ok := urls[issuer.Name]; ok {
+			errs = append(errs, fmt.Errorf("%s: the name %q is used twice", where, issuer.Name))
+		}
+		for name, other := range urls {
+			if other == issuer.URL {
+				errs = append(errs, fmt.Errorf("%s: %s has the same issuer; a token could not be told apart", where, name))
+			}
+		}
+		urls[issuer.Name] = issuer.URL
+		if err := issuer.validate(); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", where, err))
+		}
+	}
+	for i, rule := range a.Rules {
+		where := fmt.Sprintf("auth.rules[%d]", i)
+		url, ok := urls[rule.Issuer]
+		if !ok {
+			errs = append(errs, fmt.Errorf("%s: issuer %q is not the name of one in auth.issuers", where, rule.Issuer))
+		}
+		if err := rule.validate(url); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", where, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (i Issuer) validate() error {
+	parsed, err := url.Parse(i.URL)
+	if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		// Not repeated, since it could hold a password.
+		return errors.New("issuer must be an https address, for example " + githubIssuer)
+	}
+	if i.Audience == "" {
+		return errors.New("audience is required; use larder's own address, and ask the issuer for a token with that audience")
+	}
+	for key, path := range map[string]string{"ca_file": i.CAFile, "token_file": i.TokenFile, "keys_file": i.KeysFile} {
+		if path != "" && !filepath.IsAbs(path) {
+			return fmt.Errorf("%s must be an absolute path", key)
+		}
+	}
+	if i.KeysFile != "" && (i.CAFile != "" || i.TokenFile != "") {
+		return errors.New("keys_file replaces asking the issuer, so ca_file and token_file have no use; remove one or the other")
+	}
+	if i.TokenFile != "" && i.CAFile == "" {
+		return errors.New("token_file needs ca_file, so the token only goes to a server of that authority")
+	}
+	return nil
+}
+
+func (r Rule) validate(issuerURL string) error {
+	personal := func(claim string) bool { return !slices.Contains(impersonal, claim) }
+	need := "a claim that says who the token is for, such as sub; an issuer and an audience alone let in everyone the issuer knows"
+	if issuerURL == githubIssuer {
+		personal = func(claim string) bool { return slices.Contains(githubOwners, claim) }
+		need = "one of " + strings.Join(githubOwners, ", ") + "; without it the rule lets in workflows of any GitHub user"
+	}
+	found := false
+	for claim, value := range r.Match {
+		if value == "" || strings.Contains(value, "*") {
+			return fmt.Errorf("match.%s must be the exact value of the claim; there are no wildcards", claim)
+		}
+		found = found || personal(claim)
+	}
+	if !found {
+		return errors.New("match needs " + need)
+	}
+	if len(r.Read)+len(r.Push) == 0 {
+		return errors.New("the rule gives no access; set read or push")
+	}
+	for _, name := range slices.Concat(r.Read, r.Push) {
+		if err := CheckAccess(name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// CheckAccess checks one entry of a list of names someone may read or push:
+// "*" for everything, a prefix that ends in a slash, or one full name.
+func CheckAccess(name string) error {
+	if name != "*" && !accessName.MatchString(name) {
+		return fmt.Errorf("access %q must be * for everything, a prefix that ends in a slash such as docker.io/library/, or one full name such as docker.io/library/alpine", name)
+	}
+	return nil
 }
 
 func (u Upstream) validate() error {
