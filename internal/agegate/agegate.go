@@ -6,6 +6,7 @@
 package agegate
 
 import (
+	"cmp"
 	"slices"
 	"strconv"
 	"time"
@@ -13,8 +14,11 @@ import (
 	"github.com/autobutler-org/larder/internal/config"
 )
 
-// OCI is the protocol of container images. A version of one is a digest.
-const OCI = "oci"
+// Protocols. A version of a container image is a digest.
+const (
+	OCI = "oci"
+	NPM = "npm"
+)
 
 // Modes, as the configuration names them.
 const (
@@ -41,7 +45,7 @@ const (
 type Policy struct {
 	Mode   string
 	MinAge time.Duration
-	// Trusted lists names and prefixes that need no age.
+	// Trusted lists names and prefixes of images that need no age.
 	Trusted    []string
 	Exceptions Exceptions
 }
@@ -51,6 +55,10 @@ type Item struct {
 	Protocol, Name, Version string
 	// Released is zero when nothing trustworthy says when that was.
 	Released time.Time
+	// Confirmed is when the upstream last said that the release exists, or
+	// zero if that does not matter. Only the age it had then counts: it may
+	// have been withdrawn since.
+	Confirmed time.Time
 }
 
 // Decision is the answer for one item.
@@ -63,24 +71,29 @@ type Decision struct {
 	// file that decided, if one did.
 	Reason, ApprovedBy string
 	Expires            time.Time
+	// Unconfirmed means that the item is refused only because the upstream has
+	// not confirmed it since it became old enough.
+	Unconfirmed bool
 }
 
 // Decide applies the rules to an item.
 func (p Policy) Decide(now time.Time, item Item) Decision {
 	d := Decision{Item: item, Verdict: Refuse, Mode: p.Mode, MinAge: p.MinAge}
 	for _, e := range p.Exceptions.Deny {
-		if e.Protocol == item.Protocol && e.Name == item.Name && (e.Version == "*" || e.Digest == item.Version) {
+		if e.Protocol == item.Protocol && e.Name == item.Name && (e.Version == "*" || cmp.Or(e.Digest, e.Version) == item.Version) {
 			d.Verdict, d.Reason = Reject, e.Reason
 			return d
 		}
 	}
 	for _, e := range p.Exceptions.Allow {
-		if e.Protocol == item.Protocol && e.Name == item.Name && e.Digest == item.Version && now.Before(e.Expires) {
+		if e.Protocol == item.Protocol && e.Name == item.Name && cmp.Or(e.Digest, e.Version) == item.Version && now.Before(e.Expires) {
 			d.Verdict, d.Reason, d.ApprovedBy, d.Expires = Exception, e.Reason, e.ApprovedBy, e.Expires
 			return d
 		}
 	}
-	if config.Covers(p.Trusted, item.Name) || !item.Released.IsZero() && now.Sub(item.Released) >= p.MinAge {
+	oldEnough := !item.Released.IsZero() && now.Sub(item.Released) >= p.MinAge
+	d.Unconfirmed = oldEnough && !item.Confirmed.IsZero() && item.Confirmed.Sub(item.Released) < p.MinAge
+	if item.Protocol == OCI && config.Covers(p.Trusted, item.Name) || oldEnough && !d.Unconfirmed {
 		d.Verdict = Accept
 	}
 	return d
@@ -107,10 +120,20 @@ func (d Decision) Message() string {
 	switch {
 	case d.Verdict == Reject:
 		return what + " is denied by the exceptions file: " + d.Reason
+	case d.Released.IsZero() && d.Protocol == NPM:
+		return what + " is refused: the registry gives no time it was published." + urgent
 	case d.Released.IsZero():
 		return what + " has no known release: larder has not seen an allowed manifest that names it, or cannot trust its record. Pull the image by its tag or by the digest of its manifest." + urgent
 	}
-	return what + " was first seen " + d.Released.UTC().Format(time.RFC3339) + " and is available after " +
+	released := " was first seen "
+	if d.Protocol == NPM {
+		released = " was published "
+	}
+	if d.Unconfirmed {
+		return what + released + d.Released.UTC().Format(time.RFC3339) + ", but the registry has not confirmed it since it became old enough (minimum age " +
+			age(d.MinAge) + "). Try again when the registry answers." + urgent
+	}
+	return what + released + d.Released.UTC().Format(time.RFC3339) + " and is available after " +
 		d.Available().UTC().Format(time.RFC3339) + " (minimum age " + age(d.MinAge) + ")." + urgent
 }
 

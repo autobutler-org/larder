@@ -50,7 +50,7 @@ func TestDecide(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			for _, mode := range []string{Observe, Enforce} {
 				p := Policy{Mode: mode, MinAge: 7 * day, Trusted: []string{"a.io/ours/", "a.io/one"}, Exceptions: exceptions}
-				d := p.Decide(now, Item{OCI, tt.item, tt.version, tt.released})
+				d := p.Decide(now, Item{Protocol: OCI, Name: tt.item, Version: tt.version, Released: tt.released})
 				if d.Verdict != tt.want {
 					t.Errorf("%s: %s, want %s", mode, d.Verdict, tt.want)
 				}
@@ -64,7 +64,7 @@ func TestDecide(t *testing.T) {
 
 func TestMessageSaysWhen(t *testing.T) {
 	p := Policy{Mode: Enforce, MinAge: 7 * day}
-	got := p.Decide(now, Item{OCI, "a.io/r", digest, now}).Message()
+	got := p.Decide(now, Item{Protocol: OCI, Name: "a.io/r", Version: digest, Released: now}).Message()
 	for _, want := range []string{"a.io/r", digest, "2027-01-01T12:00:00Z", "2027-01-08T12:00:00Z", "minimum age 7d", "exceptions"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("%q does not say %q", got, want)
@@ -94,8 +94,8 @@ deny:
 	for _, tt := range []struct{ name, old, replacement, want string }{
 		{"no digest", `digest: "` + digest + `", reason: first`, "reason: first", "allow[0]: digest"},
 		{"short digest", digest + `", reason: first`, `sha256:11", reason: first`, "allow[0]: digest"},
-		{"a tag for a digest", `digest: "` + digest + `", reason: first`, "version: latest, reason: first", "field version not found"},
-		{"any version", `digest: "` + digest + `", reason: first`, `version: "*", reason: first`, "field version not found"},
+		{"a tag for a digest", `digest: "` + digest + `", reason: first`, "version: latest, reason: first", "allow[0]: digest"},
+		{"any version", `digest: "` + digest + `", reason: first`, `version: "*", reason: first`, "allow[0]: digest"},
 		{"no reason", "reason: first use, ", "", "allow[0]: reason"},
 		{"blank reason", "reason: first use", `reason: " "`, "allow[0]: reason"},
 		{"no approver", "approved_by: alice, expires: 2027-01-31", "expires: 2027-01-31", "allow[0]: approved_by"},
@@ -104,7 +104,8 @@ deny:
 		{"expiry that is no date", "2027-01-31", "soon", "soon"},
 		{"no name", "name: docker.io/library/caddy, digest: \"" + digest, "digest: \"" + digest, "allow[0]: name"},
 		{"name without a registry", "docker.io/library/caddy, digest: \"" + digest, "caddy, digest: \"" + digest, "allow[0]: name"},
-		{"unknown protocol", "{protocol: oci", "{protocol: npm", "allow[0]: protocol"},
+		{"unknown protocol", "{protocol: oci", "{protocol: maven", "allow[0]: protocol"},
+		{"an image as a package", "{protocol: oci", "{protocol: npm", "allow[0]: name"},
 		{"unknown key", "approved_by: alice", "approved: alice", "approved"},
 		{"deny without a digest", `version: "*", `, "", "deny[0]: set digest"},
 		{"deny a tag", `version: "*"`, "version: latest", "deny[0]: set digest"},
@@ -120,5 +121,46 @@ deny:
 				t.Errorf("got %v, want it to contain %q", err, tt.want)
 			}
 		})
+	}
+}
+
+func TestNPM(t *testing.T) {
+	const good = `
+allow: [{protocol: npm, name: "@babel/core", version: 7.0.0-beta.1, reason: CVE, approved_by: alice, expires: 2027-01-08}]
+deny:
+  - {protocol: npm, name: bad, version: "*", reason: malware}
+  - {protocol: npm, name: half-bad, version: 1.0.1, reason: malware}
+`
+	e, err := ParseExceptions([]byte(good), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A package has no trusted names, whatever the list for images says.
+	p := Policy{Mode: Enforce, MinAge: 7 * day, Trusted: []string{"x/"}, Exceptions: e}
+	for _, tt := range []struct {
+		name, version       string
+		released, confirmed time.Time
+		want                Verdict
+		says                string
+	}{
+		{"@babel/core", "7.0.0-beta.1", now, now, Exception, ""},
+		{"@babel/core", "7.0.0", now, now, Refuse, "published 2027-01-01T12:00:00Z and is available after 2027-01-08T12:00:00Z"},
+		{"bad", "1.0.0", now.Add(-30 * day), now, Reject, "malware"},
+		{"half-bad", "1.0.1", now.Add(-30 * day), now, Reject, "malware"},
+		{"half-bad", "1.0.0", now.Add(-30 * day), now, Accept, ""},
+		{"r", "1.0.0", time.Time{}, now, Refuse, "no time it was published"},
+		{"x/r", "1.0.0", now, now, Refuse, "minimum age 7d"},
+		{"r", "1.0.0", now.Add(-8 * day), now.Add(-2 * day), Refuse, "has not confirmed it"},
+		{"r", "1.0.0", now.Add(-8 * day), now.Add(-day), Accept, ""},
+	} {
+		d := p.Decide(now, Item{Protocol: NPM, Name: tt.name, Version: tt.version, Released: tt.released, Confirmed: tt.confirmed})
+		if d.Verdict != tt.want || tt.says != "" && !strings.Contains(d.Message(), tt.says) {
+			t.Errorf("%s %s: %s, %q; want %s, saying %q", tt.name, tt.version, d.Verdict, d.Message(), tt.want, tt.says)
+		}
+	}
+	for _, version := range []string{"latest", "^7.0.0", "7", `"*"`, "7.0.0, digest: 'sha256:1'"} {
+		if _, err := ParseExceptions([]byte(strings.Replace(good, "7.0.0-beta.1", version, 1)), now); err == nil || !strings.Contains(err.Error(), "allow[0]: version") {
+			t.Errorf("version %s: %v, want it refused", version, err)
+		}
 	}
 }

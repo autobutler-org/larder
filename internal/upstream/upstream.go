@@ -1,5 +1,5 @@
-// Package upstream talks to a remote container registry: it logs in as the
-// registry asks and requests manifests and blobs. It follows redirects only
+// Package upstream talks to remote registries. For containers it logs in as
+// the registry asks and requests manifests and blobs; npm.go requests packages. It follows redirects only
 // to public addresses, without credentials. It does not check digests and
 // stores nothing.
 package upstream
