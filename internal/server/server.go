@@ -17,6 +17,7 @@ import (
 	"github.com/autobutler-org/larder/internal/config"
 	"github.com/autobutler-org/larder/internal/db"
 	"github.com/autobutler-org/larder/internal/login"
+	"github.com/autobutler-org/larder/internal/npm"
 	"github.com/autobutler-org/larder/internal/oci"
 	"github.com/autobutler-org/larder/internal/registry"
 	"github.com/autobutler-org/larder/internal/replica"
@@ -54,7 +55,7 @@ func New(ctx context.Context, cfg config.Config, tel *telemetry.Telemetry) (*Ser
 		st.Close()
 		return nil, err
 	}
-	reg, err := registry.New(cfg.OCI, policy, st, tel)
+	reg, err := registry.New(cfg.OCI, cfg.NPM, policy, st, tel)
 	if err != nil {
 		st.Close()
 		return nil, err
@@ -74,7 +75,11 @@ func New(ctx context.Context, cfg config.Config, tel *telemetry.Telemetry) (*Ser
 	gate := login.New(tokens, issuers, cfg.PublicURL, tel)
 	mux := http.NewServeMux()
 	// Every path needs a login unless it is listed here without one.
-	mux.Handle("/", gate.Require(http.NotFoundHandler()))
+	// Some npm commands leave the path of the registry out of the address of a
+	// tarball, so packages also answers those and nothing else.
+	packages := npm.Handler(reg, gate)
+	mux.Handle("/", packages)
+	mux.Handle("/npm/", packages)
 	mux.Handle("/v2/", oci.Handler(reg, st, gate))
 	mux.HandleFunc(login.TokenPath, gate.Token)
 	mux.HandleFunc(login.OIDCPath, gate.Exchange)

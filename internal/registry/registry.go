@@ -4,9 +4,10 @@
 // (fetch.go), and a tag whose upstream fails resolves as it last did. The age
 // gate decides about every request for such content, by what the store
 // remembers of the manifests it has seen; judge.go has how layers and
-// signatures follow a manifest. The package also decides which names are
-// hosted, and what a pushed manifest must look like (hosted.go). It knows
-// nothing about serving HTTP.
+// signatures follow a manifest. npm.go does the same for packages, whose
+// documents say when each version was published. The package also decides which
+// names are hosted, and what a pushed manifest must look like (hosted.go). It
+// knows nothing about serving HTTP.
 package registry
 
 import (
@@ -58,22 +59,38 @@ type Registry struct {
 	store     *store.Store
 	upstreams map[string]*source
 	hosted    []string
-	freshFor  time.Duration
-	tel       *telemetry.Telemetry
-	policy    atomic.Pointer[agegate.Policy]
+	// npm is nil unless it is configured.
+	npm      *npm
+	freshFor time.Duration
+	tel      *telemetry.Telemetry
+	policy   atomic.Pointer[agegate.Policy]
 	fetcher
 }
 
 // source is an upstream and the room for fetches from it.
 type source struct {
+	// Client is nil for npm.
 	*upstream.Client
 	name  string
 	slots chan struct{}
+	// present reports whether the store has what a fetch of item would give.
+	// known says that it has an older answer.
+	present func(ctx context.Context, item store.Item) (present, known bool, err error)
+	// download gets what lease is for and ends the lease.
+	download func(ctx context.Context, lease *store.Lease, known bool) error
+}
+
+func newSlots(name string, limit int, tel *telemetry.Telemetry) chan struct{} {
+	if limit == 0 {
+		limit = config.DefaultMaxFetches
+	}
+	tel.FetchLimit(context.Background(), name, limit)
+	return make(chan struct{}, limit)
 }
 
 // New returns a registry for the configured upstreams and hosted prefixes. Close
 // it.
-func New(cfg config.OCI, policy agegate.Policy, st *store.Store, tel *telemetry.Telemetry) (*Registry, error) {
+func New(cfg config.OCI, packages config.NPM, policy agegate.Policy, st *store.Store, tel *telemetry.Telemetry) (*Registry, error) {
 	r := &Registry{store: st, upstreams: map[string]*source{}, hosted: cfg.Hosted, freshFor: time.Duration(cfg.FreshFor), tel: tel, fetcher: newFetcher()}
 	r.SetPolicy(policy)
 	for name, up := range cfg.Upstreams {
@@ -81,12 +98,17 @@ func New(cfg config.OCI, policy agegate.Policy, st *store.Store, tel *telemetry.
 		if err != nil {
 			return nil, err
 		}
-		limit := up.MaxFetches
-		if limit == 0 {
-			limit = config.DefaultMaxFetches
+		from := &source{Client: client, name: name, slots: newSlots(name, up.MaxFetches, tel), present: r.present}
+		from.download = func(ctx context.Context, lease *store.Lease, known bool) error {
+			return r.download(ctx, from, lease, known)
 		}
-		tel.FetchLimit(context.Background(), name, limit)
-		r.upstreams[name] = &source{Client: client, name: name, slots: make(chan struct{}, limit)}
+		r.upstreams[name] = from
+	}
+	if packages.URL != "" {
+		var err error
+		if r.npm, err = newNPM(packages, tel); err != nil {
+			return nil, err
+		}
 	}
 	return r, nil
 }
@@ -400,7 +422,11 @@ func (r *Registry) mismatch(ctx context.Context, digest string, err error) error
 
 // save verifies and stores what an upstream sent.
 func (r *Registry) save(ctx context.Context, lease *store.Lease, digest, mediaType string, size int64, body io.Reader) error {
-	err := lease.Save(ctx, digest, mediaType, size, body)
+	return r.saved(ctx, digest, lease.Save(ctx, digest, mediaType, size, body))
+}
+
+// saved tells an upstream's failures from the store's in the result of a save.
+func (r *Registry) saved(ctx context.Context, digest string, err error) error {
 	if errors.Is(err, store.ErrDigestMismatch) {
 		return r.mismatch(ctx, digest, err)
 	}
