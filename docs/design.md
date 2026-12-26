@@ -387,9 +387,13 @@ A push arrives in several requests, and each may reach a different replica. The 
 
 ### Backup
 
-The platform backs up Postgres, with point-in-time recovery where it is offered. Larder has no backup job of its own. The data keys in a backup stay wrapped, so restoring needs the bucket, a Postgres backup, and the root or recovery key.
+[Issue 14](https://github.com/autobutler-org/larder/issues/14) builds this.
 
-After restoring an older backup, objects written since then have no row. Hosted images pushed in that time need another push. Cached content refills itself, but first-seen times newer than the backup start again, which errs toward refusing.
+- **Every hour,** the replica holding the lease copies the tables in one read-only `REPEATABLE READ` transaction, encrypts the copy to the root and recovery keys, and writes it to a separate backup bucket. Snapshots are kept for 7 days.
+- **Before each snapshot is written,** new hosted objects are copied to the backup bucket as they are, already encrypted. A finished snapshot therefore names only hosted objects that the backup bucket has. Cached objects are not copied.
+- **Use another provider for the backup bucket.** In the same account it protects against mistakes, not against losing the account.
+
+Hosted images pushed after the last snapshot need another push. Cached content refills itself, but first-seen times newer than the snapshot start again, which errs toward refusing.
 
 ## Deployment
 
