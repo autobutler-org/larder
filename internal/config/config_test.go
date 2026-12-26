@@ -91,6 +91,7 @@ func TestParseRejects(t *testing.T) {
 		{"upstream url with a path", "oci: {upstreams: {a.io: {url: https://a.io/v2}}}\n", "path"},
 		{"upstream url with credentials", "oci: {upstreams: {a.io: {url: 'https://u:hunter2@a.io'}}}\n", "a.io"},
 		{"upstream url scheme", "oci: {upstreams: {a.io: {url: ftp://a.io}}}\n", "http"},
+		{"hub address with a path", "oci: {upstreams: {a.io: {url: https://a.io, hub_url: https://hub.docker.com/v2}}}\n", "hub_url must have no path"},
 		{"negative fetch limit", "oci: {upstreams: {a.io: {url: https://a.io, max_fetches: -1}}}\n", "max_fetches must be 1 or more"},
 		{"negative freshness", minimal + "  fresh_for: -1s\n", "must be a time such as"},
 		{"fresh for longer than stale copies last", minimal + "  fresh_for: 8d\n", "oci.fresh_for"},

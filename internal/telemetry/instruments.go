@@ -196,6 +196,19 @@ type Limit struct {
 	Max             int64
 }
 
+// JobTagWatch is the background job that looks for new tags.
+const JobTagWatch = "tag_watch"
+
+type jobKey struct{}
+
+// Job starts a span for one run of a background job, whose name is from a fixed
+// list. Requests to upstreams with the returned context carry it as a label.
+// Call end when the run is over.
+func (t *Telemetry) Job(ctx context.Context, name string) (_ context.Context, end func()) {
+	ctx, span := t.tracer.Start(context.WithValue(ctx, jobKey{}, name), "job "+name)
+	return ctx, func() { span.End() }
+}
+
 // watchTimeout keeps a database that does not answer from holding up the
 // export of every other metric.
 const watchTimeout = 5 * time.Second

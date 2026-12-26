@@ -50,13 +50,14 @@ go:
 | `encryption.root_key_files` | none, at least one | Absolute paths of files with one root key each. Every key opens what is stored, and the first one encrypts new data keys |
 | `encryption.recovery_recipient` | none | The public half of a key kept offline, which can open the data keys too. It starts with `age1pq1` |
 | `age_gate.mode` | `enforce` | `enforce` refuses what is too young. `observe` serves it, and logs and counts what it would refuse |
-| `age_gate.min_age` | `7d` | How old a release must be, such as `7d` or `12h`. For an image that is the time since larder first saw it, and for a package or module the time since it was published |
+| `age_gate.min_age` | `7d` | How old a release must be, such as `7d` or `12h`. For an image that counts from [when its clock starts](#when-the-clock-starts), and for a package or module from when it was published |
 | `age_gate.exceptions_file` | none | Absolute path of the [exceptions file](#exceptions) |
 | `oci.trusted` | none | Images that need no age: prefixes that end in a slash, or full names, each starting with a name from `oci.upstreams` |
 | `oci.fresh_for` | `5m` | How long a tag is served before larder asks its upstream again, at most `7d` |
 | `oci.upstreams` | none | Registries to cache, by the first path segment clients use. None can be called `npm`. There must be an upstream, a hosted prefix or `npm.url` |
 | `oci.upstreams.<name>.url` | none, required | The registry's `https` or `http` address, with no path and no credentials |
 | `oci.upstreams.<name>.credentials_file` | none | Absolute path of a file with one line, `username:password`. Without it larder pulls anonymously |
+| `oci.upstreams.<name>.hub_url` | `https://hub.docker.com` if `url` is `https://registry-1.docker.io`, else none | Address of the API that says when a tag was pushed to Docker Hub. Set it for an upstream that mirrors Docker Hub. Larder believes what it says, so name nothing else. It gets no credentials |
 | `oci.upstreams.<name>.trace` | `false` | Send the W3C `traceparent` header to this upstream. Only for registries you run |
 | `oci.upstreams.<name>.max_fetches` | `16` | The most fetches from it at once, for each server. More wait |
 | `oci.hosted` | none | Prefixes of the repositories clients push to, such as `autobutler/`. Each ends in a slash, and none may start with the name of an upstream, `npm` or `go`; see [below](#pushing) |
@@ -277,7 +278,7 @@ to a day. Without them, logins through it get 503. Everything else works. Signat
 ## Minimum age
 
 Larder refuses an image until `age_gate.min_age` has passed since it first saw the digest in that repository, because
-registries give images no publish time that can be trusted. The answer is 403 `DENIED` and says when the image was first
+most registries give images no publish time that can be trusted. The answer is 403 `DENIED` and says when the image was first
 seen and when it becomes available.
 
 - **Everything is checked**: tags and digests, GET and HEAD, and what is already cached.
@@ -296,6 +297,26 @@ seen and when it becomes available.
 
 Larder starts with no records of images, so under `enforce` every image is refused at first. Run with `mode: observe` for one
 `min_age` first. Then set `enforce` and restart the servers.
+
+### When the clock starts
+
+The clock of an image starts at the earliest of these times:
+
+- **A client asked for it** and larder read its manifest.
+- **The tag watch saw it.** Once an hour larder lists the tags of every repository clients used in the last 30 days, and
+  asks what new and known tags point to. A tag published meanwhile is therefore available one `min_age` after its
+  release, give or take that hour, without anyone having asked for it.
+- **Docker Hub says it was pushed.** When a client asks for a tag from Docker Hub that is too young, larder asks Docker
+  Hub's API when the tag was last pushed. The time counts only if the API names the same digest. A pull by digest alone
+  has no tag to ask about.
+
+The first listing of a repository grants no age: larder cannot know how long those tags have been there, so their clock
+starts when it checks them.
+
+The watch sends HEAD requests, which Docker Hub does not count as pulls. For each repository it reads at most 10,000 tags
+and checks at most 100 of them an hour: new ones first, then those clients ask for, then the ones it has not checked for
+the longest time. An image it misses starts its clock at the first use. If an upstream fails, larder logs it and tries
+again an hour later. All servers share the work, and each repository is listed by one of them.
 
 ### Exceptions
 

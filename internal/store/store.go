@@ -314,7 +314,7 @@ func (s *Store) Get(ctx context.Context, key Key, whole bool) (*Content, error) 
 	if row.Idle {
 		// It must not be evicted next, and a client that was told a blob is
 		// there has a day to push the manifest.
-		if err := s.query(ctx, "use", func(ctx context.Context, q *db.Queries) error {
+		if err := s.query(ctx, "touch", func(ctx context.Context, q *db.Queries) error {
 			return one(q.UseContent(ctx, db.UseContentParams{Upstream: key.Upstream, Repository: key.Repository, Kind: key.Kind, Digest: key.Digest}))
 		}); err != nil {
 			return nil, err

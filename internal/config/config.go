@@ -244,6 +244,10 @@ func (n NPM) validate() error {
 // Upstream is one remote registry.
 type Upstream struct {
 	URL string `yaml:"url"`
+	// HubURL is the address of Docker Hub's API, which says when a tag was
+	// pushed. Empty means https://hub.docker.com if URL is Docker Hub's
+	// registry, and that nobody is asked otherwise.
+	HubURL string `yaml:"hub_url"`
 	// CredentialsFile holds one line, username:password. Empty means larder
 	// pulls anonymously.
 	CredentialsFile string `yaml:"credentials_file"`
@@ -583,6 +587,11 @@ func Covers(list []string, name string) bool {
 func (u Upstream) validate() error {
 	if err := checkURL("url", u.URL, "https://registry-1.docker.io"); err != nil {
 		return err
+	}
+	if u.HubURL != "" {
+		if err := checkURL("hub_url", u.HubURL, "https://hub.docker.com"); err != nil {
+			return err
+		}
 	}
 	if u.MaxFetches < 0 {
 		return errors.New("max_fetches must be 1 or more")

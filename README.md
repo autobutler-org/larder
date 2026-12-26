@@ -21,7 +21,7 @@ make setup build
 ./build/larder token create --config larder.yaml --name me --read '*'
 ./build/larder serve --config larder.yaml
 docker login localhost:8080
-# Refused until a week after the first try, unless age_gate.mode is observe.
+# Refused until a week after its release, unless age_gate.mode is observe.
 docker pull localhost:8080/docker.io/library/alpine:3.22
 ```
 

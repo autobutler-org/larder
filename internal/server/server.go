@@ -113,6 +113,9 @@ func New(ctx context.Context, cfg config.Config, tel *telemetry.Telemetry) (*Ser
 	if err == nil && index != nil {
 		err = tel.WatchJob("go_index", st.GoIndexAge)
 	}
+	if err == nil {
+		err = tel.WatchJob(telemetry.JobTagWatch, db.New(st.Database()).TagWatchAge)
+	}
 	if err != nil {
 		st.Close()
 		return nil, err
@@ -227,8 +230,12 @@ func health(st *store.Store) http.HandlerFunc {
 	}
 }
 
-// StopFetches ends the fetches that go on after their callers left, so another
-// server can start them again at once. Call it once no request is running.
+// StartWatch starts the background watch of upstream tags, which StopFetches
+// ends. New does not, so a test decides when the watch runs.
+func (s *Server) StartWatch() { s.reg.StartWatch() }
+
+// StopFetches ends the fetches that go on after their callers left, and the tag
+// watch, so another server can start them again at once. Call it once no request is running.
 func (s *Server) StopFetches() { s.reg.Close() }
 
 // Close closes the database connections. Call it after StopFetches and once
