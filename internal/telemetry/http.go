@@ -33,9 +33,10 @@ const (
 
 // Cache states of a registry request.
 const (
-	CacheHit  = "hit"
-	CacheMiss = "miss"
-	CacheNone = "none"
+	CacheHit   = "hit"
+	CacheMiss  = "miss"
+	CacheStale = "stale"
+	CacheNone  = "none"
 )
 
 // StatusClientGone is recorded when the client left before an answer.
@@ -54,6 +55,9 @@ type Request struct {
 	Cache     string
 	// Outcome is derived from the status when empty.
 	Outcome string
+	// Upstream is a name from the configuration. It becomes a label only when
+	// the outcome is OutcomeUpstreamError.
+	Upstream string
 	// Name and Reference go on the span and the log line only.
 	Name, Reference string
 	// Caller is who logged in, for the span and the log line only.
@@ -140,8 +144,11 @@ func (t *Telemetry) finish(ctx context.Context, span trace.Span, method, scheme 
 		protocol := attribute.String("protocol", info.Protocol)
 		t.instruments.firstByte.Record(ctx, rw.first.Sub(start).Seconds(), metric.WithAttributes(
 			protocol, attribute.String("cache", info.Cache), attribute.String("outcome", outcome)))
-		t.instruments.requests.Add(ctx, 1, metric.WithAttributes(
-			protocol, attribute.String("operation", info.Operation), attribute.String("cache", info.Cache), attribute.String("outcome", outcome)))
+		counted := []attribute.KeyValue{protocol, attribute.String("operation", info.Operation), attribute.String("cache", info.Cache), attribute.String("outcome", outcome)}
+		if outcome == OutcomeUpstreamError && info.Upstream != "" {
+			counted = append(counted, attribute.String("upstream", info.Upstream))
+		}
+		t.instruments.requests.Add(ctx, 1, metric.WithAttributes(counted...))
 		t.instruments.transfer.Add(ctx, rw.written, metric.WithAttributes(protocol, attribute.String("direction", "to_client")))
 	}
 

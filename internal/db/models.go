@@ -29,6 +29,16 @@ type DataKey struct {
 	CreatedAt         time.Time
 }
 
+type Fetch struct {
+	Upstream   string
+	Repository string
+	Kind       string
+	Reference  string
+	Fence      int64
+	Failure    pgtype.Text
+	Until      time.Time
+}
+
 type Object struct {
 	Name   string
 	State  string
@@ -39,6 +49,21 @@ type Object struct {
 	DataKey      int64
 	HeaderSha256 []byte
 	Mac          []byte
+}
+
+type Pause struct {
+	Upstream string
+	Until    time.Time
+}
+
+type Tag struct {
+	Upstream   string
+	Repository string
+	Tag        string
+	Digest     string
+	CheckedAt  time.Time
+	DataKey    int64
+	Mac        []byte
 }
 
 type Token struct {

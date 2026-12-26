@@ -126,6 +126,8 @@ type larder struct {
 	services
 	tel  *telemetry.Telemetry
 	logs *syncBuffer
+	// stopFetches is what a shutdown does after the last request.
+	stopFetches func()
 }
 
 type syncBuffer struct {
@@ -165,9 +167,10 @@ func (s services) start(t *testing.T, upstreams map[string]config.Upstream) *lar
 	if err != nil {
 		t.Fatal(err)
 	}
-	l.tel, l.Server = tel, httptest.NewServer(srv)
+	l.tel, l.Server, l.stopFetches = tel, httptest.NewServer(srv), srv.StopFetches
 	t.Cleanup(func() {
 		l.Close()
+		srv.StopFetches()
 		srv.Close()
 	})
 	return l

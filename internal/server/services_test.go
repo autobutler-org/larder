@@ -31,8 +31,10 @@ type services struct {
 	// sets its own login.
 	token string
 	// auth goes into the configuration.
-	auth   config.Auth
-	bucket testenv.Bucket
+	auth config.Auth
+	// freshFor is how long a tag is not checked again. 0 checks every time.
+	freshFor time.Duration
+	bucket   testenv.Bucket
 }
 
 func newServices(t *testing.T) services {
@@ -94,7 +96,7 @@ func (s services) config(t *testing.T, upstreams map[string]config.Upstream) con
 		Database:   config.Database{URLFile: database},
 		Storage:    config.Storage{Endpoint: s.bucket.Endpoint, Region: "us-east-1", Bucket: s.bucket.Name, CredentialsFile: credentials},
 		Encryption: config.Encryption{RootKeyFiles: []string{s.rootKey}},
-		OCI:        config.OCI{Upstreams: upstreams},
+		OCI:        config.OCI{Upstreams: upstreams, FreshFor: s.freshFor},
 		Auth:       s.auth,
 	}
 }
@@ -293,4 +295,13 @@ func (s services) rootKeyText(t *testing.T) string {
 	}
 	_, key, _ := strings.Cut(string(raw), "\n")
 	return key
+}
+
+// endLeases lets the time of every claim and every remembered failure run out,
+// as if this test had waited.
+func (s services) endLeases(t *testing.T) {
+	t.Helper()
+	if _, err := s.pool(t).Exec(t.Context(), "UPDATE fetches SET until = clock_timestamp()"); err != nil {
+		t.Fatal(err)
+	}
 }

@@ -72,6 +72,9 @@ func serve(ctx context.Context, cfg config.Config, stderr io.Writer) error {
 	}
 	var srv *server.Server
 	defer func() {
+		if srv != nil {
+			srv.StopFetches()
+		}
 		flush, cancel := context.WithTimeout(context.WithoutCancel(ctx), flushTimeout)
 		defer cancel()
 		// A collector that is down is not a failure of the server.

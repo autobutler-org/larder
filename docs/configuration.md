@@ -35,10 +35,12 @@ oci:
 | `storage.credentials_file` | none, required | Absolute path of a file with one line, `access_key:secret_key` |
 | `encryption.root_key_files` | none, at least one | Absolute paths of files with one root key each. Every key opens what is stored, and the first one encrypts new data keys |
 | `encryption.recovery_recipient` | none | The public half of a key kept offline, which can open the data keys too. It starts with `age1pq1` |
+| `oci.fresh_for` | `5m` | How long a tag is served before larder asks its upstream again, up to `168h`. `0s` asks every time |
 | `oci.upstreams` | none, at least one | Registries to cache, by the first path segment clients use |
 | `oci.upstreams.<name>.url` | none, required | The registry's `https` or `http` address, with no path and no credentials |
 | `oci.upstreams.<name>.credentials_file` | none | Absolute path of a file with one line, `username:password`. Without it larder pulls anonymously |
 | `oci.upstreams.<name>.trace` | `false` | Send the W3C `traceparent` header to this upstream. Only for registries you run |
+| `oci.upstreams.<name>.max_fetches` | `16` | The most fetches from it at once, for each server. More wait. Each can hold 16 MiB in memory |
 | `auth.issuers`, `auth.rules` | none | Logins from GitHub Actions and Kubernetes; see [below](#logins-without-a-stored-token) |
 
 No secret goes in this file. Each `_file` setting names a file the platform provides, such as a mounted Kubernetes
@@ -167,7 +169,26 @@ docker pull localhost:8080/docker.io/library/alpine:3.22
 Docker Hub's official images need the `library/` prefix. An `http` upstream is not protected in transit: a digest
 protects a pull by digest, and nothing protects a tag.
 
-Larder reaches upstreams through `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` when they are set. Telemetry has no settings
+### When an upstream is slow, limited or down
+
+- **What is cached keeps working.** A digest never needs the upstream again. A tag the upstream does not confirm is
+  served as it last was, for up to 7 days, with a `Warning` header. Clients wait at most 5 seconds for that. This
+  includes an upstream that refuses larder's credentials. Only "not found" ends a tag at once.
+- **What is not cached** gets 502 when the upstream fails, 504 when it takes too long, or 503 with `Retry-After` when
+  it limits requests.
+- **All servers fetch an item once.** Other requests for it wait, on every server. If the server that fetches it dies,
+  another one starts over within 30 seconds. The fetch goes on when the client that caused it leaves.
+- **Failures are shared.** No server asks again for 10 seconds after a failure and for a minute after "not found". After
+  a 429, or a 503 with `Retry-After`, no server asks that upstream for anything until the time is over: what
+  `Retry-After` says, up to a day, or a minute without one.
+- **A layer is sent once all of it is verified,** so the first pull of a large one is silent until larder has it.
+  [design.md](design.md#pull-through) has what that means for Docker and containerd.
+
+An upstream may only redirect larder, or send it to a token endpoint, at a public address or at its own host and port.
+The upstream's own address in this file may be private. Credentials do not follow a redirect to another host.
+
+Larder reaches upstreams through `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` when they are set. The proxy
+then resolves the names, so it has to refuse redirects to private addresses itself. Telemetry has no settings
 here; see [observability.md](observability.md).
 
 [design.md](design.md) shows the settings planned for v1. They are rejected as unknown keys until the feature exists.

@@ -21,7 +21,8 @@ import (
 // Server is a ready http.Handler and what it must close.
 type Server struct {
 	http.Handler
-	store *store.Store
+	store    *store.Store
+	registry *registry.Registry
 }
 
 // New connects to the database and the bucket and returns a server for cfg.
@@ -30,7 +31,7 @@ func New(ctx context.Context, cfg config.Config, tel *telemetry.Telemetry) (*Ser
 	if err != nil {
 		return nil, err
 	}
-	reg, err := registry.New(cfg.OCI.Upstreams, st, tel)
+	reg, err := registry.New(cfg.OCI, st, tel)
 	if err != nil {
 		st.Close()
 		return nil, err
@@ -64,7 +65,7 @@ func New(ctx context.Context, cfg config.Config, tel *telemetry.Telemetry) (*Ser
 		})
 	}
 	mux.Handle("GET /v1/larder/health", gate.Require(health(st)))
-	return &Server{Handler: tel.Middleware(mux), store: st}, nil
+	return &Server{Handler: tel.Middleware(mux), store: st, registry: reg}, nil
 }
 
 // health reports whether the database and the bucket answer.
@@ -84,6 +85,10 @@ func health(st *store.Store) http.HandlerFunc {
 	}
 }
 
-// Close closes the database connections. Call it once no request is running
-// and telemetry is shut down, which reads the connection counts once more.
+// StopFetches ends the fetches that go on after their callers left, so another
+// server can start them again at once. Call it once no request is running.
+func (s *Server) StopFetches() { s.registry.Close() }
+
+// Close closes the database connections. Call it after StopFetches and once
+// telemetry is shut down, which reads the connection counts once more.
 func (s *Server) Close() { s.store.Close() }

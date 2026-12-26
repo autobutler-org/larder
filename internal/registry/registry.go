@@ -1,6 +1,8 @@
 // Package registry is the pull-through cache: it answers from the store, and
 // on a miss fetches from the upstream, verifies the digest and stores the
-// content before returning it. It knows nothing about serving HTTP.
+// content before returning it. All servers together fetch an item once
+// (fetch.go), and a tag whose upstream fails is served from an older copy. The
+// package knows nothing about serving HTTP.
 package registry
 
 import (
@@ -22,13 +24,9 @@ import (
 	"github.com/autobutler-org/larder/internal/upstream"
 )
 
-const (
-	// maxManifest is the size the OCI distribution specification asks
-	// registries to accept.
-	maxManifest = 4 << 20
-	// fetchTimeout bounds one fetch, body included.
-	fetchTimeout = 30 * time.Minute
-)
+// maxManifest is the size the OCI distribution specification asks registries
+// to accept.
+const maxManifest = 4 << 20
 
 // manifestTypes are the manifests larder understands and asks for.
 var manifestTypes = []string{
@@ -50,133 +48,174 @@ var (
 // Registry serves the configured upstreams through one store.
 type Registry struct {
 	store     *store.Store
-	upstreams map[string]*upstream.Client
+	upstreams map[string]*source
+	freshFor  time.Duration
 	tel       *telemetry.Telemetry
+	fetcher
 }
 
-// New returns a registry for the configured upstreams.
-func New(upstreams map[string]config.Upstream, st *store.Store, tel *telemetry.Telemetry) (*Registry, error) {
-	r := &Registry{store: st, upstreams: map[string]*upstream.Client{}, tel: tel}
-	for name, cfg := range upstreams {
-		client, err := upstream.New(name, cfg, tel)
+// source is an upstream and the room for fetches from it.
+type source struct {
+	*upstream.Client
+	name  string
+	slots chan struct{}
+}
+
+// New returns a registry for the configured upstreams. Close it.
+func New(cfg config.OCI, st *store.Store, tel *telemetry.Telemetry) (*Registry, error) {
+	r := &Registry{store: st, upstreams: map[string]*source{}, freshFor: cfg.FreshFor, tel: tel, fetcher: newFetcher()}
+	for name, up := range cfg.Upstreams {
+		client, err := upstream.New(name, up, tel)
 		if err != nil {
 			return nil, err
 		}
-		r.upstreams[name] = client
+		limit := up.MaxFetches
+		if limit == 0 {
+			limit = config.DefaultMaxFetches
+		}
+		tel.FetchLimit(context.Background(), name, limit)
+		r.upstreams[name] = &source{Client: client, name: name, slots: make(chan struct{}, limit)}
 	}
 	return r, nil
 }
 
-// Manifest returns a manifest by tag or digest, and whether it was cached. A
-// tag is always looked up upstream, since it can move. The caller closes the
-// content.
-func (r *Registry) Manifest(ctx context.Context, upstreamName, repository, reference string) (content *store.Content, cached bool, err error) {
-	client, ok := r.upstreams[upstreamName]
+// Answer is content to serve and how it was found.
+type Answer struct {
+	*store.Content
+	// Cache is telemetry.CacheHit, CacheMiss when the upstream was asked first,
+	// or CacheStale.
+	Cache string
+	// Stale is why the upstream could not confirm a stale copy, or nil.
+	Stale error
+}
+
+// Manifest returns a manifest by tag or digest. The caller closes it.
+func (r *Registry) Manifest(ctx context.Context, upstreamName, repository, reference string) (*Answer, error) {
+	return r.answer(ctx, store.Item{Upstream: upstreamName, Repository: repository, Kind: store.KindManifest, Reference: reference})
+}
+
+// Blob returns a blob by digest. The caller closes it.
+func (r *Registry) Blob(ctx context.Context, upstreamName, repository, digest string) (*Answer, error) {
+	return r.answer(ctx, store.Item{Upstream: upstreamName, Repository: repository, Kind: store.KindBlob, Reference: digest})
+}
+
+// answer serves item from the store if the copy there is fresh. Otherwise it
+// waits for the upstream, and falls back to a copy that is not too old.
+func (r *Registry) answer(ctx context.Context, item store.Item) (*Answer, error) {
+	from, ok := r.upstreams[item.Upstream]
 	if !ok {
-		return nil, false, fmt.Errorf("%w: %s", ErrUnknownUpstream, upstreamName)
+		return nil, fmt.Errorf("%w: %s", ErrUnknownUpstream, item.Upstream)
 	}
-	key := store.Key{Upstream: upstreamName, Repository: repository, Kind: store.KindManifest}
-	if strings.Contains(reference, ":") {
-		key.Digest = reference
-		if content, err := r.store.Get(ctx, key); !errors.Is(err, store.ErrNotFound) {
-			return content, err == nil, err
+	old, err := r.store.Find(ctx, item)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return nil, err
+	}
+	if err == nil && r.fresh(old) {
+		return &Answer{Content: old, Cache: telemetry.CacheHit}, nil
+	}
+	patience := fetchTimeout
+	if old != nil {
+		defer func() {
+			if old != nil {
+				_ = old.Close()
+			}
+		}()
+		if old.Age < config.MaxStale {
+			patience = stalePatience
 		}
 	}
-
-	if key, err = r.fetchManifest(ctx, client, key, reference); err != nil {
-		return nil, false, err
+	if err := r.refresh(ctx, from, item, patience); err != nil {
+		if old == nil || old.Age >= config.MaxStale || ctx.Err() != nil || !errors.Is(err, ErrUpstream) {
+			return nil, err
+		}
+		stale := &Answer{Content: old, Cache: telemetry.CacheStale, Stale: err}
+		old = nil
+		return stale, nil
 	}
-	content, err = r.reopen(ctx, key)
-	return content, false, err
+	content, err := r.store.Find(ctx, item)
+	if errors.Is(err, store.ErrNotFound) {
+		// The same bytes were stored for another repository, and someone
+		// removed that object. Get has forgotten it, so the next try works.
+		return nil, fmt.Errorf("%w: %s was removed from it", store.ErrBucket, item.Reference)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &Answer{Content: content, Cache: telemetry.CacheMiss}, nil
 }
 
-// fetchManifest stores the manifest reference names and returns its key.
-func (r *Registry) fetchManifest(ctx context.Context, client *upstream.Client, key store.Key, reference string) (store.Key, error) {
-	defer r.tel.Fetch(ctx, key.Upstream)()
-	ctx, cancel := context.WithTimeout(ctx, fetchTimeout)
-	defer cancel()
-	resp, err := client.Get(ctx, key.Repository, "manifests", reference, manifestTypes)
-	if err != nil {
-		return key, upstreamError(err)
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxManifest+1))
-	if err != nil {
-		return key, upstreamError(err)
-	}
-	if len(raw) > maxManifest {
-		return key, fmt.Errorf("%w: the manifest is larger than %d bytes", ErrUpstream, maxManifest)
-	}
-	mediaType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	if err != nil || !slices.Contains(manifestTypes, mediaType) {
-		return key, fmt.Errorf("%w: unsupported manifest type %q", ErrUpstream, mediaType)
-	}
-	if key.Digest == "" {
-		// Nothing but the upstream says what a tag points to. When it names
-		// the digest too, the bytes must agree.
-		sum := sha256.Sum256(raw)
-		key.Digest = "sha256:" + hex.EncodeToString(sum[:])
-		if claimed := resp.Header.Get("Docker-Content-Digest"); strings.HasPrefix(claimed, "sha256:") {
-			key.Digest = claimed
+// fresh reports whether content can be served without asking the upstream. Its
+// Age is 0 for a digest.
+func (r *Registry) fresh(content *store.Content) bool {
+	return content.Age == 0 || content.Age < r.freshFor
+}
+
+// download gets what lease is for from the upstream and stores it, which ends
+// the lease. known says that the store has an older answer for a tag.
+func (r *Registry) download(ctx context.Context, from *source, lease *store.Lease, known bool) error {
+	if known {
+		digest, err := from.Digest(ctx, lease.Item.Repository, lease.Item.Reference, manifestTypes)
+		if err != nil {
+			return upstreamError(err)
+		}
+		if digest != "" {
+			if err := lease.Confirm(ctx, digest); !errors.Is(err, store.ErrNotFound) {
+				return err
+			}
 		}
 	}
-	return key, r.save(ctx, key, mediaType, int64(len(raw)), bytes.NewReader(raw))
-}
-
-// Blob returns a blob by digest, and whether it was cached. The caller closes
-// the content.
-func (r *Registry) Blob(ctx context.Context, upstreamName, repository, digest string) (content *store.Content, cached bool, err error) {
-	client, ok := r.upstreams[upstreamName]
-	if !ok {
-		return nil, false, fmt.Errorf("%w: %s", ErrUnknownUpstream, upstreamName)
+	if lease.Item.Kind == store.KindManifest {
+		return r.fetchManifest(ctx, from, lease)
 	}
-	key := store.Key{Upstream: upstreamName, Repository: repository, Kind: store.KindBlob, Digest: digest}
-	if content, err := r.store.Get(ctx, key); !errors.Is(err, store.ErrNotFound) {
-		return content, err == nil, err
-	}
-
-	if err := r.fetchBlob(ctx, client, key); err != nil {
-		return nil, false, err
-	}
-	content, err = r.reopen(ctx, key)
-	return content, false, err
-}
-
-func (r *Registry) fetchBlob(ctx context.Context, client *upstream.Client, key store.Key) error {
-	defer r.tel.Fetch(ctx, key.Upstream)()
-	ctx, cancel := context.WithTimeout(ctx, fetchTimeout)
-	defer cancel()
-	resp, err := client.Get(ctx, key.Repository, "blobs", key.Digest, nil)
+	resp, err := from.Get(ctx, lease.Item.Repository, "blobs", lease.Item.Reference, nil)
 	if err != nil {
 		return upstreamError(err)
 	}
 	defer resp.Body.Close()
-	return r.save(ctx, key, "application/octet-stream", resp.ContentLength, resp.Body)
+	return r.save(ctx, lease, lease.Item.Reference, "application/octet-stream", resp.ContentLength, resp.Body)
+}
+
+func (r *Registry) fetchManifest(ctx context.Context, from *source, lease *store.Lease) error {
+	resp, err := from.Get(ctx, lease.Item.Repository, "manifests", lease.Item.Reference, manifestTypes)
+	if err != nil {
+		return upstreamError(err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxManifest+1))
+	if err != nil {
+		return upstreamError(err)
+	}
+	if len(raw) > maxManifest {
+		return fmt.Errorf("%w: the manifest is larger than %d bytes", ErrUpstream, maxManifest)
+	}
+	mediaType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if err != nil || !slices.Contains(manifestTypes, mediaType) {
+		return fmt.Errorf("%w: unsupported manifest type %q", ErrUpstream, mediaType)
+	}
+	digest := lease.Item.Reference
+	if lease.Item.IsTag() {
+		// Nothing but the upstream says what a tag points to. When it names
+		// the digest too, the bytes must agree.
+		sum := sha256.Sum256(raw)
+		digest = "sha256:" + hex.EncodeToString(sum[:])
+		if claimed := resp.Header.Get("Docker-Content-Digest"); strings.HasPrefix(claimed, "sha256:") {
+			digest = claimed
+		}
+	}
+	return r.save(ctx, lease, digest, mediaType, int64(len(raw)), bytes.NewReader(raw))
 }
 
 // save verifies and stores what an upstream sent.
-func (r *Registry) save(ctx context.Context, key store.Key, mediaType string, size int64, body io.Reader) error {
-	err := r.store.Save(ctx, key, mediaType, size, body)
+func (r *Registry) save(ctx context.Context, lease *store.Lease, digest, mediaType string, size int64, body io.Reader) error {
+	err := lease.Save(ctx, digest, mediaType, size, body)
 	if errors.Is(err, store.ErrDigestMismatch) {
 		r.tel.IntegrityFailure(ctx, telemetry.SourceUpstream)
-		return fmt.Errorf("%w: %s: %w", ErrUpstream, key.Digest, err)
+		return fmt.Errorf("%w: %s: %w", ErrUpstream, digest, err)
 	}
 	if se, ok := errors.AsType[*store.SourceError](err); ok {
 		return upstreamError(se.Err)
 	}
 	return err
-}
-
-// reopen opens what was just stored. Its bytes are read with ctx, so that must
-// not be the context of the fetch, which has ended.
-func (r *Registry) reopen(ctx context.Context, key store.Key) (*store.Content, error) {
-	content, err := r.store.Get(ctx, key)
-	if errors.Is(err, store.ErrNotFound) {
-		// The same bytes were stored for another repository, and someone
-		// removed that object. Get has forgotten it, so the next try works.
-		return nil, fmt.Errorf("%w: %s was removed from it", store.ErrBucket, key.Digest)
-	}
-	return content, err
 }
 
 func upstreamError(err error) error {

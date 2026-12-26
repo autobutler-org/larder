@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 const minimal = `
@@ -26,6 +27,12 @@ func TestParse(t *testing.T) {
 	}
 	if cfg.Storage.Region != "us-east-1" {
 		t.Errorf("region defaults to %q, want us-east-1", cfg.Storage.Region)
+	}
+	if cfg.OCI.FreshFor != 5*time.Minute {
+		t.Errorf("fresh_for defaults to %s, want 5m", cfg.OCI.FreshFor)
+	}
+	if cfg, err := Parse([]byte(minimal + "  fresh_for: 0s\n")); err != nil || cfg.OCI.FreshFor != 0 {
+		t.Errorf("fresh_for: 0s gave %s, %v", cfg.OCI.FreshFor, err)
 	}
 	if got := cfg.OCI.Upstreams["docker.io"].URL; got != "https://registry-1.docker.io" {
 		t.Errorf("upstream url %q", got)
@@ -57,6 +64,9 @@ func TestParseRejects(t *testing.T) {
 		{"upstream url with a path", "oci: {upstreams: {a.io: {url: https://a.io/v2}}}\n", "path"},
 		{"upstream url with credentials", "oci: {upstreams: {a.io: {url: 'https://u:hunter2@a.io'}}}\n", "a.io"},
 		{"upstream url scheme", "oci: {upstreams: {a.io: {url: ftp://a.io}}}\n", "http"},
+		{"negative fetch limit", "oci: {upstreams: {a.io: {url: https://a.io, max_fetches: -1}}}\n", "max_fetches must be 1 or more"},
+		{"negative freshness", minimal + "  fresh_for: -1s\n", "oci.fresh_for"},
+		{"fresh for longer than stale copies last", minimal + "  fresh_for: 169h\n", "oci.fresh_for"},
 		{"upstream name with a slash", "oci: {upstreams: {a.io/x: {url: https://a.io}}}\n", "a.io/x"},
 	}
 	for _, tt := range tests {

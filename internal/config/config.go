@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"filippo.io/age"
 	"go.yaml.in/yaml/v3"
@@ -104,6 +105,8 @@ type OCI struct {
 	// Upstreams are the registries to cache, by the first path segment
 	// clients use for them, such as docker.io.
 	Upstreams map[string]Upstream `yaml:"upstreams"`
+	// FreshFor is how long a tag is served without asking its upstream again.
+	FreshFor time.Duration `yaml:"fresh_for"`
 }
 
 // Upstream is one remote registry.
@@ -115,7 +118,17 @@ type Upstream struct {
 	// Trace sends the W3C trace context to this upstream. Set it only for
 	// registries we run.
 	Trace bool `yaml:"trace"`
+	// MaxFetches is the most fetches from it at once, per server. 0 means
+	// DefaultMaxFetches.
+	MaxFetches int `yaml:"max_fetches"`
 }
+
+// DefaultMaxFetches is the limit of an upstream that sets none. Each fetch can
+// hold 16 MiB in memory.
+const DefaultMaxFetches = 16
+
+// MaxStale is how long a tag is served without word from its upstream.
+const MaxStale = 7 * 24 * time.Hour
 
 var (
 	unknownKey   = regexp.MustCompile(`field (\S+) not found in type \S+`)
@@ -125,7 +138,7 @@ var (
 // Parse reads and validates a configuration file's contents. The error lists
 // every problem found.
 func Parse(raw []byte) (Config, error) {
-	cfg := Config{Listen: "127.0.0.1:8080", Storage: Storage{Region: "us-east-1"}}
+	cfg := Config{Listen: "127.0.0.1:8080", Storage: Storage{Region: "us-east-1"}, OCI: OCI{FreshFor: 5 * time.Minute}}
 	dec := yaml.NewDecoder(bytes.NewReader(raw))
 	dec.KnownFields(true)
 	if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
@@ -169,6 +182,9 @@ func (c Config) validate() error {
 	}
 	if len(c.OCI.Upstreams) == 0 {
 		errs = append(errs, errors.New("oci.upstreams needs at least one registry, for example docker.io: {url: https://registry-1.docker.io}"))
+	}
+	if c.OCI.FreshFor < 0 || c.OCI.FreshFor > MaxStale {
+		errs = append(errs, errors.New("oci.fresh_for must be a time from 0s, which asks the upstream about a tag every time, to 168h"))
 	}
 	names := make([]string, 0, len(c.OCI.Upstreams))
 	for name := range c.OCI.Upstreams {
@@ -327,6 +343,9 @@ func CheckAccess(name string) error {
 func (u Upstream) validate() error {
 	if err := checkURL("url", u.URL, "https://registry-1.docker.io"); err != nil {
 		return err
+	}
+	if u.MaxFetches < 0 {
+		return errors.New("max_fetches must be 1 or more")
 	}
 	if u.CredentialsFile != "" {
 		return checkFile("credentials_file", u.CredentialsFile)
