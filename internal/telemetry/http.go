@@ -56,6 +56,8 @@ type Request struct {
 	Outcome string
 	// Name and Reference go on the span and the log line only.
 	Name, Reference string
+	// Caller is who logged in, for the span and the log line only.
+	Caller string
 	// Err is logged, never sent to the client.
 	Err error
 }
@@ -76,7 +78,10 @@ func Describe(ctx context.Context) *Request {
 func (t *Telemetry) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
-		method := knownMethod(r.Method)
+		method, scheme := knownMethod(r.Method), "http"
+		if r.TLS != nil {
+			scheme = "https"
+		}
 		ctx := t.propagator.Extract(r.Context(), propagation.HeaderCarrier(r.Header))
 		ctx = trace.ContextWithRemoteSpanContext(ctx, trace.SpanContextFromContext(ctx).WithTraceState(trace.TraceState{}))
 		ctx, span := t.tracer.Start(ctx, method, trace.WithSpanKind(trace.SpanKindServer))
@@ -84,7 +89,7 @@ func (t *Telemetry) Middleware(next http.Handler) http.Handler {
 		ctx = context.WithValue(ctx, requestKey{}, info)
 		// The metrics of a canceled request still count.
 		rec := context.WithoutCancel(ctx)
-		active := metric.WithAttributes(attribute.String("http.request.method", method), attribute.String("url.scheme", "http"))
+		active := metric.WithAttributes(attribute.String("http.request.method", method), attribute.String("url.scheme", scheme))
 		t.instruments.activeRequests.Add(rec, 1, active)
 		rw := &responseWriter{ResponseWriter: w}
 		defer func() {
@@ -97,7 +102,7 @@ func (t *Telemetry) Middleware(next http.Handler) http.Handler {
 					http.Error(rw, "internal error", http.StatusInternalServerError)
 				}
 			}
-			t.finish(rec, span, method, info, rw, start)
+			t.finish(rec, span, method, scheme, info, rw, start)
 			if p != nil {
 				// The connection must not look like a complete answer.
 				panic(http.ErrAbortHandler)
@@ -107,7 +112,7 @@ func (t *Telemetry) Middleware(next http.Handler) http.Handler {
 	})
 }
 
-func (t *Telemetry) finish(ctx context.Context, span trace.Span, method string, info *Request, rw *responseWriter, start time.Time) {
+func (t *Telemetry) finish(ctx context.Context, span trace.Span, method, scheme string, info *Request, rw *responseWriter, start time.Time) {
 	end := time.Now()
 	status := rw.status
 	if status == 0 {
@@ -127,7 +132,7 @@ func (t *Telemetry) finish(ctx context.Context, span trace.Span, method string, 
 	}
 
 	t.instruments.serverDuration.Record(ctx, end.Sub(start).Seconds(), metric.WithAttributes(
-		attribute.String("http.request.method", method), attribute.String("url.scheme", "http"),
+		attribute.String("http.request.method", method), attribute.String("url.scheme", scheme),
 		attribute.String("http.route", info.Route), attribute.Int("http.response.status_code", status)))
 	level := slog.LevelDebug
 	if info.Protocol != "" {
@@ -141,14 +146,15 @@ func (t *Telemetry) finish(ctx context.Context, span trace.Span, method string, 
 	}
 
 	span.SetName(method + " " + info.Route)
-	span.SetAttributes(attribute.String("http.request.method", method), attribute.String("url.scheme", "http"),
+	span.SetAttributes(attribute.String("http.request.method", method), attribute.String("url.scheme", scheme),
 		attribute.String("http.route", info.Route), attribute.Int("http.response.status_code", status),
 		attribute.String("larder.outcome", outcome), attribute.String("larder.cache", info.Cache),
-		attribute.String("larder.name", info.Name), attribute.String("larder.reference", info.Reference))
+		attribute.String("larder.name", info.Name), attribute.String("larder.reference", info.Reference),
+		attribute.String("larder.caller", info.Caller))
 	attrs := []slog.Attr{
 		slog.String("method", method), slog.String("route", info.Route), slog.Int("status", status),
 		slog.String("outcome", outcome), slog.String("cache", info.Cache), slog.String("name", info.Name),
-		slog.String("reference", info.Reference), slog.Int64("bytes", rw.written), slog.Duration("duration", end.Sub(start)),
+		slog.String("reference", info.Reference), slog.String("caller", info.Caller), slog.Int64("bytes", rw.written), slog.Duration("duration", end.Sub(start)),
 	}
 	if info.Err != nil {
 		msg := scrub(info.Err.Error())

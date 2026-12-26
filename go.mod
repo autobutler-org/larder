@@ -4,6 +4,8 @@ go 1.27.5
 
 require (
 	filippo.io/age v1.4.0
+	github.com/coreos/go-oidc/v3 v3.22.0
+	github.com/go-jose/go-jose/v4 v4.1.8
 	github.com/google/go-containerregistry v0.22.1
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/minio/minio-go/v7 v7.4.1
@@ -285,6 +287,7 @@ require (
 	golang.org/x/exp/typeparams v0.0.0-20260811152304-ee035b5b010f // indirect
 	golang.org/x/mod v0.44.0 // indirect
 	golang.org/x/net v0.65.0 // indirect
+	golang.org/x/oauth2 v0.38.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/sys v0.51.0 // indirect
 	golang.org/x/telemetry v0.0.0-20261209163622-71384a4e5764 // indirect

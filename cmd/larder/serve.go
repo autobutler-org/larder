@@ -2,12 +2,15 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"github.com/autobutler-org/larder/internal/config"
@@ -34,7 +37,8 @@ docker pull localhost:8080/docker.io/library/alpine:3.22.
 Run larder migrate first; an older database schema is refused. Any number of
 servers can share one database and one bucket.
 
-There is no login yet, so listen must be a loopback address.
+Every request needs a token, except /healthz and /readyz. Create one with larder
+token create. A listen address that is not loopback needs a certificate in tls.
 Telemetry is exported as the standard OTEL_* environment variables say, and
 nowhere without them. JSON logs go to standard error.`,
 		setup: func(fs *flag.FlagSet) runner {
@@ -83,8 +87,17 @@ func serve(ctx context.Context, cfg config.Config, stderr io.Writer) error {
 	}
 
 	web := newWebServer(srv, bodyTimeout)
+	// Clients reach this with failed handshakes, which are not ours to log.
+	web.ErrorLog = slog.NewLogLogger(tel.Logger().Handler(), slog.LevelDebug)
 	failed := make(chan error, 1)
-	go func() { failed <- web.Serve(listener) }()
+	if cfg.TLS == (config.TLS{}) {
+		go func() { failed <- web.Serve(listener) }()
+	} else {
+		if web.TLSConfig, err = tlsConfig(cfg.TLS, tel.Logger()); err != nil {
+			return err
+		}
+		go func() { failed <- web.ServeTLS(listener, "", "") }()
+	}
 	tel.Logger().Info("listening", "addr", listener.Addr().String(), "version", version)
 	select {
 	case err := <-failed:
@@ -113,4 +126,33 @@ func newWebServer(handler http.Handler, bodyLimit time.Duration) *http.Server {
 		handler.ServeHTTP(w, r)
 	})
 	return &http.Server{Handler: limited, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
+}
+
+// tlsConfig serves the certificate the files hold at each handshake, so one
+// that was renewed is used without a restart.
+//
+// ponytail: reads both files per handshake, which costs less than the
+// handshake. Watch their times if that ever shows.
+func tlsConfig(files config.TLS, logger *slog.Logger) (*tls.Config, error) {
+	var last atomic.Pointer[tls.Certificate]
+	load := func() error {
+		cert, err := tls.LoadX509KeyPair(files.CertFile, files.KeyFile)
+		if err == nil {
+			last.Store(&cert)
+		}
+		return err
+	}
+	if err := load(); err != nil {
+		return nil, fmt.Errorf("load tls.cert_file and tls.key_file: %w", err)
+	}
+	return &tls.Config{
+		MinVersion: tls.VersionTLS13,
+		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			if err := load(); err != nil {
+				// One file may be replaced before the other.
+				logger.Warn("the certificate cannot be loaded, so the last one stays in use", "err", err)
+			}
+			return last.Load(), nil
+		},
+	}, nil
 }

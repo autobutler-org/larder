@@ -37,6 +37,7 @@ type instruments struct {
 	requests        metric.Int64Counter
 	transfer        metric.Int64Counter
 	integrity       metric.Int64Counter
+	loginFailures   metric.Int64Counter
 	activeRequests  metric.Int64UpDownCounter
 	activeFetches   metric.Int64UpDownCounter
 	bucketRequests  metric.Int64UpDownCounter
@@ -68,6 +69,7 @@ func newInstruments(m metric.Meter) (*instruments, error) {
 		requests:        counter("larder.requests", "{request}", "Registry requests by how they ended."),
 		transfer:        counter("larder.transfer", "By", "Bytes moved, by direction."),
 		integrity:       counter("larder.integrity.failures", "{failure}", "Content that did not match its digest."),
+		loginFailures:   counter("larder.login.failures", "{failure}", "Logins that were refused."),
 		activeRequests:  active("http.server.active_requests", "{request}", "HTTP server requests in progress."),
 		activeFetches:   active("larder.fetches.active", "{fetch}", "Fetches from upstreams in progress."),
 		bucketRequests:  active("larder.bucket.requests.active", "{request}", "Requests to the bucket in progress or waiting for a connection."),
@@ -99,6 +101,12 @@ func (t *Telemetry) StorageOperation(ctx context.Context, backend, operation str
 // IntegrityFailure counts content whose bytes did not match its digest.
 func (t *Telemetry) IntegrityFailure(ctx context.Context, source string) {
 	t.instruments.integrity.Add(ctx, 1, metric.WithAttributes(attribute.String("source", source)))
+}
+
+// LoginFailure counts a refused login. issuer is a name from the configuration
+// or a fixed one, and reason is from a fixed list.
+func (t *Telemetry) LoginFailure(ctx context.Context, issuer, reason string) {
+	t.instruments.loginFailures.Add(context.WithoutCancel(ctx), 1, metric.WithAttributes(attribute.String("issuer", issuer), attribute.String("reason", reason)))
 }
 
 // Fetch marks a fetch from upstream as active until the result is called.

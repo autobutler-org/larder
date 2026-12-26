@@ -9,7 +9,9 @@ import (
 	"io"
 	"net/http"
 
+	"github.com/autobutler-org/larder/internal/auth"
 	"github.com/autobutler-org/larder/internal/config"
+	"github.com/autobutler-org/larder/internal/login"
 	"github.com/autobutler-org/larder/internal/oci"
 	"github.com/autobutler-org/larder/internal/registry"
 	"github.com/autobutler-org/larder/internal/store"
@@ -33,8 +35,25 @@ func New(ctx context.Context, cfg config.Config, tel *telemetry.Telemetry) (*Ser
 		st.Close()
 		return nil, err
 	}
+	tokens, err := auth.Open(ctx, st.Database(), st.Root(), cfg.Encryption.RecoveryRecipient)
+	if err != nil {
+		st.Close()
+		return nil, err
+	}
+	issuers, err := auth.NewIssuers(cfg.Auth, func(name string, next http.RoundTripper) http.RoundTripper {
+		return tel.Transport(name, "auth", false, next)
+	})
+	if err != nil {
+		st.Close()
+		return nil, err
+	}
+	gate := login.New(tokens, issuers, cfg.PublicURL, tel)
 	mux := http.NewServeMux()
-	mux.Handle("/v2/", oci.Handler(reg))
+	// Every path needs a login unless it is listed here without one.
+	mux.Handle("/", gate.Require(http.NotFoundHandler()))
+	mux.Handle("/v2/", oci.Handler(reg, gate))
+	mux.HandleFunc(login.TokenPath, gate.Token)
+	mux.HandleFunc(login.OIDCPath, gate.Exchange)
 	// Neither probe depends on Postgres or the bucket. Every server shares
 	// those, so taking servers out of rotation or restarting them would only
 	// turn a clear 503 into a refused connection.
@@ -44,7 +63,7 @@ func New(ctx context.Context, cfg config.Config, tel *telemetry.Telemetry) (*Ser
 			_, _ = io.WriteString(w, "ok\n")
 		})
 	}
-	mux.HandleFunc("GET /v1/larder/health", health(st))
+	mux.Handle("GET /v1/larder/health", gate.Require(health(st)))
 	return &Server{Handler: tel.Middleware(mux), store: st}, nil
 }
 

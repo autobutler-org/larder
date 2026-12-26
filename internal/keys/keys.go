@@ -15,7 +15,9 @@ import (
 	"bytes"
 	"crypto/hkdf"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -31,6 +33,10 @@ import (
 const (
 	keyFileComment = "# larder root key. Keep a copy outside larder: without it, nothing larder stored can be read.\n"
 	dataKeyPurpose = "larder data key"
+	// tokenKeyPurpose marks a key that signs tokens.
+	tokenKeyPurpose = "larder token key"
+	// tokenKeySize is the bytes of such a key, for HMAC-SHA256.
+	tokenKeySize = 32
 
 	// What a derived key signs.
 	signsWrapped = "larder wrapped secrets v1"
@@ -183,6 +189,37 @@ func (r *Root) Rewrap(wrapped Wrapped) (Wrapped, error) {
 		return Wrapped{}, err
 	}
 	return r.wrap(dataKeyPurpose, wrapped.ID, key.String())
+}
+
+// NewTokenKey returns a new key that signs tokens, to store under id.
+func (r *Root) NewTokenKey(id int64) (Wrapped, error) {
+	key := make([]byte, tokenKeySize)
+	if _, err := rand.Read(key); err != nil {
+		return Wrapped{}, fmt.Errorf("generate a token key: %w", err)
+	}
+	return r.wrap(tokenKeyPurpose, id, base64.StdEncoding.EncodeToString(key))
+}
+
+// TokenKey opens a wrapped token key.
+func (r *Root) TokenKey(wrapped Wrapped) ([]byte, error) {
+	text, err := r.unwrap(tokenKeyPurpose, wrapped)
+	if err != nil {
+		return nil, err
+	}
+	key, err := base64.StdEncoding.DecodeString(text)
+	if err != nil || len(key) != tokenKeySize {
+		return nil, errors.New("a token key in the database is not a key")
+	}
+	return key, nil
+}
+
+// RewrapTokenKey wraps a token key again, to the recipients of today.
+func (r *Root) RewrapTokenKey(wrapped Wrapped) (Wrapped, error) {
+	key, err := r.TokenKey(wrapped)
+	if err != nil {
+		return Wrapped{}, err
+	}
+	return r.wrap(tokenKeyPurpose, wrapped.ID, base64.StdEncoding.EncodeToString(key))
 }
 
 // wrap encrypts one line of text and signs the result. The purpose goes first

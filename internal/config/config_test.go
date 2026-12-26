@@ -40,8 +40,8 @@ func TestParseRejects(t *testing.T) {
 		{"duplicate key", minimal + "oci: {}\n", "already defined"},
 		{"two documents", minimal + "---\nlisten: x\n", "more than one"},
 		{"bad listen", minimal + "listen: localhost\n", "listen"},
-		{"listen on every address", minimal + "listen: ':8080'\n", "loopback"},
-		{"listen on a public address", minimal + "listen: 192.0.2.1:8080\n", "loopback"},
+		{"listen on every address", minimal + "listen: ':8080'\n", "tls.cert_file and tls.key_file are required"},
+		{"listen on a public address", minimal + "listen: 192.0.2.1:8080\n", "public_url is required"},
 		{"relative credentials file", "oci: {upstreams: {a.io: {url: https://a.io, credentials_file: x}}}\n", "credentials_file"},
 		{"no database", "storage: {}\n", "database.url_file is required"},
 		{"relative database file", "database: {url_file: x}\n", "database.url_file"},
@@ -70,6 +70,63 @@ func TestParseRejects(t *testing.T) {
 			}
 			if strings.Contains(err.Error(), "hunter2") {
 				t.Errorf("error %q contains the password", err)
+			}
+		})
+	}
+}
+
+const public = minimal + `
+listen: ":8443"
+public_url: https://larder.example.com
+tls: {cert_file: /tls.crt, key_file: /tls.key}
+auth:
+  issuers:
+    - {name: github, issuer: https://token.actions.githubusercontent.com, audience: https://larder.example.com}
+    - {name: cluster, issuer: https://kubernetes.default.svc, audience: larder, ca_file: /ca.crt, token_file: /token}
+  rules:
+    - issuer: github
+      match: {repository_id: 123456, ref: refs/heads/main}
+      push: [autobutler/quark/]
+    - issuer: cluster
+      match: {sub: "system:serviceaccount:ci:runner"}
+      read: ["*"]
+`
+
+func TestLogins(t *testing.T) {
+	cfg, err := Parse([]byte(public))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Auth.Rules[0].Match["repository_id"]; got != "123456" {
+		t.Errorf("repository_id is %q", got)
+	}
+	for _, tt := range []struct{ name, old, replacement, want string }{
+		{"no tls", "tls: {cert_file: /tls.crt, key_file: /tls.key}", "", "tls.cert_file and tls.key_file are required"},
+		{"half of tls", ", key_file: /tls.key", "", "tls.key_file is required"},
+		{"no public url", "public_url: https://larder.example.com", "", "public_url is required"},
+		{"public url in clear", "public_url: https", "public_url: http", "public_url must be an https address"},
+		{"only issuer and audience", `{sub: "system:serviceaccount:ci:runner"}`, "{iss: https://kubernetes.default.svc, aud: larder}", "a claim that says who the token is for"},
+		{"no match", `match: {sub: "system:serviceaccount:ci:runner"}`, "", "a claim that says who the token is for"},
+		{"any GitHub user's main branch", "repository_id: 123456, ", "", "workflows of any GitHub user"},
+		{"wildcard", "system:serviceaccount:ci:runner", "system:serviceaccount:ci:*", "there are no wildcards"},
+		{"empty claim", `"system:serviceaccount:ci:runner"`, `""`, "match.sub must be"},
+		{"unknown issuer", "issuer: cluster", "issuer: other", "not the name of one in auth.issuers"},
+		{"no access", `read: ["*"]`, "", "gives no access"},
+		{"partial wildcard", `read: ["*"]`, `read: ["docker.io/*"]`, "must be * for everything"},
+		{"issuer in clear", "issuer: https://kub", "issuer: http://kub", "issuer must be an https address"},
+		{"no audience", ", audience: larder", "", "audience is required"},
+		{"two issuers of one name", "name: cluster", "name: github", "used twice"},
+		{"reserved name", "name: cluster", "name: larder", "not larder"},
+		{"token without an authority", "ca_file: /ca.crt, ", "", "token_file needs ca_file"},
+		{"keys and token", "ca_file: /ca.crt", "keys_file: /keys", "keys_file replaces"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			text := strings.Replace(public, tt.old, tt.replacement, 1)
+			if text == public {
+				t.Fatal("nothing was replaced")
+			}
+			if _, err := Parse([]byte(text)); err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("got %v, want it to contain %q", err, tt.want)
 			}
 		})
 	}

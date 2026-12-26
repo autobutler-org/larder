@@ -15,6 +15,8 @@ internal/config/  the configuration file: strict parsing and validation
 internal/testenv/ a Postgres schema and an S3 bucket of its own for each test that asks
 compose.yaml      the Postgres and the S3-compatible server the tests use
 internal/server/  puts the parts below together; its tests run larder against a fake registry and OTLP collector
+internal/auth/    who a caller is and what they may use: tokens, OpenID Connect issuers, access rules; no HTTP serving
+internal/login/   the HTTP side of internal/auth: challenges, /token and /auth/oidc
 internal/oci/     the HTTP handlers for the OCI distribution API; no caching rules
 internal/registry/ the pull-through cache: store first, then upstream, verify, store, serve; no HTTP serving
 internal/upstream/ requests to a remote registry, and its login (go-containerregistry); no digests, no storage
@@ -52,6 +54,8 @@ Use the Makefile, not ad-hoc commands. `make help` lists the targets. Before pus
 - After changing `sql/queries` or a migration, run `make generate`. Never edit a merged migration; add one.
 - A new metric or label needs a row in `docs/observability.md`. Label values come from fixed lists or the
   configuration, never from a client or an upstream.
+- Every path needs a login unless `internal/server` lists it as open. Check access before looking anything up, so an
+  answer never tells a caller without access what exists.
 - A new request path sets its route, operation and outcome through `telemetry.Describe`, and joins
   `TestSecretsAreNotExported`.
 

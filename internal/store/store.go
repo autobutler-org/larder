@@ -210,6 +210,12 @@ func newClient(cfg config.Storage, tel *telemetry.Telemetry) (*minio.Client, err
 	return client, nil
 }
 
+// Database returns the database connections, which other packages share.
+func (s *Store) Database() *pgxpool.Pool { return s.pool }
+
+// Root returns the root key.
+func (s *Store) Root() *keys.Root { return s.root }
+
 // Close closes the database connections.
 func (s *Store) Close() { s.pool.Close() }
 

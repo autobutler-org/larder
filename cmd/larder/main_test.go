@@ -47,6 +47,12 @@ func TestDispatch(t *testing.T) {
 		{"key generate where it cannot write", []string{"key", "generate", "--out", good + "/x"}, 1, "", "create the key file"},
 		{"migrate help", []string{"migrate", "--help"}, 0, "database.url_file", ""},
 		{"migrate without a database", []string{"migrate", "--config", good}, 1, "", "read database.url_file"},
+		{"token create help", []string{"token", "create", "--help"}, 0, "--read NAMES", ""},
+		{"token without a name", []string{"token", "create", "--read", "*"}, 2, "", "--name is required"},
+		{"token without access", []string{"token", "create", "--name", "x"}, 2, "", "set --read or --push"},
+		{"token without end", []string{"token", "create", "--name", "x", "--read", "*", "--expires", "0d"}, 2, "", "such as 90d"},
+		{"token for too long", []string{"token", "create", "--name", "x", "--read", "*", "--expires", "99999999999d"}, 2, "", "at most 3650d"},
+		{"revoke nothing", []string{"token", "revoke"}, 2, "", "--id is required"},
 		{"missing file", []string{"config", "check", "--config", good + ".missing"}, 1, "", "--config"},
 	}
 	for _, tt := range tests {
