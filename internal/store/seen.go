@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"math"
 	"slices"
 	"strconv"
 	"time"
@@ -152,47 +153,80 @@ func (s *Store) Lineage(ctx context.Context, key Key, digests ...string) (now ti
 	return now, seen, err
 }
 
-// PointTag records that tag points to digest, and returns every digest it was
-// seen to point to, the latest first.
-func (s *Store) PointTag(ctx context.Context, key Key, tag, digest string) (history []string, err error) {
+// Tag returns every digest the tag item names was seen to point to, the latest
+// first, and how long ago its upstream was last asked. The time is longer than
+// any limit if that is not known. A row larder did not write is reported and
+// left out.
+func (s *Store) Tag(ctx context.Context, item Item) (history []string, age time.Duration, err error) {
+	key, tag := item.Key(""), item.Reference
 	var damaged []string
-	err = s.signing(ctx, "tag", func(ctx context.Context, q *db.Queries, k *signers) (database, _ error) {
-		rows, err := q.TagHistory(ctx, db.TagHistoryParams{Upstream: key.Upstream, Repository: key.Repository, Tag: tag})
-		if err != nil {
-			return err, nil
+	err = s.signing(ctx, "tag", func(ctx context.Context, q *db.Queries, k *signers) (database, keyErr error) {
+		history, damaged, database, keyErr = tagHistory(ctx, q, k, key, tag)
+		if database != nil || keyErr != nil {
+			return database, keyErr
 		}
-		for _, row := range rows {
-			signer, err := k.open(row.DataKey)
-			if err != nil {
-				return nil, err
-			}
-			if signer.Signed(row.Mac, tagFields(key, tag, row.Digest, row.PointedAt)...) {
-				history = append(history, row.Digest)
-			} else {
-				damaged = append(damaged, row.Digest)
-			}
-		}
-		if len(history) > 0 && history[0] == digest {
+		seconds, err := q.TagCheckAge(ctx, db.TagCheckAgeParams{Upstream: item.Upstream, Repository: item.Repository, Tag: tag})
+		if errors.Is(err, pgx.ErrNoRows) {
+			age = math.MaxInt64
 			return nil, nil
 		}
-		history = append([]string{digest}, slices.DeleteFunc(history, func(old string) bool { return old == digest })...)
-		id, signer, err := k.current()
-		if err != nil {
-			return nil, err
-		}
-		now, err := q.Now(ctx)
-		if err != nil {
-			return err, nil
-		}
-		return q.PointTag(ctx, db.PointTagParams{
-			Upstream: key.Upstream, Repository: key.Repository, Tag: tag, Digest: digest, PointedAt: now,
-			DataKey: id, Mac: signer.Sign(tagFields(key, tag, digest, now)...),
-		}), nil
+		age = time.Duration(seconds * float64(time.Second))
+		return err, nil
 	})
 	for _, digest := range damaged {
 		s.reportRow(ctx, key, "tags", digest)
 	}
-	return history, err
+	return history, age, err
+}
+
+func tagHistory(ctx context.Context, q *db.Queries, k *signers, key Key, tag string) (history, damaged []string, database, keyErr error) {
+	rows, err := q.TagHistory(ctx, db.TagHistoryParams{Upstream: key.Upstream, Repository: key.Repository, Tag: tag})
+	if err != nil {
+		return nil, nil, err, nil
+	}
+	for _, row := range rows {
+		signer, err := k.open(row.DataKey)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if signer.Signed(row.Mac, tagFields(key, tag, row.Digest, row.PointedAt)...) {
+			history = append(history, row.Digest)
+		} else {
+			damaged = append(damaged, row.Digest)
+		}
+	}
+	return history, damaged, nil, nil
+}
+
+// pointTag records that tag points to key's digest now, unless it did already.
+// q is a transaction that holds the lease on the tag.
+func (s *Store) pointTag(ctx context.Context, q *db.Queries, key Key, tag string) error {
+	k, err := s.signers(ctx, q)
+	if err != nil {
+		return err
+	}
+	history, _, err, keyErr := tagHistory(ctx, q, k, key, tag)
+	if err != nil {
+		return err
+	}
+	if keyErr != nil {
+		return keyError{keyErr}
+	}
+	if len(history) > 0 && history[0] == key.Digest {
+		return nil
+	}
+	id, signer, err := k.current()
+	if err != nil {
+		return keyError{err}
+	}
+	now, err := q.Now(ctx)
+	if err != nil {
+		return err
+	}
+	return q.PointTag(ctx, db.PointTagParams{
+		Upstream: key.Upstream, Repository: key.Repository, Tag: tag, Digest: key.Digest, PointedAt: now,
+		DataKey: id, Mac: signer.Sign(tagFields(key, tag, key.Digest, now)...),
+	})
 }
 
 // reportRow counts and logs a row larder did not write, which is not used.

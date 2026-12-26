@@ -1,14 +1,13 @@
 // Package upstream talks to a remote container registry: it logs in as the
-// registry asks and requests manifests and blobs. It does not check digests
-// and stores nothing.
+// registry asks and requests manifests and blobs. It follows redirects only
+// to public addresses, without credentials. It does not check digests and
+// stores nothing.
 package upstream
 
 import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"sync"
@@ -32,12 +31,17 @@ var (
 // maxSessions bounds the logins kept, since clients choose repository names.
 const maxSessions = 1000
 
+// stallTimeout is far more than a slow registry needs between two reads.
+const stallTimeout = time.Minute
+
 // Client requests content from one registry.
 type Client struct {
 	base     string
 	registry name.Registry
 	auth     authn.Authenticator
 	rt       http.RoundTripper
+	// stall is how long a body may send nothing.
+	stall time.Duration
 
 	mu       sync.Mutex
 	sessions map[string]*http.Client
@@ -66,63 +70,46 @@ func New(upstreamName string, cfg config.Upstream, tel *telemetry.Telemetry) (*C
 		}
 		auth = &authn.Basic{Username: user, Password: password}
 	}
-	dialer := &net.Dialer{Timeout: 10 * time.Second}
 	return &Client{
 		base:     base.Scheme + "://" + base.Host,
 		registry: registry,
 		auth:     auth,
-		rt: guard{httpsOnly: base.Scheme == "https", next: tel.Transport(upstreamName, "oci", cfg.Trace, &http.Transport{
-			Proxy:                 http.ProxyFromEnvironment,
-			DialContext:           dialer.DialContext,
-			ForceAttemptHTTP2:     true,
-			MaxIdleConnsPerHost:   16,
-			IdleConnTimeout:       90 * time.Second,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ResponseHeaderTimeout: 30 * time.Second,
-			// Layers are compressed already, and a digest covers the bytes as sent.
-			DisableCompression: true,
-		})},
+		rt:       guard{httpsOnly: base.Scheme == "https", next: tel.Transport(upstreamName, "oci", cfg.Trace, newRouter(base))},
+		stall:    stallTimeout,
 		sessions: map[string]*http.Client{},
 	}, nil
 }
 
-// guard is under everything that talks to a registry: the content, the login,
-// token endpoints and every redirect.
-type guard struct {
-	// httpsOnly refuses http. The registry library tries it by itself when
-	// https fails for a host it takes for a local one, and would send the
-	// credentials there.
-	httpsOnly bool
-	next      http.RoundTripper
-}
-
-func (g guard) RoundTrip(req *http.Request) (*http.Response, error) {
-	if g.httpsOnly && req.URL.Scheme != "https" {
-		return nil, errors.New("refused a request without TLS, since the upstream's url is https")
-	}
-	resp, err := g.next.RoundTrip(req)
+// Get requests kind ("manifests" or "blobs") reference of repository. On
+// success the caller closes the body. A *LimitedError says when to ask again.
+func (c *Client) Get(ctx context.Context, repository, kind, reference string, accept []string) (*http.Response, error) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	resp, err := c.do(ctx, http.MethodGet, repository, kind, reference, accept)
 	if err != nil {
+		cancel(nil)
 		return nil, err
 	}
-	if resp.StatusCode >= http.StatusBadRequest {
-		// The library puts the body of an error into its own error, which is
-		// logged. A redirect can lead anywhere, so that could be anything.
-		// Reading a little first lets the connection be used again.
-		_, _ = io.CopyN(io.Discard, resp.Body, 4<<10)
-		_ = resp.Body.Close()
-		resp.Body, resp.ContentLength = http.NoBody, 0
-	}
+	resp.Body = newStallGuard(ctx, cancel, resp.Body, c.stall)
 	return resp, nil
 }
 
-// Get requests kind ("manifests" or "blobs") reference of repository. On
-// success the caller closes the body.
-func (c *Client) Get(ctx context.Context, repository, kind, reference string, accept []string) (*http.Response, error) {
+// Digest asks what a tag points to without pulling it, which Docker Hub does
+// not count against its limit. It returns "" when the registry does not say.
+func (c *Client) Digest(ctx context.Context, repository, tag string, accept []string) (string, error) {
+	resp, err := c.do(ctx, http.MethodHead, repository, "manifests", tag, accept)
+	if err != nil {
+		return "", err
+	}
+	_ = resp.Body.Close()
+	return resp.Header.Get("Docker-Content-Digest"), nil
+}
+
+func (c *Client) do(ctx context.Context, method, repository, kind, reference string, accept []string) (*http.Response, error) {
 	session, err := c.session(ctx, repository)
 	if err != nil {
 		return nil, classify(err)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+"/v2/"+repository+"/"+kind+"/"+reference, nil)
+	req, err := http.NewRequestWithContext(ctx, method, c.base+"/v2/"+repository+"/"+kind+"/"+reference, nil)
 	if err != nil {
 		return nil, fmt.Errorf("build the request: %w", err)
 	}

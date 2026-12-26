@@ -204,6 +204,7 @@ func (s services) startWith(t *testing.T, cfg config.Config) *larder {
 	l.srv, l.tel, l.Server = srv, tel, httptest.NewServer(srv)
 	t.Cleanup(func() {
 		l.Close()
+		srv.StopFetches()
 		srv.Close()
 	})
 	return l
