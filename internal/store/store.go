@@ -371,45 +371,62 @@ func (s *Store) open(ctx context.Context, name string, size int64, header []byte
 }
 
 // Save reads content to its end, stores it as what the leased item is, and ends
-// the lease. digest is the item's own, or what its tag points to, or empty if
-// nothing says what it must be: then it is the digest of the bytes. size is the
+// the lease. digest is the item's own, or what its tag points to. size is the
 // number of bytes r will give, or -1. When it fails it stores nothing: with
 // ErrDigestMismatch if the bytes do not have the digest, with ErrLeaseLost if
 // the lease ran out, and with a *SourceError if reading from r failed. Only
 // ErrLeaseLost ends the lease.
 func (l *Lease) Save(ctx context.Context, digest, mediaType string, size int64, r io.Reader) error {
-	w, err := l.store.receive(ctx, l.Item.Kind, digest, size, r)
+	return l.store.save(ctx, l.Item.Key(digest), mediaType, size, r, l.end(digest))
+}
+
+// SaveTag is Save for a tag whose digest nobody knows before the end of r. It
+// calls check once r is read, and stores nothing if that returns an error.
+func (l *Lease) SaveTag(ctx context.Context, mediaType string, size int64, r io.Reader, check func() error) error {
+	if l.Item.Kind != KindManifest {
+		if err := l.store.acquireUpload(ctx); err != nil {
+			return err
+		}
+		defer l.store.uploads.release()
+	}
+	w, err := l.store.write(ctx, "", size, r)
 	if err != nil {
 		return err
 	}
-	return l.store.commit(context.WithoutCancel(ctx), w, l.Item.Key(w.digest), mediaType, func(ctx context.Context, q *db.Queries, _ *keys.DataKey) error {
+	ctx = context.WithoutCancel(ctx)
+	if err := check(); err != nil {
+		l.store.discard(ctx, w.name, "")
+		return err
+	}
+	return l.store.commit(ctx, w, l.Item.Key(w.digest), mediaType, l.end(w.digest))
+}
+
+// end ends the lease as its content is recorded.
+func (l *Lease) end(digest string) also {
+	return func(ctx context.Context, q *db.Queries, _ *keys.DataKey) error {
 		// From here to the commit nobody else can claim the item.
 		if err := held(q.EndFetch(ctx, l.fence)); err != nil {
 			return err
 		}
-		return l.point(ctx, q, w.digest)
-	})
+		return l.point(ctx, q, digest)
+	}
 }
 
-// save reads r to its end and stores it under key. It fails as write does. also
-// may be nil.
+// save reads r to its end and stores it under key. It returns
+// ErrDigestMismatch, and stores nothing, when the bytes do not have key's
+// digest, and a *SourceError when reading from r failed. also may be nil.
 func (s *Store) save(ctx context.Context, key Key, mediaType string, size int64, r io.Reader, also also) error {
-	w, err := s.receive(ctx, key.Kind, key.Digest, size, r)
+	if key.Kind != KindManifest {
+		if err := s.acquireUpload(ctx); err != nil {
+			return err
+		}
+		defer s.uploads.release()
+	}
+	w, err := s.write(ctx, key.Digest, size, r)
 	if err != nil {
 		return err
 	}
 	return s.commit(context.WithoutCancel(ctx), w, key, mediaType, also)
-}
-
-// receive is write in an upload slot, which a manifest does not need.
-func (s *Store) receive(ctx context.Context, kind, wanted string, size int64, r io.Reader) (written, error) {
-	if kind != KindManifest {
-		if err := s.acquireUpload(ctx); err != nil {
-			return written{}, err
-		}
-		defer s.uploads.release()
-	}
-	return s.write(ctx, wanted, size, r)
 }
 
 // acquireUpload waits for an upload slot, which the caller releases.
@@ -434,11 +451,10 @@ func (w written) mac() []byte {
 	return w.key.Sign(objectFields(w.name, w.digest, w.size, w.header)...)
 }
 
-// write encrypts r into a new object, whose row says the digest wanted, or
-// nothing if that is empty. It leaves nothing behind when it fails: with
-// ErrDigestMismatch if the bytes do not have the digest wanted, and with a
-// *SourceError if reading from r failed. ctx only ends the reading. The writes
-// that follow must be able to finish or to clean up.
+// write encrypts r into a new object, whose row says the digest wanted. It
+// returns ErrDigestMismatch when the bytes have another, unless wanted is
+// empty, and leaves nothing behind when it fails. ctx only ends the reading.
+// The writes that follow must be able to finish or to clean up.
 func (s *Store) write(ctx context.Context, wanted string, size int64, r io.Reader) (written, error) {
 	name := "o/" + rand.Text()
 	var current db.CurrentDataKeyRow

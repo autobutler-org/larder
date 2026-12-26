@@ -2,7 +2,6 @@ package store
 
 import (
 	"errors"
-	"io"
 	"slices"
 	"strings"
 	"testing"
@@ -100,35 +99,4 @@ func TestTagHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	expect("removed", false, one.Digest, two.Digest)
-}
-
-// Nothing says what the digest of a module's zip must be.
-func TestSaveOfAnUnknownDigest(t *testing.T) {
-	s, bucket := newStore(t)
-	want := keyFor("r", "content")
-	want.Kind = KindBlob
-	for _, name := range []string{"one.zip", "two.zip"} {
-		item := Item{Upstream: want.Upstream, Repository: "r", Kind: KindBlob, Reference: name}
-		lease, err := s.Claim(t.Context(), item)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := lease.Save(t.Context(), "", "", -1, strings.NewReader("content")); err != nil {
-			t.Fatal(err)
-		}
-		if history, _, err := s.Tag(t.Context(), item); err != nil || !slices.Equal(history, []string{want.Digest}) {
-			t.Errorf("%s is %v, %v; want %s", name, history, err, want.Digest)
-		}
-	}
-	content, err := s.Get(t.Context(), want, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer content.Close()
-	if raw, err := io.ReadAll(content); err != nil || string(raw) != "content" {
-		t.Errorf("read %q, %v", raw, err)
-	}
-	if n := len(bucket.Objects(t)); n != 1 {
-		t.Errorf("%d objects for the same bytes, want 1", n)
-	}
 }

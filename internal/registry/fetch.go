@@ -180,7 +180,7 @@ func (r *Registry) fetch(ctx context.Context, from *source, lease *store.Lease) 
 	if wait > 0 {
 		return upstreamError(&upstream.LimitedError{Wait: wait})
 	}
-	err = from.download(ctx, from, lease, known)
+	err = from.download(ctx, lease, known)
 	if limit, ok := errors.AsType[*upstream.LimitedError](err); ok {
 		// Before leave, so the next in line sees it.
 		if err := r.store.Pause(context.WithoutCancel(ctx), from.name, limit.Wait); err != nil {

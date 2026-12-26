@@ -27,6 +27,9 @@ oci:
     ghcr.io: {url: https://ghcr.io}
   trusted: [ghcr.io/autobutler-org/]
   hosted: [autobutler/]
+npm:
+  url: https://registry.npmjs.org
+  private: ["@autobutler/*"]
 go:
   url: https://proxy.golang.org
   private: [github.com/autobutler-org/private-*]
@@ -45,16 +48,20 @@ go:
 | `encryption.root_key_files` | none, at least one | Absolute paths of files with one root key each. Every key opens what is stored, and the first one encrypts new data keys |
 | `encryption.recovery_recipient` | none | The public half of a key kept offline, which can open the data keys too. It starts with `age1pq1` |
 | `age_gate.mode` | `enforce` | `enforce` refuses what is too young. `observe` serves it, and logs and counts what it would refuse |
-| `age_gate.min_age` | `7d` | How old a release must be, such as `7d` or `12h`. For an image that is the time since larder first saw it |
+| `age_gate.min_age` | `7d` | How old a release must be, such as `7d` or `12h`. For an image that is the time since larder first saw it, and for a package or module the time since it was published |
 | `age_gate.exceptions_file` | none | Absolute path of the [exceptions file](#exceptions) |
 | `oci.trusted` | none | Images that need no age: prefixes that end in a slash, or full names, each starting with a name from `oci.upstreams` |
 | `oci.fresh_for` | `5m` | How long a tag is served before larder asks its upstream again, at most `7d` |
-| `oci.upstreams` | none | Registries to cache, by the first path segment clients use. There must be an upstream or a hosted prefix |
+| `oci.upstreams` | none | Registries to cache, by the first path segment clients use. None can be called `npm`. There must be an upstream, a hosted prefix or `npm.url` |
 | `oci.upstreams.<name>.url` | none, required | The registry's `https` or `http` address, with no path and no credentials |
 | `oci.upstreams.<name>.credentials_file` | none | Absolute path of a file with one line, `username:password`. Without it larder pulls anonymously |
 | `oci.upstreams.<name>.trace` | `false` | Send the W3C `traceparent` header to this upstream. Only for registries you run |
 | `oci.upstreams.<name>.max_fetches` | `16` | The most fetches from it at once, for each server. More wait |
-| `oci.hosted` | none | Prefixes of the repositories clients push to, such as `autobutler/`. Each ends in a slash, and none may start with the name of an upstream; see [below](#pushing) |
+| `oci.hosted` | none | Prefixes of the repositories clients push to, such as `autobutler/`. Each ends in a slash, and none may start with the name of an upstream, `npm` or `go`; see [below](#pushing) |
+| `npm.url` | none | The npm registry to cache, an `https` or `http` address with no path and no credentials. Without it larder serves no packages |
+| `npm.private` | none | Packages larder never asks the registry for: scopes such as `@autobutler/*`, or full names. Capital letters make no difference |
+| `npm.fresh_for` | `5m` | How long a package document is served before larder asks the registry again, at most `7d` |
+| `npm.max_fetches` | `16` | As for `oci.upstreams`. A package document can take 128 MiB in memory |
 | `go.url` | none, required under `go` | The module mirror to cache, such as `https://proxy.golang.org`; see [below](#go-modules). Without `go`, larder serves no modules |
 | `go.index` | `https://index.golang.org` | The index that says when the mirror first had each version |
 | `go.sumdb` | `sum.golang.org` | The checksum database to pass on: a name, and an address after a space if it is not `https://` and the name |
@@ -86,9 +93,9 @@ Each server limits what it does at once. More has to wait:
 | Downloads | 200 | The next one waits for 10 seconds, then gets 503 |
 | Requests to the bucket | 256 | The next one waits as long as its operation may take |
 
-**Memory:** plan 640 MiB for a server, 256 MiB of it for 16 uploads that hold one part of 16 MiB each. The rest is for the
-garbage collector and everything else. Setting `GOMEMLIMIT=576MiB` makes the collector work harder before it gets there.
-An object can have 156 GiB.
+**Memory:** plan 640 MiB for a server, 256 MiB of it for 16 uploads that hold one part of 16 MiB each. The rest is for
+the garbage collector and everything else. Package documents come on top, up to 128 MiB each. Setting
+`GOMEMLIMIT=576MiB` makes the collector work harder before it gets there. An object can have 156 GiB.
 
 A request that the bucket refuses with 503 or 429, or that fails on the way, is tried up to five times within a few
 seconds. Refusals count in `larder.storage.throttled`.
@@ -189,9 +196,10 @@ A name in `--read`, `--push` or a rule is one of:
 - a prefix that ends in a slash, such as `docker.io/library/`
 - one full name, such as `docker.io/library/alpine`
 
-The name of a Go module is `go/` and its path, such as `go/github.com/autobutler-org/`.
+Names of packages start with `npm/`: `npm/` for all, `npm/@babel/` for a scope, `npm/left-pad` for one. The name of a Go
+module is `go/` and its path, such as `go/github.com/autobutler-org/`.
 
-Access to push includes access to read and to delete.
+Access to push includes access to read and to delete. Packages and modules can only be read.
 
 ### Logins without a stored token
 
@@ -242,8 +250,7 @@ to a day. Without them, logins through it get 503. Everything else works. Signat
 
 Larder refuses an image until `age_gate.min_age` has passed since it first saw the digest in that repository, because
 registries give images no publish time that can be trusted. The answer is 403 `DENIED` and says when the image was first
-seen and when it becomes available. [Go modules](#go-modules) have a public index of release times, which larder uses
-instead.
+seen and when it becomes available.
 
 - **Everything is checked**: tags and digests, GET and HEAD, and what is already cached.
 - **A tag** resolves to the newest digest it was seen to point to that is old enough. When a tag moves, the previous
@@ -256,7 +263,10 @@ instead.
 - **A lost record** starts the clock again. A record that something else than larder changed is ignored, which refuses the
   image and logs an error, until someone deletes the row.
 
-For images larder starts with no records, so under `enforce` every image is refused at first. Run with `mode: observe` for one
+- **npm packages** go by the time the registry says a version was published; see [npm packages](#npm-packages).
+- **Go modules** go by the time the public Go index has for a version; see [Go modules](#go-modules).
+
+Larder starts with no records of images, so under `enforce` every image is refused at first. Run with `mode: observe` for one
 `min_age` first. Then set `enforce` and restart the servers.
 
 ### Exceptions
@@ -269,6 +279,12 @@ allow:
     reason: CVE-2026-0000
     approved_by: alice
     expires: 2027-01-08
+  - protocol: npm
+    name: next
+    version: 16.2.1
+    reason: CVE-2026-0000
+    approved_by: alice
+    expires: 2027-01-08
   - protocol: go
     name: golang.org/x/crypto
     version: v0.99.1
@@ -276,15 +292,16 @@ allow:
     approved_by: alice
     expires: 2027-01-08
 deny:
+  - {protocol: npm, name: bad-package, version: "*", reason: malware report}
   - {protocol: oci, name: docker.io/evil/app, version: "*", reason: malware report}
   - {protocol: oci, name: docker.io/evil/other, digest: "sha256:…", reason: malware report}
   - {protocol: go, name: example.com/evil, version: v1.2.3, reason: malware report}
 ```
 
-An image is named by its digest, and a Go module by its version. An allow entry needs every key shown. `expires` is a date, meaning its first moment in UTC, or a time such as
-`2027-01-08T15:00:00Z`, at most 30 days away. The entry stops working then without a restart, and may stay in the file.
-A deny entry names one digest or Go version, or everything of a name with `version: "*"`. It beats an allow entry and `oci.trusted`, and
-holds in `observe` mode too. What a denied index or image names is denied as well, unless an allowed one names it.
+An allow entry needs every key shown: an exact `digest` for an image, an exact `version` for a package or a Go module.
+`expires` is a date, meaning its first moment in UTC, or a time such as `2027-01-08T15:00:00Z`, at most 30 days away.
+The entry stops working then without a restart, and may stay in the file. A deny entry names one digest or version, or
+everything of a name with `version: "*"`. It beats an allow entry and `oci.trusted`, and holds in `observe` mode too. What a denied index or image names is denied as well, unless an allowed one names it.
 
 `larder config check` checks this file too. After a change, send SIGHUP to every server, which reloads this file and
 nothing else. If it is not valid, the server keeps its previous rules and logs an error. Then wait until all servers use it:
@@ -336,10 +353,36 @@ With `age_gate.mode: enforce` the first pull of an image is refused; see [Minimu
 Docker Hub's official images need the `library/` prefix. An `http` upstream is not protected in transit: a digest
 protects a pull by digest, and nothing protects a tag.
 
-### When an upstream is slow, limited or down
+## npm packages
 
-- **What is cached keeps working.** A digest never needs the upstream again. A tag the upstream does not confirm is
-  served as it last was, for up to 7 days, with a `Warning` header. Clients wait at most 5 seconds for that. This
+Set `npm.url`, and put this into the `.npmrc` of each user or CI job:
+
+```ini
+registry=https://larder.example.com/npm/
+//larder.example.com/npm/:_authToken=${LARDER_TOKEN}
+```
+
+- **Lockfiles do not change.** They keep naming `registry.npmjs.org`, and npm downloads those files through larder. This
+  is npm's default, `replace-registry-host=npmjs`. A lockfile that names another host goes around larder.
+- **A version that is too new is left out** of the package's document, so `npm install` picks an older one. If `latest`
+  points at one, it moves to the highest stable version left. Other tags that do are dropped.
+- **Asking for exactly such a version**, or for its tarball, gets 403. The message says when it was published, when it
+  becomes available, and to use the exceptions file. `npm ci` shows it for a pinned version. `npm install pkg@version`
+  reads the document, so npm says that there is no matching version.
+- **A version without a publish time is refused**, and so is one the registry has not confirmed since it became old
+  enough. If the registry removes a version before that, larder never serves it. One that was served as old enough stays
+  available; add a deny entry to stop it.
+- **Tarballs are checked** against the checksum in the package's document before larder stores or serves them. Checksums
+  and signatures reach clients as the registry sent them.
+- **Private names** get 404 without a request to the registry.
+
+Larder serves packages, single versions, tags and tarballs. Publishing, `npm login`, `npm search` and `npm audit` get
+an error that says what to do instead. The audit that `npm install` runs by itself does not make it fail.
+
+## When an upstream is slow, limited or down
+
+- **What is cached keeps working.** A digest never needs the upstream again. A tag or a package document the upstream does
+  not confirm is served as it last was, for up to 7 days, with a `Warning` header. Clients wait at most 5 seconds for that. This
   includes an upstream that refuses larder's credentials. Only "not found" ends a tag at once.
 - **What is not cached** gets 502 when the upstream fails, 504 when it takes too long, or 503 with `Retry-After` when
   it limits requests.

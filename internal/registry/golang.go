@@ -37,13 +37,9 @@ const (
 	goLatest = "latest"
 )
 
-var (
-	// ErrPrivate means the configuration keeps larder from asking for a module.
-	ErrPrivate = errors.New("the module is private")
-	// ErrIndexUnread means the Go index was not read to its end yet, so larder
-	// cannot tell how old a version is.
-	ErrIndexUnread = errors.New("the Go index is still being read for the first time")
-)
+// ErrIndexUnread means the Go index was not read to its end yet, so larder
+// cannot tell how old a version is.
+var ErrIndexUnread = errors.New("the Go index is still being read for the first time")
 
 // golang is where Go modules come from.
 //
@@ -68,10 +64,9 @@ func (r *Registry) newGolang(cfg config.Go) (*golang, error) {
 	if err != nil {
 		return nil, err
 	}
-	r.tel.FetchLimit(context.Background(), config.GoMirror, config.DefaultMaxFetches)
 	return &golang{
 		from: &source{
-			name: config.GoMirror, slots: make(chan struct{}, config.DefaultMaxFetches), freshFor: goFreshFor,
+			name: config.GoMirror, slots: newSlots(config.GoMirror, 0, r.tel), freshFor: goFreshFor,
 			present: r.presentGo, download: r.downloadGo,
 		},
 		mirror: mirror, sums: sums, sumsName: name,
@@ -403,7 +398,7 @@ func (r *Registry) presentGo(ctx context.Context, item store.Item) (present, _ b
 }
 
 // downloadGo is source.download for the module mirror.
-func (r *Registry) downloadGo(ctx context.Context, _ *source, lease *store.Lease, _ bool) error {
+func (r *Registry) downloadGo(ctx context.Context, lease *store.Lease, _ bool) error {
 	item := lease.Item
 	mod, err := module.EscapePath(item.Repository)
 	if err != nil {
@@ -430,7 +425,8 @@ func (r *Registry) downloadGo(ctx context.Context, _ *source, lease *store.Lease
 	}
 	defer resp.Body.Close()
 	if extension == ".zip" {
-		return r.save(ctx, lease, "", "application/zip", resp.ContentLength, resp.Body)
+		// Go checks the contents, and nothing says beforehand what they are.
+		return r.saved(ctx, "", lease.SaveTag(ctx, "application/zip", resp.ContentLength, resp.Body, func() error { return nil }))
 	}
 
 	raw, err := readGoText(resp.Body, item.Reference)

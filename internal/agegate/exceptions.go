@@ -27,7 +27,7 @@ type Exceptions struct {
 type Allow struct {
 	Protocol string `yaml:"protocol"`
 	Name     string `yaml:"name"`
-	// Digest is the release of an image, and Version that of a Go module.
+	// Digest is the release of an image, and Version that of a package or module.
 	Digest  string `yaml:"digest"`
 	Version string `yaml:"version"`
 	Reason  string `yaml:"reason"`
@@ -43,7 +43,8 @@ type Deny struct {
 	Protocol string `yaml:"protocol"`
 	Name     string `yaml:"name"`
 	Digest   string `yaml:"digest"`
-	// Version is one version of a Go module, or "*" for everything of a name.
+	// Version is one version of a package or module, or "*" for everything of
+	// that name.
 	Version string `yaml:"version"`
 	Reason  string `yaml:"reason"`
 }
@@ -51,6 +52,8 @@ type Deny struct {
 var (
 	digestPattern = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
 	namePattern   = regexp.MustCompile(`^[a-z0-9.-]+(:[0-9]+)?(/[a-z0-9]+([._-]+[a-z0-9]+)*)+$`)
+	npmName       = regexp.MustCompile(`^(@[a-zA-Z0-9~_-][a-zA-Z0-9~._-]*/)?[a-zA-Z0-9~_][a-zA-Z0-9~._-]*$`)
+	npmVersion    = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$`)
 )
 
 // LoadExceptions reads the file at path, or none if path is empty.
@@ -96,8 +99,12 @@ func ParseExceptions(raw []byte, now time.Time) (Exceptions, error) {
 			if module.CheckPath(name) != nil {
 				problem(list, i, "name must be a module path, such as golang.org/x/text")
 			}
+		case NPM:
+			if !npmName.MatchString(name) {
+				problem(list, i, "name must be a package name, such as left-pad or @babel/core")
+			}
 		default:
-			problem(list, i, "protocol must be oci or go, the ones larder has an age gate for")
+			problem(list, i, "protocol must be oci, npm or go, the ones larder has an age gate for")
 		}
 		if strings.TrimSpace(reason) == "" {
 			problem(list, i, "reason is required")
@@ -132,6 +139,12 @@ func exact(protocol, name, digest, version string) string {
 	if protocol == Go {
 		if digest != "" || module.CanonicalVersion(version) != version || module.Check(name, version) != nil {
 			return "version must be one exact version of the module, such as v1.2.3, and digest must not be set"
+		}
+		return ""
+	}
+	if protocol == NPM {
+		if digest != "" || !npmVersion.MatchString(version) {
+			return "version must be one exact version, such as 1.3.0, and digest must not be set"
 		}
 		return ""
 	}

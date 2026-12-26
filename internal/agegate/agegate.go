@@ -20,6 +20,8 @@ const (
 	OCI = "oci"
 	// Go is for Go modules, named by their path.
 	Go = "go"
+	// NPM is for packages of an npm registry.
+	NPM = "npm"
 )
 
 // Modes, as the configuration names them.
@@ -57,6 +59,10 @@ type Item struct {
 	Protocol, Name, Version string
 	// Released is zero when nothing trustworthy says when that was.
 	Released time.Time
+	// Confirmed is when the upstream last said that the release exists, or
+	// zero if that does not matter. Only the age it had then counts: it may
+	// have been withdrawn since.
+	Confirmed time.Time
 }
 
 // Decision is the answer for one item.
@@ -69,6 +75,9 @@ type Decision struct {
 	// file that decided, if one did.
 	Reason, ApprovedBy string
 	Expires            time.Time
+	// Unconfirmed means that the item is refused only because the upstream has
+	// not confirmed it since it became old enough.
+	Unconfirmed bool
 }
 
 // Decide applies the rules to an item.
@@ -86,7 +95,9 @@ func (p Policy) Decide(now time.Time, item Item) Decision {
 			return d
 		}
 	}
-	if item.Protocol == OCI && config.Covers(p.Trusted, item.Name) || !item.Released.IsZero() && now.Sub(item.Released) >= p.MinAge {
+	oldEnough := !item.Released.IsZero() && now.Sub(item.Released) >= p.MinAge
+	d.Unconfirmed = oldEnough && !item.Confirmed.IsZero() && item.Confirmed.Sub(item.Released) < p.MinAge
+	if item.Protocol == OCI && config.Covers(p.Trusted, item.Name) || oldEnough && !d.Unconfirmed {
 		d.Verdict = Accept
 	}
 	return d
@@ -116,14 +127,20 @@ func (d Decision) Message() string {
 	case d.Released.IsZero() && d.Protocol == Go:
 		return what + " is new to larder, which serves it once the Go index shows that it is old enough (minimum age " + age(d.MinAge) +
 			"). Try again in a few minutes." + urgent
+	case d.Released.IsZero() && d.Protocol == NPM:
+		return what + " is refused: the registry gives no time it was published." + urgent
 	case d.Released.IsZero():
 		return what + " has no known release: larder has not seen an allowed manifest that names it, or cannot trust its record. Pull the image by its tag or by the digest of its manifest." + urgent
 	}
-	verb := " was first seen "
-	if d.Protocol == Go {
-		verb = " was published "
+	released := " was first seen "
+	if d.Protocol != OCI {
+		released = " was published "
 	}
-	return what + verb + d.Released.UTC().Format(time.RFC3339) + " and is available after " +
+	if d.Unconfirmed {
+		return what + released + d.Released.UTC().Format(time.RFC3339) + ", but the registry has not confirmed it since it became old enough (minimum age " +
+			age(d.MinAge) + "). Try again when the registry answers." + urgent
+	}
+	return what + released + d.Released.UTC().Format(time.RFC3339) + " and is available after " +
 		d.Available().UTC().Format(time.RFC3339) + " (minimum age " + age(d.MinAge) + ")." + urgent
 }
 

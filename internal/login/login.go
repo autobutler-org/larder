@@ -69,6 +69,9 @@ func (g *Gate) RequireScope(scope func(*http.Request) string, next http.Handler)
 			info.Protocol, info.Operation, info.Route = "oci", "login", "/v2/{other}"
 			w.Header().Set("Docker-Distribution-Api-Version", "registry/2.0")
 			challenge = func() { g.challenge(w, r, scope(r), "") }
+		} else if strings.HasPrefix(r.URL.Path, "/npm/") {
+			info := telemetry.Describe(r.Context())
+			info.Protocol, info.Operation, info.Route = "npm", "login", "/npm/{other}"
 		}
 		if strings.HasPrefix(r.URL.Path, "/go/") {
 			info := telemetry.Describe(r.Context())
@@ -299,7 +302,8 @@ func answer(w http.ResponseWriter, token string, lifetime time.Duration) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"token": token, "access_token": token, "expires_in": int(lifetime.Seconds())})
 }
 
-// Fail answers in the error format of the OCI distribution specification.
+// Fail answers in the error format of the OCI distribution specification. npm
+// shows its users only what is in "error".
 func Fail(w http.ResponseWriter, status int, code, message string) {
 	type entry struct {
 		Code    string `json:"code"`
@@ -307,5 +311,5 @@ func Fail(w http.ResponseWriter, status int, code, message string) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string][]entry{"errors": {{code, message}}})
+	_ = json.NewEncoder(w).Encode(map[string]any{"errors": []entry{{code, message}}, "error": message})
 }

@@ -584,6 +584,9 @@ func TestSecretsAreNotExported(t *testing.T) {
 		return false
 	}
 	backing.golang = modules.config()
+	packages := newNPMRegistry(t)
+	packages.publish("r", "1.0.0", 30*day)
+	backing.npm = config.NPM{URL: packages.URL}
 	l := backing.start(t, map[string]config.Upstream{"a.io": {URL: up.URL, CredentialsFile: credentials}})
 	l.readTo(t, modules)
 	header := []string{
@@ -606,6 +609,11 @@ func TestSecretsAreNotExported(t *testing.T) {
 		"/go/example.test/lib/@v/v1.0.0.zip":               502,
 		"/go/example.test/none/@v/list":                    404,
 		"/go/sumdb/sums.test/lookup/example.test/x@v1.0.0": 404,
+		"/npm/r":                               200,
+		"/npm/r/1.0.0":                         200,
+		"/npm/r/-/r-1.0.0.tgz":                 200,
+		"/npm/-/package/r/dist-tags":           200,
+		"/npm/missing":                         404,
 		"/healthz":                             200,
 		"/nowhere":                             404,
 		"/v2/a.io/r/manifests/not%20a%20thing": 404,
