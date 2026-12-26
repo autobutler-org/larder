@@ -290,6 +290,9 @@ func (c Config) validate() error {
 			errs = append(errs, fmt.Errorf("oci.hosted: %q must be a prefix in lowercase that ends in a slash, such as autobutler/", prefix))
 		}
 		first, _, _ := strings.Cut(prefix, "/")
+		if first == GoMirror {
+			errs = append(errs, fmt.Errorf("oci.hosted: %q cannot be hosted, because access names that start with go/ are taken by Go modules", prefix))
+		}
 		if _, ok := c.OCI.Upstreams[first]; ok {
 			errs = append(errs, fmt.Errorf("oci.hosted: %q cannot be hosted, because %s is in oci.upstreams", prefix, first))
 		}

@@ -88,6 +88,7 @@ func TestParseRejects(t *testing.T) {
 		{"trust a whole word", "oci: {trusted: [a.io], upstreams: {a.io: {url: https://a.io}}}\n", "oci.trusted"},
 		{"trust an unknown upstream", "oci: {trusted: [b.io/x/], upstreams: {a.io: {url: https://a.io}}}\n", "oci.trusted"},
 		{"upstream named like Go's", "oci: {upstreams: {go: {url: https://a.io}}}\n", "taken by Go modules"},
+		{"hosted prefix named like Go's", minimal + "  hosted: [go/team/]\n", "taken by Go modules"},
 		{"go without a mirror", minimal + "go: {sumdb: sum.golang.org}\n", "go.url"},
 		{"checksum database without a name", minimal + "go: {url: https://a.io, sumdb: 'https://sum.golang.org'}\n", "go.sumdb must be the name"},
 		{"checksum database at a path", minimal + "go: {url: https://a.io, sumdb: 'sum.golang.org https://a.io/x'}\n", "go.sumdb must have no path"},
