@@ -7,6 +7,7 @@ package oci
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -188,12 +189,12 @@ func (h handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-type lookup func(ctx context.Context, upstreamName, repository, reference string) (*registry.Answer, error)
+type lookup func(ctx context.Context, upstreamName, repository, reference string, whole bool) (*registry.Answer, error)
 
 // serve answers with what find returns for a repository of an upstream.
 func serve(w http.ResponseWriter, r *http.Request, upstreamName, repository, reference, unknown string, find lookup) {
 	info := telemetry.Describe(r.Context())
-	answer, err := find(r.Context(), upstreamName, repository, reference)
+	answer, err := find(r.Context(), upstreamName, repository, reference, whole(r))
 	if errors.Is(err, registry.ErrUnknownUpstream) {
 		login.Fail(w, http.StatusNotFound, "NAME_UNKNOWN", "larder has no upstream of that name; the first path segment must be one from oci.upstreams")
 		return
@@ -242,6 +243,16 @@ func serve(w http.ResponseWriter, r *http.Request, upstreamName, repository, ref
 	send(w, r, answer.Content)
 }
 
+// whole reports whether r asks for content from start to end. It makes r do so
+// when r wants several ranges: for those net/http reads from a goroutine that
+// can outlive the request, and so the content. No registry client asks for them.
+func whole(r *http.Request) bool {
+	if strings.Contains(r.Header.Get("Range"), ",") {
+		r.Header.Del("Range")
+	}
+	return r.Method == http.MethodGet && r.Header.Get("Range") == ""
+}
+
 // unavailable answers when err says that the database or the bucket is down.
 func unavailable(w http.ResponseWriter, info *telemetry.Request, err error) bool {
 	message := "larder's database is unavailable"
@@ -265,12 +276,7 @@ func send(w http.ResponseWriter, r *http.Request, content *store.Content) {
 	h.Set("Docker-Content-Digest", content.Digest)
 	h.Set("ETag", `"`+content.Digest+`"`)
 	h.Set("X-Content-Type-Options", "nosniff")
-	if strings.Contains(r.Header.Get("Range"), ",") {
-		// For several ranges net/http reads from a goroutine that can outlive
-		// the request, and so the content. No registry client asks for them.
-		r.Header.Del("Range")
-	}
-	stored := &checkedReader{ReadSeeker: content}
+	stored := &checkedReader{Content: content, header: h}
 	http.ServeContent(w, r, "", time.Time{}, stored)
 	if stored.err != nil {
 		// The answer is cut short, and net/http closes the connection because
@@ -279,14 +285,24 @@ func send(w http.ResponseWriter, r *http.Request, content *store.Content) {
 	}
 }
 
-// checkedReader remembers a read error, which http.ServeContent drops.
+// checkedReader remembers a read error, which http.ServeContent drops. Before
+// the first read it passes on where the range ends that ServeContent chose.
 type checkedReader struct {
-	io.ReadSeeker
-	err error
+	*store.Content
+	header http.Header
+	begun  bool
+	err    error
 }
 
 func (c *checkedReader) Read(p []byte) (int, error) {
-	n, err := c.ReadSeeker.Read(p)
+	if !c.begun {
+		c.begun = true
+		var first, last int64
+		if _, err := fmt.Sscanf(c.header.Get("Content-Range"), "bytes %d-%d/", &first, &last); err == nil {
+			c.Until(last + 1)
+		}
+	}
+	n, err := c.Content.Read(p)
 	if err != nil && !errors.Is(err, io.EOF) {
 		c.err = err
 	}

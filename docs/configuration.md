@@ -50,7 +50,7 @@ oci:
 | `oci.upstreams.<name>.url` | none, required | The registry's `https` or `http` address, with no path and no credentials |
 | `oci.upstreams.<name>.credentials_file` | none | Absolute path of a file with one line, `username:password`. Without it larder pulls anonymously |
 | `oci.upstreams.<name>.trace` | `false` | Send the W3C `traceparent` header to this upstream. Only for registries you run |
-| `oci.upstreams.<name>.max_fetches` | `16` | The most fetches from it at once, for each server. More wait. Each can hold 16 MiB in memory |
+| `oci.upstreams.<name>.max_fetches` | `16` | The most fetches from it at once, for each server. More wait |
 | `oci.hosted` | none | Prefixes of the repositories clients push to, such as `autobutler/`. Each ends in a slash, and none may start with the name of an upstream; see [below](#pushing) |
 | `auth.issuers`, `auth.rules` | none | Logins from GitHub Actions and Kubernetes; see [below](#logins-without-a-stored-token) |
 
@@ -63,10 +63,72 @@ Secret. Larder reads them at startup.
 can run at once. `larder serve` refuses a schema that is too old.
 
 Larder keeps nothing on local disk. Any number of servers can share one database and one bucket, and each serves what
-another cached. A server that is killed while it stores something can leave an object nothing uses; larder does not
-remove those yet. Set a lifecycle rule on the bucket that aborts unfinished multipart uploads after a day.
+another cached. While the bucket is down, logins work, and pulls and pushes get 503 with `Retry-After`. Larder
+works again as soon as the bucket does, without a restart.
 
-Each upload holds up to 16 MiB in memory. That goes for what clients push and for what larder fetches.
+A server that is killed while it stores something can leave an object nothing uses; larder does not remove those yet. A
+multipart upload it leaves is aborted by any other server, an hour after its last part. Set a lifecycle rule on the bucket
+that aborts unfinished multipart uploads after a day as well. It covers a server killed in the moment between starting an
+upload and recording it.
+
+Each server limits what it does at once. More has to wait:
+
+| What | Limit | When it is reached |
+| --- | --- | --- |
+| Layers being stored, both fetched and pushed | 16 | The next one waits: a fetch for up to 30 minutes, a push for as long as its client does |
+| Downloads | 200 | The next one waits for 10 seconds, then gets 503 |
+| Requests to the bucket | 256 | The next one waits as long as its operation may take |
+
+**Memory:** plan 640 MiB for a server, 256 MiB of it for 16 uploads that hold one part of 16 MiB each. The rest is for the
+garbage collector and everything else. Setting `GOMEMLIMIT=576MiB` makes the collector work harder before it gets there.
+An object can have 156 GiB.
+
+A request that the bucket refuses with 503 or 429, or that fails on the way, is tried up to five times within a few
+seconds. Refusals count in `larder.storage.throttled`.
+
+### Permissions
+
+The key needs `s3:ListBucket` on the bucket, and `s3:PutObject`, `s3:GetObject`, `s3:DeleteObject` and
+`s3:AbortMultipartUpload` on its objects. On DigitalOcean Spaces that is a key with read, write and delete access to
+this one bucket. `larder doctor` tries each of them on an object of its own and names the one that is missing:
+
+```sh
+larder doctor --config larder.yaml
+```
+
+### Trying a real bucket
+
+The automated tests use a local S3-compatible server. Before the first use of another service, such as DigitalOcean
+Spaces, check it by hand:
+
+1. Create a private bucket and a key limited to it. Put them in `storage`, and set `age_gate.mode: observe`.
+2. Run `larder migrate` and then `larder doctor`. Doctor must say that the bucket can be listed, written, read and deleted
+   from. It also says that no server is running, which is right at this point.
+3. Run `larder serve`, and create a token with `larder token create --name test --read '*' --expires 1d`.
+4. Fetch a layer of more than 16 MiB, so that it is stored in parts. The digests are in the image's manifest:
+
+   ```sh
+   name=http://localhost:8080/v2/docker.io/library/python
+   get() { curl -fsS --oauth2-bearer "$TOKEN" "$@"; }
+   accept='Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json'
+   image=$(get -H "$accept" $name/manifests/3.14 | jq -r '.manifests[0].digest')
+   layer=$(get -H "$accept" $name/manifests/$image | jq -r '.layers | max_by(.size).digest')
+   get -o first $name/blobs/$layer    # from the upstream, through the bucket
+   get -o second $name/blobs/$layer   # from the bucket
+   sha256sum first second             # both are the digest
+   ```
+
+5. Read a range across the end of a 64 KiB chunk, deep in the object, and compare it with the same bytes of the whole:
+
+   ```sh
+   get -r 10000000-10199999 -o range $name/blobs/$layer
+   tail -c +10000001 first | head -c 200000 | cmp - range && echo same
+   ```
+
+6. In the provider's console, look at the bucket. It has objects named `o/` and random letters, no unfinished uploads, and
+   nothing readable in them.
+7. Take the key's write access away and run `larder doctor` again. It must name `s3:PutObject`.
+8. Delete the bucket's objects and the key.
 
 ## Encryption keys
 

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -41,11 +40,11 @@ type instruments struct {
 	ageDecisions    metric.Int64Counter
 	activeRequests  metric.Int64UpDownCounter
 	activeFetches   metric.Int64UpDownCounter
+	throttled       metric.Int64Counter
 	activeUploads   metric.Int64UpDownCounter
 	waitingFetches  metric.Int64UpDownCounter
 	fetchLimit      metric.Int64UpDownCounter
 	leasesLost      metric.Int64Counter
-	bucketRequests  metric.Int64UpDownCounter
 }
 
 func newInstruments(m metric.Meter) (*instruments, error) {
@@ -78,15 +77,17 @@ func newInstruments(m metric.Meter) (*instruments, error) {
 		ageDecisions:    counter("larder.age_gate.decisions", "{decision}", "Decisions of the age gate."),
 		activeRequests:  active("http.server.active_requests", "{request}", "HTTP server requests in progress."),
 		activeFetches:   active("larder.fetches.active", "{fetch}", "Fetches from upstreams in progress."),
+		throttled:       counter("larder.storage.throttled", "{request}", "Requests the bucket refused because there were too many."),
 		activeUploads:   active("larder.uploads.active", "{upload}", "Blobs, or chunks of them, being received from clients."),
 		waitingFetches:  active("larder.fetches.waiting", "{fetch}", "Fetches that wait for others from the same upstream to end."),
 		fetchLimit:      active("larder.fetches.limit", "{fetch}", "The most fetches from an upstream at once."),
 		leasesLost:      counter("larder.lease.lost", "{lease}", "Fetches whose lease ran out before they were done."),
-		bucketRequests:  active("larder.bucket.requests.active", "{request}", "Requests to the bucket in progress or waiting for a connection."),
 	}
 	if err := errors.Join(errs...); err != nil {
 		return nil, fmt.Errorf("create the instruments: %w", err)
 	}
+	// So that the first refusal is an increase from 0.
+	i.throttled.Add(context.Background(), 0)
 	return i, nil
 }
 
@@ -134,6 +135,12 @@ func (t *Telemetry) Fetch(ctx context.Context, upstream string) func() {
 	return func() { t.instruments.activeFetches.Add(ctx, -1, attrs) }
 }
 
+// StorageThrottled counts a request the bucket refused because there were too
+// many.
+func (t *Telemetry) StorageThrottled(ctx context.Context) {
+	t.instruments.throttled.Add(context.WithoutCancel(ctx), 1)
+}
+
 // Upload marks a blob, or a chunk of one, as being received until the result is
 // called.
 func (t *Telemetry) Upload(ctx context.Context) func() {
@@ -166,27 +173,10 @@ func (t *Telemetry) LeaseLost(ctx context.Context, upstream string) {
 	t.instruments.leasesLost.Add(context.WithoutCancel(ctx), 1, metric.WithAttributes(attribute.String("upstream", upstream)))
 }
 
-// BucketTransport counts the requests to the bucket from their start until
-// their body is closed.
-func (t *Telemetry) BucketTransport(next http.RoundTripper) http.RoundTripper {
-	return bucketTransport{t.instruments.bucketRequests, next}
-}
-
-type bucketTransport struct {
-	active metric.Int64UpDownCounter
-	next   http.RoundTripper
-}
-
-func (b bucketTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	ctx := context.WithoutCancel(req.Context())
-	b.active.Add(ctx, 1)
-	resp, err := b.next.RoundTrip(req)
-	if err != nil {
-		b.active.Add(ctx, -1)
-		return nil, err
-	}
-	resp.Body = &body{ReadCloser: resp.Body, end: func(int64, string) { b.active.Add(ctx, -1) }}
-	return resp, nil
+// Limit is something of which only Max can go on at once.
+type Limit struct {
+	Active, Waiting func() int64
+	Max             int64
 }
 
 // watchTimeout keeps a database that does not answer from holding up the
@@ -194,15 +184,25 @@ func (b bucketTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 const watchTimeout = 5 * time.Second
 
 // WatchStorage reports, at each collection, the size of the cached and the
-// hosted objects, pool's connections, and the most requests to the bucket
-// allowed at once.
-func (t *Telemetry) WatchStorage(sizes func(context.Context) (cached, hosted int64, err error), pool *pgxpool.Pool, bucketLimit int64) error {
+// hosted objects, pool's connections, and the requests to the bucket, uploads
+// and downloads in progress with their limits.
+func (t *Telemetry) WatchStorage(sizes func(context.Context) (cached, hosted int64, err error), pool *pgxpool.Pool, requests, uploads, downloads Limit) error {
 	m := t.instruments.meter
 	usage, err1 := m.Int64ObservableGauge("larder.storage.usage", metric.WithUnit("By"), metric.WithDescription("Bytes stored in the bucket."))
-	limit, err2 := m.Int64ObservableUpDownCounter("larder.bucket.requests.limit", metric.WithUnit("{request}"), metric.WithDescription("The most requests to the bucket at once."))
-	count, err3 := m.Int64ObservableUpDownCounter("db.client.connection.count", metric.WithUnit("{connection}"), metric.WithDescription("Database connections by state."))
-	most, err4 := m.Int64ObservableUpDownCounter("db.client.connection.max", metric.WithUnit("{connection}"), metric.WithDescription("The most database connections allowed."))
-	if err := errors.Join(err1, err2, err3, err4); err != nil {
+	var errs []error
+	level := func(name, unit, desc string) metric.Int64ObservableUpDownCounter {
+		c, err := m.Int64ObservableUpDownCounter(name, metric.WithUnit(unit), metric.WithDescription(desc))
+		errs = append(errs, err)
+		return c
+	}
+	active := level("larder.storage.requests.active", "{request}", "Requests to the bucket in progress.")
+	waiting := level("larder.storage.requests.waiting", "{request}", "Requests to the bucket waiting for others to end.")
+	limit := level("larder.storage.requests.limit", "{request}", "The most requests to the bucket at once.")
+	transfers := level("larder.transfers.active", "{transfer}", "Objects being written to or read from the bucket.")
+	transferLimit := level("larder.transfers.limit", "{transfer}", "The most objects written or read at once.")
+	count, err2 := m.Int64ObservableUpDownCounter("db.client.connection.count", metric.WithUnit("{connection}"), metric.WithDescription("Database connections by state."))
+	most, err3 := m.Int64ObservableUpDownCounter("db.client.connection.max", metric.WithUnit("{connection}"), metric.WithDescription("The most database connections allowed."))
+	if err := errors.Join(append(errs, err1, err2, err3)...); err != nil {
 		return fmt.Errorf("create the storage gauges: %w", err)
 	}
 	name := attribute.String("db.client.connection.pool.name", "larder")
@@ -214,7 +214,14 @@ func (t *Telemetry) WatchStorage(sizes func(context.Context) (cached, hosted int
 		o.ObserveInt64(count, int64(stats.AcquiredConns()), state("used"))
 		o.ObserveInt64(count, int64(stats.IdleConns()), state("idle"))
 		o.ObserveInt64(most, int64(stats.MaxConns()), metric.WithAttributes(name))
-		o.ObserveInt64(limit, bucketLimit)
+		o.ObserveInt64(active, requests.Active())
+		o.ObserveInt64(waiting, requests.Waiting())
+		o.ObserveInt64(limit, requests.Max)
+		for direction, l := range map[string]Limit{"upload": uploads, "download": downloads} {
+			attrs := metric.WithAttributes(attribute.String("direction", direction))
+			o.ObserveInt64(transfers, l.Active(), attrs)
+			o.ObserveInt64(transferLimit, l.Max, attrs)
+		}
 		ctx, cancel := context.WithTimeout(ctx, watchTimeout)
 		defer cancel()
 		done := t.StorageOperation(ctx, BackendPostgres, "measure")
@@ -229,7 +236,7 @@ func (t *Telemetry) WatchStorage(sizes func(context.Context) (cached, hosted int
 		// Not returned: the failed operation is already counted, and an error
 		// here would be logged as a failed export.
 		return nil
-	}, usage, limit, count, most)
+	}, usage, active, waiting, limit, transfers, transferLimit, count, most)
 	if err != nil {
 		return fmt.Errorf("register the storage gauges: %w", err)
 	}

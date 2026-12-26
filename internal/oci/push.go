@@ -41,7 +41,7 @@ func (h handler) hosted(w http.ResponseWriter, r *http.Request, on target) {
 			h.remove(w, r, "BLOB_UNKNOWN", h.store.Delete(r.Context(), on.name, store.KindBlob, on.reference))
 			return
 		}
-		content, err := h.reg.HostedBlob(r.Context(), on.name, on.reference)
+		content, err := h.reg.HostedBlob(r.Context(), on.name, on.reference, whole(r))
 		if err != nil {
 			refuse(w, r, err, "BLOB_UNKNOWN")
 			return
@@ -71,7 +71,7 @@ func (h handler) manifest(w http.ResponseWriter, r *http.Request, on target) {
 		}
 		h.remove(w, r, "MANIFEST_UNKNOWN", err)
 	default:
-		content, err := h.reg.HostedManifest(r.Context(), on.name, on.reference)
+		content, err := h.reg.HostedManifest(r.Context(), on.name, on.reference, whole(r))
 		if err != nil {
 			refuse(w, r, err, "MANIFEST_UNKNOWN")
 			return

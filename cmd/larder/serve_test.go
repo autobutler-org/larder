@@ -53,7 +53,7 @@ func TestServe(t *testing.T) {
 	if code, _, stderr := runCLI(t, "serve", "--config", path); code != 1 || !strings.Contains(stderr, "run `larder migrate`") {
 		t.Fatalf("on an empty database: exit code %d, stderr %q; want it refused with the command to run", code, stderr)
 	}
-	for _, want := range []string{"applied 6 migrations", "applied 0 migrations"} {
+	for _, want := range []string{"applied 7 migrations", "applied 0 migrations"} {
 		if code, stdout, stderr := runCLI(t, "migrate", "--config", path); code != 0 || !strings.Contains(stdout, want) {
 			t.Fatalf("migrate: exit code %d, %q, %q; want %q", code, stdout, stderr, want)
 		}
@@ -164,6 +164,28 @@ func TestReloadAndDoctor(t *testing.T) {
 	cancel()
 	if got := <-code; got != 0 {
 		t.Errorf("exit code %d after an interrupt, want 0", got)
+	}
+}
+
+func TestDoctorChecksTheBucket(t *testing.T) {
+	bucket := testenv.NewBucket(t)
+	path := serveConfig(t, "127.0.0.1:0", testenv.Postgres(t), bucket)
+	if code, _, stderr := runCLI(t, "migrate", "--config", path); code != 0 {
+		t.Fatal(stderr)
+	}
+	if _, stdout, _ := runCLI(t, "doctor", "--config", path); !strings.Contains(stdout, "the bucket "+bucket.Name+" can be") {
+		t.Errorf("doctor said %q", stdout)
+	}
+	readOnly := bucket.Through(t, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodPut {
+			testenv.Denies(w)
+			return true
+		}
+		return false
+	})
+	path = serveConfig(t, "127.0.0.1:0", testenv.Postgres(t), readOnly)
+	if code, _, stderr := runCLI(t, "doctor", "--config", path); code != 1 || !strings.Contains(stderr, "s3:PutObject") || !strings.Contains(stderr, "run `larder migrate`") {
+		t.Errorf("exit code %d, stderr %q; want the permission and the schema named", code, stderr)
 	}
 }
 

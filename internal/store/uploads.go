@@ -83,13 +83,17 @@ func (s *Store) Append(ctx context.Context, repository, id string, chunk Chunk) 
 		return size, nil
 	}
 	defer s.tel.Upload(ctx)()
+	if err := s.acquireUpload(ctx); err != nil {
+		return 0, err
+	}
+	defer s.uploads.release()
 	w, err := s.write(ctx, "", chunk.Size, chunk)
 	if err != nil {
 		return 0, err
 	}
 	ctx = context.WithoutCancel(ctx)
 	if w.size == 0 {
-		s.discard(ctx, w.name)
+		s.discard(ctx, w.name, "")
 		return size, nil
 	}
 	err = s.query(ctx, "upload_append", func(ctx context.Context, _ *db.Queries) error {
@@ -119,7 +123,7 @@ func (s *Store) Append(ctx context.Context, repository, id string, chunk Chunk) 
 		})
 	})
 	if isAnswer(err) {
-		s.discard(ctx, w.name)
+		s.discard(ctx, w.name, "")
 	}
 	if err != nil {
 		return 0, err
@@ -226,7 +230,7 @@ func (j *joined) Read(p []byte) (int, error) {
 				return 0, io.EOF
 			}
 			next := j.segments[0]
-			content, err := j.store.open(j.ctx, next.name, next.size, next.header, next.key)
+			content, err := j.store.open(j.ctx, next.name, next.size, next.header, next.key, true)
 			if errors.Is(err, errGone) {
 				err = fmt.Errorf("%w: segment %s of the upload is gone", ErrBucket, next.name)
 			}
@@ -275,7 +279,7 @@ func (s *Store) CancelUpload(ctx context.Context, repository, id string) error {
 	// Their rows say "writing" now, so no server can make a blob of one while
 	// it is removed.
 	for _, name := range left {
-		s.discard(context.WithoutCancel(ctx), name)
+		s.discard(context.WithoutCancel(ctx), name, "")
 	}
 	return nil
 }

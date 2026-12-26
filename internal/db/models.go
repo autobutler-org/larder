@@ -80,6 +80,8 @@ type Object struct {
 	DataKey      int64
 	HeaderSha256 []byte
 	Mac          []byte
+	UploadID     pgtype.Text
+	UploadSeenAt pgtype.Timestamptz
 }
 
 type Pause struct {

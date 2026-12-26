@@ -105,7 +105,7 @@ func TestRepositoryCannotBeMappedToAnothersContent(t *testing.T) {
 				}
 			}
 			attack.do(t, s, exec, copyObject)
-			opened, err := s.Get(t.Context(), keyFor("mine", attack.digest))
+			opened, err := s.Get(t.Context(), keyFor("mine", attack.digest), true)
 			if err == nil {
 				got, _ := io.ReadAll(opened)
 				_ = opened.Close()
@@ -151,7 +151,7 @@ func TestForgedUploadsAndTagsAreRefused(t *testing.T) {
 			for _, id := range ids {
 				for _, content := range []string{secret, public + secret} {
 					_ = s.FinishUpload(t.Context(), "mine", id, digest(content), Chunk{Start: -1, Reader: bytes.NewReader(nil)})
-					if opened, err := s.Get(t.Context(), Key{Hosted, "mine", KindBlob, digest(content)}); err == nil {
+					if opened, err := s.Get(t.Context(), Key{Hosted, "mine", KindBlob, digest(content)}, true); err == nil {
 						_ = opened.Close()
 						t.Errorf("the upload became %q", content)
 					}

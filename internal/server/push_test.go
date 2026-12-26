@@ -776,8 +776,10 @@ func TestUploadFailuresAreSplit(t *testing.T) {
 		}
 	}
 	k.bucket.set(false)
+	// The same server works again.
+	l.expect(t, 201, "POST", "/v2/ours/app/blobs/uploads/?digest="+shaOf(nil))
 	l.flush(t)
-	for outcome, want := range map[string]float64{"client_error": clientErrors, "server_error": serverErrors, "ok": 2} {
+	for outcome, want := range map[string]float64{"client_error": clientErrors, "server_error": serverErrors, "ok": 3} {
 		if got := c.sum("larder.requests", "operation", "upload", "outcome", outcome); got != want {
 			t.Errorf("%v uploads with outcome %s, want %v\n%s", got, outcome, want, l.logs)
 		}
