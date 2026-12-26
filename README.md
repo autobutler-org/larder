@@ -7,5 +7,13 @@ A small, self-hosted artifact registry, meant to replace JFrog Artifactory.
 - OCI images and artifacts
 - Post-quantum encryption of stored artifacts
 
-Larder is in design. Nothing here runs yet. The [issues](https://github.com/autobutler-org/larder/issues) hold the
-build order.
+Larder is at the start of development and cannot serve anything yet. The
+[issues](https://github.com/autobutler-org/larder/issues) hold the build order, and [docs/design.md](docs/design.md) has
+the plan.
+
+```sh
+make setup build
+./build/larder --help
+```
+
+[CONTRIBUTING.md](CONTRIBUTING.md) says how to work on it.
