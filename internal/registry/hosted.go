@@ -133,6 +133,24 @@ func parseManifest(mediaType string, raw []byte) (m pushed, err error) {
 	return m, nil
 }
 
+// blobs are the digests of the config and all layers.
+func (m pushed) blobs() []string {
+	var named []string
+	if m.Config != nil {
+		named = append(named, m.Config.Digest)
+	}
+	for _, layer := range m.Layers {
+		named = append(named, layer.Digest)
+	}
+	return named
+}
+
+// BlobsOf returns the digests of the blobs a stored manifest names.
+func BlobsOf(mediaType string, raw []byte) ([]string, error) {
+	m, err := parseManifest(mediaType, raw)
+	return m.blobs(), err
+}
+
 // PushManifest checks a manifest and stores it in a hosted repository under
 // reference, a tag or its digest. It returns ErrInvalidManifest,
 // store.ErrDigestMismatch, or store.ErrMissingReference when the repository
@@ -150,6 +168,7 @@ func (r *Registry) PushManifest(ctx context.Context, repository, reference, medi
 	} else if reference != m.Digest {
 		return "", "", store.ErrDigestMismatch
 	}
+	m.Named = parsed.blobs()
 	if parsed.Config != nil {
 		m.Blobs = append(m.Blobs, parsed.Config.Digest)
 	}

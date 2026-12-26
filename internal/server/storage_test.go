@@ -202,12 +202,11 @@ func TestAnotherServerAbortsAnUpload(t *testing.T) {
 	}
 
 	other := shared.start(t, upstreams)
-	if n, err := other.srv.store.AbortAbandoned(t.Context()); err != nil || n != 0 || len(shared.uploads(t)) != 1 {
-		t.Errorf("aborted %d uploads, %v; want the recent one left alone", n, err)
+	if err := other.srv.store.Cleanup(t.Context()); err != nil || len(shared.uploads(t)) != 1 {
+		t.Errorf("%v, %d uploads; want the recent one left alone", err, len(shared.uploads(t)))
 	}
-	if _, err := shared.pool(t).Exec(t.Context(), "UPDATE objects SET upload_seen_at = now() - interval '61 minutes'"); err != nil {
-		t.Fatal(err)
-	}
+	shared.exec(t, "UPDATE objects SET upload_seen_at = now() - interval '61 minutes'")
+	shared.exec(t, "UPDATE jobs SET until = now()")
 	shared.start(t, upstreams)
 	for deadline := time.Now().Add(20 * time.Second); len(shared.uploads(t))+len(shared.names(t, "writing")) > 0; time.Sleep(50 * time.Millisecond) {
 		if time.Now().After(deadline) {

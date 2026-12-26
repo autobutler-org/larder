@@ -320,8 +320,9 @@ func (r *Registry) open(ctx context.Context, from *source, item store.Item, whol
 	// Its bytes are read with ctx, since the context of the fetch has ended.
 	content, err = r.store.Get(ctx, key, whole)
 	if errors.Is(err, store.ErrNotFound) {
-		// The same bytes were stored for another repository, and someone
-		// removed that object. Get has forgotten it, so the next try works.
+		// Evicted at once, or the same bytes were stored for another repository
+		// and someone removed that object. Get has forgotten it, so the next
+		// try works.
 		return nil, fmt.Errorf("%w: %s was removed from it", store.ErrBucket, key.Digest)
 	}
 	if err != nil {

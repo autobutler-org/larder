@@ -165,7 +165,8 @@ func Denies(w http.ResponseWriter) {
 	_, _ = io.WriteString(w, "<Error><Code>AccessDenied</Code><Message>Access Denied.</Message></Error>")
 }
 
-// Objects lists the names in the bucket.
+// Objects lists the names in the bucket, but for the one that says which
+// database uses it.
 func (b Bucket) Objects(t testing.TB) []string {
 	t.Helper()
 	ctx, cancel := cleanupContext()
@@ -175,7 +176,9 @@ func (b Bucket) Objects(t testing.TB) []string {
 		if object.Err != nil {
 			t.Fatal(object.Err)
 		}
-		names = append(names, object.Key)
+		if object.Key != "larder/turn" {
+			names = append(names, object.Key)
+		}
 	}
 	return names
 }

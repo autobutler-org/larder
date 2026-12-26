@@ -20,7 +20,6 @@ import (
 	"github.com/autobutler-org/larder/internal/config"
 	"github.com/autobutler-org/larder/internal/db"
 	"github.com/autobutler-org/larder/internal/telemetry"
-	"github.com/jackc/pgx/v5"
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
 )
@@ -271,41 +270,6 @@ func (s *Store) remove(ctx context.Context, name, uploadID string) (err error) {
 		return fmt.Errorf("%w: delete %s: %w", ErrBucket, name, err)
 	}
 	return nil
-}
-
-// AbortAbandoned removes the multipart uploads that got no part for an hour,
-// because their server was killed or could not reach the bucket. It returns
-// how many. Any number of servers can do this at once.
-func (s *Store) AbortAbandoned(ctx context.Context) (n int, err error) {
-	for {
-		found := false
-		limited, cancel := context.WithTimeout(ctx, 3*opTimeout)
-		// The row stays locked until its upload is gone, so the writer, if it
-		// is alive after all, cannot make the object ready in between.
-		err := pgx.BeginFunc(limited, s.pool, func(tx pgx.Tx) error {
-			q := db.New(tx)
-			row, err := q.AbandonedUpload(limited)
-			if errors.Is(err, pgx.ErrNoRows) {
-				return nil
-			}
-			if err != nil {
-				return err
-			}
-			if err := s.remove(limited, row.Name, row.UploadID); err != nil {
-				return err
-			}
-			found = true
-			return q.DeleteObject(limited, row.Name)
-		})
-		cancel()
-		if err != nil {
-			return n, fmt.Errorf("abort an abandoned upload: %w", err)
-		}
-		if !found {
-			return n, nil
-		}
-		n++
-	}
 }
 
 // Stored is one object in the bucket.

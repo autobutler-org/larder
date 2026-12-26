@@ -29,9 +29,9 @@ internal/registry/ the pull-through cache: age gate, store, then upstream, verif
 internal/upstream/ requests to a remote registry, and its login (go-containerregistry), and to Docker Hub's API for push
                   times (tags.go); packages.go, npm.go and pub.go for packages; no digests, no storage
 internal/store/   stored content: encrypted objects in the bucket and their rows in Postgres, and the order both are written in;
-                  the bucket's limits, retries, uploads and doctor check (bucket.go); the signed records of when a manifest was
-                  first seen (seen.go) and what the tag watch noted (watch.go); uploads that span requests, tags and
-                  referrers of hosted repositories
+                  the bucket's limits, retries, uploads and doctor check (bucket.go); eviction and cleanup
+                  (cleanup.go); the signed records of when a manifest was first seen (seen.go) and what the tag watch
+                  noted (watch.go); uploads that span requests, tags and referrers of hosted repositories
 internal/replica/ which configuration each running server uses; no server acts on it
 internal/keys/    the root key file, and the secrets in Postgres that are encrypted to it; no database access
 internal/db/      the Postgres pool, migrations/ and the sqlc output of sql/queries/; no rules

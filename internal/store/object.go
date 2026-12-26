@@ -254,6 +254,10 @@ func (o *object) seek(off int64) error {
 }
 
 func (o *object) fail(err error) error {
+	if errors.Is(context.Cause(o.ctx), ErrTooSlow) {
+		o.err = ErrTooSlow
+		return o.err
+	}
 	o.err = fmt.Errorf("%w: read %s: %w", ErrBucket, o.name, err)
 	return o.err
 }

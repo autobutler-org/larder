@@ -50,7 +50,7 @@ func configFor(t testing.TB, bucket testenv.Bucket) config.Config {
 		Database: config.Database{URLFile: write(t, testenv.Postgres(t))},
 		Storage: config.Storage{
 			Endpoint: bucket.Endpoint, Region: "us-east-1", Bucket: bucket.Name,
-			CredentialsFile: write(t, bucket.AccessKey+":"+bucket.SecretKey),
+			CredentialsFile: write(t, bucket.AccessKey+":"+bucket.SecretKey), MaxCacheBytes: config.DefaultMaxCacheBytes,
 		},
 		Encryption: config.Encryption{RootKeyFiles: []string{newKey(t)}},
 	}
