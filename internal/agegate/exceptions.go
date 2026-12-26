@@ -53,7 +53,9 @@ var (
 	digestPattern = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
 	namePattern   = regexp.MustCompile(`^[a-z0-9.-]+(:[0-9]+)?(/[a-z0-9]+([._-]+[a-z0-9]+)*)+$`)
 	npmName       = regexp.MustCompile(`^(@[a-zA-Z0-9~_-][a-zA-Z0-9~._-]*/)?[a-zA-Z0-9~_][a-zA-Z0-9~._-]*$`)
-	npmVersion    = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$`)
+	pubName       = regexp.MustCompile(`^[a-zA-Z0-9_]+$`)
+	// exactVersion is what npm and pub have in common.
+	exactVersion = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$`)
 )
 
 // LoadExceptions reads the file at path, or none if path is empty.
@@ -103,8 +105,12 @@ func ParseExceptions(raw []byte, now time.Time) (Exceptions, error) {
 			if !npmName.MatchString(name) {
 				problem(list, i, "name must be a package name, such as left-pad or @babel/core")
 			}
+		case Pub:
+			if !pubName.MatchString(name) {
+				problem(list, i, "name must be a package name, such as http")
+			}
 		default:
-			problem(list, i, "protocol must be oci, npm or go, the ones larder has an age gate for")
+			problem(list, i, "protocol must be oci, npm, go or pub, the ones larder has an age gate for")
 		}
 		if strings.TrimSpace(reason) == "" {
 			problem(list, i, "reason is required")
@@ -142,8 +148,8 @@ func exact(protocol, name, digest, version string) string {
 		}
 		return ""
 	}
-	if protocol == NPM {
-		if digest != "" || !npmVersion.MatchString(version) {
+	if protocol != OCI {
+		if digest != "" || !exactVersion.MatchString(version) {
 			return "version must be one exact version, such as 1.3.0, and digest must not be set"
 		}
 		return ""

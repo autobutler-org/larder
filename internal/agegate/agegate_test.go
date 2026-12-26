@@ -209,3 +209,33 @@ deny:
 		}
 	}
 }
+
+func TestPub(t *testing.T) {
+	const good = `
+allow: [{protocol: pub, name: http, version: 1.2.0+3, reason: CVE, approved_by: alice, expires: 2027-01-08}]
+deny: [{protocol: pub, name: _bad, version: "*", reason: malware}]
+`
+	e, err := ParseExceptions([]byte(good), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := Policy{Mode: Enforce, MinAge: 7 * day, Exceptions: e}
+	for _, tt := range []struct {
+		name, version string
+		released      time.Time
+		want          Verdict
+	}{
+		{"http", "1.2.0+3", now, Exception},
+		{"http", "1.2.0+4", now, Refuse},
+		{"_bad", "1.0.0", now.Add(-30 * day), Reject},
+	} {
+		if d := p.Decide(now, Item{Protocol: Pub, Name: tt.name, Version: tt.version, Released: tt.released}); d.Verdict != tt.want {
+			t.Errorf("%s %s: %s, want %s", tt.name, tt.version, d.Verdict, tt.want)
+		}
+	}
+	for old, wrong := range map[string]string{"1.2.0+3": "any", "name: http": "name: my-package"} {
+		if _, err := ParseExceptions([]byte(strings.Replace(good, old, wrong, 1)), now); err == nil || !strings.Contains(err.Error(), "allow[0]") {
+			t.Errorf("%s: %v, want it refused", wrong, err)
+		}
+	}
+}

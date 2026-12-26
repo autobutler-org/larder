@@ -39,7 +39,8 @@ type services struct {
 	// a test about something else can pull at once.
 	ageGate config.AgeGate
 	trusted []string
-	npm     config.NPM
+	npm     config.Packages
+	pub     config.Packages
 	golang  *config.Go
 	bucket  testenv.Bucket
 }
@@ -110,6 +111,7 @@ func (s services) config(t *testing.T, upstreams map[string]config.Upstream) con
 		OCI:        config.OCI{Upstreams: upstreams, Trusted: s.trusted, Hosted: s.hosted, FreshFor: config.Duration(s.freshFor)},
 		Go:         s.golang,
 		NPM:        s.npm,
+		Pub:        s.pub,
 		Auth:       s.auth,
 	}
 }

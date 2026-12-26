@@ -592,7 +592,10 @@ func TestSecretsAreNotExported(t *testing.T) {
 	backing.golang = modules.config()
 	packages := newNPMRegistry(t)
 	packages.publish("r", "1.0.0", 30*day)
-	backing.npm = config.NPM{URL: packages.URL}
+	backing.npm = config.Packages{URL: packages.URL}
+	archives := newPubRegistry(t)
+	archives.publish("r", "1.0.0", 30*day)
+	backing.pub = config.Packages{URL: archives.URL}
 	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, down.URL+"/hub?sig="+secrets["signed hub"], http.StatusTemporaryRedirect)
 	}))
@@ -624,6 +627,10 @@ func TestSecretsAreNotExported(t *testing.T) {
 		"/npm/r/-/r-1.0.0.tgz":                 200,
 		"/npm/-/package/r/dist-tags":           200,
 		"/npm/missing":                         404,
+		"/pub/api/packages/r":                  200,
+		"/pub/api/packages/r/advisories":       200,
+		"/pub/api/archives/r-1.0.0.tar.gz":     200,
+		"/pub/api/packages/missing":            404,
 		"/healthz":                             200,
 		"/nowhere":                             404,
 		"/v2/a.io/r/manifests/not%20a%20thing": 404,
