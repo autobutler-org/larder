@@ -1,0 +1,7 @@
+/build
+/tmp
+*.test
+*.out
+go.work
+.env
+.DS_Store

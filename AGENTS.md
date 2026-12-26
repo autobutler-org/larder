@@ -1,0 +1,60 @@
+# `AGENTS.md`
+
+These instructions tell coding agents and contributors how to work in this repository. [`CLAUDE.md`](CLAUDE.md) imports
+this file, so this is the one place to edit.
+
+larder is a small artifact registry: a pull-through cache with a minimum package age, and post-quantum encryption of
+what it stores. The plan is in [the epic](https://github.com/autobutler-org/larder/issues/1) and
+[docs/design.md](docs/design.md).
+
+## Layout
+
+```text
+cmd/larder/       the binary: the command table (commands.go) that dispatch and all help come from, and exit codes
+internal/config/  the configuration file: strict parsing and validation
+internal/testenv/ a Postgres schema and an S3 bucket of its own for each test that asks
+compose.yaml      the Postgres and the S3-compatible server the tests use
+docs/             design.md (the v1 plan), configuration.md (the settings that work today)
+```
+
+## Make targets
+
+Use the Makefile, not ad-hoc commands. `make help` lists the targets. Before pushing, run `make format`, `make tidy`,
+`make check` and `make services/up test/services services/down`.
+
+- The Go version is pinned once, on the `go` line of `go.mod`. The Makefile reads it into `GOTOOLCHAIN`.
+- Dev tools are `tool` directives in `go.mod` and run as `go tool <name>`. Do not install them globally.
+
+## Go conventions
+
+- Handlers and `main` only parse input, call a function in `internal/`, and shape the output. Packages in `internal/`
+  need no CLI context and are tested without it.
+- Each command is an entry in the command table, with flags on a standard `flag` FlagSet. Exit codes are 0 for success,
+  2 for a usage error and 1 for a runtime failure. Error text says what to do next.
+- Every package has a doc comment that says what it does and what it does not do.
+- Wrap errors with context: `fmt.Errorf("...: %w", err)`.
+- No mutable package-level state. The version variables are `var` only because `-ldflags -X` needs it.
+- Logs use `log/slog` with key-value pairs. Never log a credential, a token or a URL's query string.
+- The binary builds with `CGO_ENABLED=0`.
+
+## Tests
+
+Write the test first and watch it fail. Tests sit beside the code, use the standard `testing` package, and need nothing
+beyond this machine. Use table-driven tests where a function has several input cases.
+
+Database and storage code is tested against a real Postgres and a real S3-compatible server, never a fake.
+`internal/testenv` reads `LARDER_TEST_DATABASE_URL` and `LARDER_TEST_S3_URL`, which `make test/services` sets. Without
+them those tests are skipped, and in CI they fail.
+
+## Pull requests and commits
+
+- **Branch:** `<issue number>_short-description`.
+- **Title:** `<issue number>: add null check`, lowercase and imperative. It becomes the commit subject on squash merge.
+- **Body:** what changed, how it was tested, and `Closes #N`.
+- **Commits:** signed off with `git commit -s`.
+- **No AI attribution** and no agent session links in commits, pull requests, comments or issues.
+- Docs change in the same pull request as the code they describe. Use American spelling.
+
+## Scope
+
+Build what the issue asks for. Never start, stop or restart a server yourself; prove a change with tests.

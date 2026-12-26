@@ -1,0 +1,119 @@
+# Written for GNU Make 3.81, the version macOS ships: no .ONESHELL and no
+# .SHELLFLAGS, so a recipe that spans lines joins them with backslashes.
+SHELL := /bin/bash
+.DEFAULT_GOAL := help
+.NOTPARALLEL:
+.SILENT: # use make --trace to print commands
+
+ifndef VERBOSE
+MAKEFLAGS += --no-print-directory
+endif
+
+# The Go version is pinned once, on the go line of go.mod.
+GO_VERSION := $(shell awk '$$1 == "go" { print $$2; exit }' go.mod)
+export GOTOOLCHAIN := go$(GO_VERSION)+auto
+export GOPROXY ?= https://proxy.golang.org,direct
+GO := $(shell command -v go)
+
+ifneq ($(filter-out help,$(or $(MAKECMDGOALS),help)),)
+ifeq ($(GO),)
+$(error go is not on PATH. Install Go from https://go.dev/dl (any Go 1.21 or newer downloads the pinned go$(GO_VERSION) toolchain), then run `make setup`)
+endif
+endif
+
+EXE ?= ./build/larder
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
+DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
+LDFLAGS := -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.date=$(DATE)
+
+# The services in compose.yaml.
+export POSTGRES_PORT ?= 15432
+export S3_PORT ?= 17070
+TEST_DATABASE_URL := postgres://larder:larder@127.0.0.1:$(POSTGRES_PORT)/larder?sslmode=disable
+TEST_S3_URL := http://larder:larder-secret@127.0.0.1:$(S3_PORT)
+
+##@ General
+
+.PHONY: help
+help: ## Show this help
+	awk 'BEGIN { FS = ":.*## " } /^##@/ { printf "\n%s\n", substr($$0, 5) } /^[a-zA-Z0-9_\/-]+:.*## / { printf "  %-16s %s\n", $$1, $$2 }' Makefile
+
+.PHONY: setup
+setup: ## Download modules and build the dev tools pinned in go.mod
+	$(GO) mod download
+	$(GO) build tool
+	echo "Ready. Run \`make help\` to see the targets."
+
+##@ Build
+
+.PHONY: build
+build: ## Build a static ./build/larder with the version stamped in
+	mkdir -p ./build
+	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(EXE) ./cmd/larder
+
+.PHONY: build/linux
+build/linux: ## Build static Linux binaries for amd64 and arm64
+	mkdir -p ./build
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o ./build/larder-linux-amd64 ./cmd/larder
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o ./build/larder-linux-arm64 ./cmd/larder
+
+.PHONY: clean
+clean: ## Remove build output
+	rm -rf ./build
+
+##@ Test
+
+.PHONY: test
+test: ## Run the tests; those that need Postgres and S3 are skipped unless their variables are set
+	$(GO) test ./...
+	[ -n "$$LARDER_TEST_DATABASE_URL" ] && [ -n "$$LARDER_TEST_S3_URL" ] || \
+		echo "Skipped the tests that need Postgres and S3. To run them: make services/up test/services"
+
+.PHONY: test/race
+test/race: ## Run the tests under the race detector
+	$(GO) test -race ./...
+
+.PHONY: test/services
+test/services: ## Run every test under the race detector, with Postgres and S3 (first: make services/up)
+	LARDER_TEST_DATABASE_URL='$(TEST_DATABASE_URL)' LARDER_TEST_S3_URL='$(TEST_S3_URL)' $(GO) test -race -count=1 ./...
+
+.PHONY: services/up
+services/up: ## Start the test Postgres and S3 server from compose.yaml in the background
+	docker info >/dev/null 2>&1 || { echo "Docker is not running. Start Docker Desktop or the docker daemon, then try again."; exit 1; }
+	docker compose up --detach --wait
+
+.PHONY: services/down
+services/down: ## Remove the test Postgres and S3 server with their data
+	docker compose down --volumes
+
+##@ Check
+
+.PHONY: check
+check: check/format check/tidy check/lint test ## Run every check but the vulnerability scan; changes no files
+
+.PHONY: check/format
+check/format: ## Fail if any Go file is unformatted
+	$(GO) tool golangci-lint fmt --diff || { echo "Run \`make format\` and commit the result."; exit 1; }
+
+.PHONY: check/tidy
+check/tidy: ## Fail if go.mod or go.sum is not tidy
+	$(GO) mod tidy -diff || { echo "Run \`make tidy\` and commit the result."; exit 1; }
+
+.PHONY: check/lint
+check/lint: ## Lint
+	$(GO) tool golangci-lint run ./...
+
+.PHONY: check/vuln
+check/vuln: ## Scan for known vulnerabilities (needs the network)
+	$(GO) tool govulncheck ./...
+
+##@ Change files
+
+.PHONY: format
+format: ## Format the Go files
+	$(GO) tool golangci-lint fmt
+
+.PHONY: tidy
+tidy: ## Tidy go.mod and go.sum
+	$(GO) mod tidy
