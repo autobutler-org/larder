@@ -182,11 +182,11 @@ func prepareDataKeys(ctx context.Context, pool *pgxpool.Pool, root *keys.Root, r
 			return err
 		}
 		for _, key := range stored {
-			wrapped, err := root.Rewrap(keys.Wrapped{ID: key.ID, Sealed: key.Wrapped, MAC: key.Mac})
+			wrapped, changed, err := root.Rewrap(keys.Wrapped{ID: key.ID, Sealed: key.Wrapped, MAC: key.Mac})
 			if err != nil {
 				return fmt.Errorf("data key %d: %w\nCheck that encryption.root_key_files names the root key this database was created with", key.ID, err)
 			}
-			if key.RecoveryRecipient == recovery {
+			if !changed {
 				continue
 			}
 			if err := q.RewrapDataKey(ctx, db.RewrapDataKeyParams{ID: key.ID, Wrapped: wrapped.Sealed, Mac: wrapped.MAC, RecoveryRecipient: recovery}); err != nil {

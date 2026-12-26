@@ -30,7 +30,7 @@ const (
 	// maxAge is how old keys may be. If the issuer cannot be asked for longer,
 	// one it withdrew must not work forever.
 	maxAge = 24 * time.Hour
-	// maxDocument is the most bytes read of an issuer's keys.
+	// maxDocument is the most bytes read of an answer of the issuer.
 	maxDocument = 1 << 20
 )
 
@@ -214,7 +214,7 @@ func (k *keyring) fetch(ctx context.Context) ([]jose.JSONWebKey, error) {
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("the issuer answered %d when asked for its keys", resp.StatusCode)
 	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxDocument))
+	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, fmt.Errorf("ask the issuer for its keys: %w", err)
 	}

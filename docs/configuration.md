@@ -90,7 +90,7 @@ Each server limits what it does at once. More has to wait:
 | What | Limit | When it is reached |
 | --- | --- | --- |
 | Layers being stored, both fetched and pushed | 16 | The next one waits: a fetch for up to 30 minutes, a push for as long as its client does |
-| Downloads | 200 | The next one waits for 10 seconds, then gets 503 |
+| Downloads | 200 | The next one waits for 10 seconds, then gets 503. A client that takes more than 2 minutes to read 32 KiB is cut off |
 | Requests to the bucket | 256 | The next one waits as long as its operation may take |
 
 **Memory:** plan 640 MiB for a server, 256 MiB of it for 16 uploads that hold one part of 16 MiB each. The rest is for

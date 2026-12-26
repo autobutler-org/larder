@@ -53,7 +53,7 @@ func newServices(t *testing.T) services {
 	if _, _, err := db.Migrate(t.Context(), s.pool(t)); err != nil {
 		t.Fatal(err)
 	}
-	s.token, _ = s.create(t, "tester", auth.Access{Push: []string{"*"}}, time.Hour)
+	s.token, _ = s.create(t, "tester", auth.Access{Push: []string{"*"}}, 365*day)
 	return s
 }
 

@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -8,11 +9,13 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -229,5 +232,42 @@ func TestNewKeyOfTheIssuerWorks(t *testing.T) {
 	}
 	if failed, _ := h.logins(t.Context(), old, 1); len(failed) != 1 || reason(failed[0]) != ReasonSignature {
 		t.Errorf("a token with the withdrawn key: %v", failed)
+	}
+}
+
+// An issuer, or a proxy before it, can answer with anything: the request it
+// got, with larder's own token, or a document that never ends.
+func TestAnswersOfTheIssuerAreBoundedAndNotRepeated(t *testing.T) {
+	for name, answer := range map[string]http.HandlerFunc{
+		"an error that repeats the request": func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = io.WriteString(w, r.Header.Get("Authorization"))
+		},
+		"an endless document": func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			for r.Context().Err() == nil {
+				if _, err := w.Write(bytes.Repeat([]byte(" "), 64<<10)); err != nil {
+					return
+				}
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHangingIssuer(t)
+			token := h.token(t)
+			h.Config.Handler = answer
+			i := h.issuers[h.URL]
+			i.client.Transport.(*asker).tokenFile = filepath.Join(t.TempDir(), "token")
+			if err := os.WriteFile(i.client.Transport.(*asker).tokenFile, []byte("canary"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			failed, took := h.logins(t.Context(), token, 1)
+			if len(failed) != 1 || reason(failed[0]) != ReasonUnavailable || took > askTimeout/2 {
+				t.Fatalf("got %v after %s, want it refused at once", failed, took)
+			}
+			if strings.Contains(failed[0].Error(), "canary") {
+				t.Errorf("the error, which is logged, holds the token: %v", failed[0])
+			}
+		})
 	}
 }

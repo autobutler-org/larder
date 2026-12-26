@@ -28,6 +28,8 @@ const (
 	flushTimeout = 5 * time.Second
 	// bodyTimeout is how long a client gets to send the body of a request.
 	bodyTimeout = 10 * time.Second
+	// stallTimeout is how long a client may take to read what one write sends.
+	stallTimeout = 2 * time.Minute
 )
 
 func serveCommand() command {
@@ -101,7 +103,7 @@ func serve(ctx context.Context, cfg config.Config, stderr io.Writer) error {
 		return err
 	}
 
-	web := newWebServer(srv, bodyTimeout)
+	web := newWebServer(srv, bodyTimeout, stallTimeout)
 	// Clients reach this with failed handshakes, which are not ours to log.
 	web.ErrorLog = slog.NewLogLogger(tel.Logger().Handler(), slog.LevelDebug)
 	failed := make(chan error, 1)
@@ -133,19 +135,53 @@ func serve(ctx context.Context, cfg config.Config, stderr io.Writer) error {
 	return nil
 }
 
-// newWebServer serves handler and gives clients bodyLimit to send a request's
-// body. A handler that takes large uploads must move the deadline as bytes
+// newWebServer serves handler. It ends the answer to a client that takes longer
+// than writeLimit to read a piece of it, since a download holds one of a few
+// slots, and gives clients bodyLimit to send a request's body. A handler that takes large uploads must move the deadline as bytes
 // arrive, with http.ResponseController. http.Server's ReadTimeout would do the
 // same for bodies, but also end slow downloads.
-func newWebServer(handler http.Handler, bodyLimit time.Duration) *http.Server {
+func newWebServer(handler http.Handler, bodyLimit, writeLimit time.Duration) *http.Server {
 	limited := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Setting a deadline fails only where there is no connection to time.
+		out := &timedWriter{w, http.NewResponseController(w), writeLimit}
+		_ = out.conn.SetWriteDeadline(time.Time{})
 		if r.ContentLength != 0 {
-			// Fails only where there is no connection to time.
-			_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(bodyLimit))
+			_ = out.conn.SetReadDeadline(time.Now().Add(bodyLimit))
 		}
-		handler.ServeHTTP(w, r)
+		handler.ServeHTTP(out, r)
+		// net/http sends what is left of the answer now, and reads what is left
+		// of the body.
+		_ = out.conn.SetWriteDeadline(time.Now().Add(writeLimit))
+		if r.ContentLength != 0 {
+			_ = out.conn.SetReadDeadline(time.Now().Add(bodyLimit))
+		}
 	})
 	return &http.Server{Handler: limited, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
+}
+
+// timedWriter gives the client limit to take each piece of an answer. No time
+// runs between two writes, when larder may be waiting for the bucket.
+type timedWriter struct {
+	http.ResponseWriter
+	conn  *http.ResponseController
+	limit time.Duration
+}
+
+// Unwrap lets http.ResponseController reach the connection.
+func (w *timedWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *timedWriter) Write(p []byte) (n int, err error) {
+	// Small enough that a slow client takes one in time.
+	const piece = 32 << 10
+	for {
+		_ = w.conn.SetWriteDeadline(time.Now().Add(w.limit))
+		m, err := w.ResponseWriter.Write(p[:min(len(p), piece)])
+		_ = w.conn.SetWriteDeadline(time.Time{})
+		n, p = n+m, p[m:]
+		if err != nil || len(p) == 0 {
+			return n, err
+		}
+	}
 }
 
 // tlsConfig serves the certificate the files hold at each handshake, so one
