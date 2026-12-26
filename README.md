@@ -8,13 +8,14 @@ A small, self-hosted artifact registry, meant to replace JFrog Artifactory.
 - Post-quantum encryption of stored artifacts
 
 Larder is at the start of development. Today it pulls container images through and caches them in an
-S3-compatible bucket, with the metadata in Postgres. Any number of servers can share both. It has no login, no age gate
-and no encryption yet, so it only listens on the local machine. Do not deploy it. The
+S3-compatible bucket, encrypted, with the metadata in Postgres. Any number of servers can share both. It has no login and
+no age gate yet, so it only listens on the local machine. Do not deploy it. The
 [issues](https://github.com/autobutler-org/larder/issues) hold the build order, and [docs/design.md](docs/design.md) has
 the plan.
 
 ```sh
 make setup build
+./build/larder key generate --out root.key # name its absolute path in larder.yaml
 ./build/larder migrate --config larder.yaml
 ./build/larder serve --config larder.yaml
 docker pull localhost:8080/docker.io/library/alpine:3.22

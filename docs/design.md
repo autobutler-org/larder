@@ -99,7 +99,7 @@ storage:
   max_cache_bytes: 500GiB            # hosted images do not count and are never evicted
 
 encryption:
-  root_key_file: /etc/larder/root.key
+  root_key_files: [/etc/larder/root.key]   # all open, the first one encrypts
   recovery_recipient: age1pq1…       # optional; the private half stays offline
 
 age_gate:
@@ -223,9 +223,13 @@ root key        an age post-quantum identity, in a file outside the data
 ```
 
 - `larder key generate` writes the root key with mode 0600. Larder never creates one silently.
+- **The first data key** is created by the first server that starts, under a lock. Every server checks at startup that its root key opens all data keys. If the configured recovery key is not the one they are encrypted to, it encrypts them again.
+- **Never cached.** A wrapped data key is read in the same query as the object it opens and unwrapped for that request, so rotation and removal take effect at once.
+- **Signed, not only encrypted.** Anyone can encrypt to a public key, so a wrapped key counts only with a valid HMAC over its purpose, its ID and its bytes. The HMAC key is derived from the root key's private half with HKDF. It is checked before anything is decrypted.
+- **Rows are signed too.** Each object's row (name, digest, size, header hash) and each repository's row (repository, kind, digest, object, media type) carries an HMAC under a key derived from the object's data key. Changing the root key therefore does not touch them.
 - **Rotate the root key:** decrypt the data keys, encrypt them to the new root key, and commit in one transaction. No object changes. Take a new backup, then destroy the old key and the old backups.
 - **Rotate the data key:** new objects use a new key. Old objects stay readable under theirs. After a suspected leak, purge the cache and re-encrypt hosted objects. Changing only the root key does not help someone who already copied a data key.
-- The recovery key is why public-key wrapping is useful at all. The server can encrypt to it and cannot read its private half.
+- The recovery key is why public-key wrapping is useful at all. The server can encrypt to it and cannot read its private half. It cannot be used as the root key, whose signature it cannot make. Moving to a new root key with it takes an explicit offline command, which [issue 14](https://github.com/autobutler-org/larder/issues/14) adds.
 
 ### Object format
 
@@ -233,7 +237,8 @@ An object is a standard age v1 file with one `mlkem768x25519` recipient. The pay
 
 - **Names.** An object is called `o/<128 random bits>`. The database maps a plaintext digest to it. A bucket listing shows sizes and times but no digests.
 - **Binding.** The database stores the plaintext size and a SHA-256 of the age header. On open, both must match. This stops someone with write access to the bucket from swapping one object for another.
-- **Whole reads** decrypt as a stream. **Range reads** use `age.DecryptReaderAt` with `http.ServeContent`, reading storage in 4 MiB pieces. Only authenticated plaintext is ever sent.
+- **Reads**, whole or ranges, use `age.DecryptReaderAt` with `http.ServeContent`. The first request reads 256 KiB, enough for the header and most manifests. The last chunk is authenticated before anything is sent, which settles the length. The rest is one streaming request per range. Only authenticated plaintext is ever sent. Damage in the middle of an object ends the answer early, because the status has already gone out.
+- **Speed.** `BenchmarkGiB` in `internal/store` measures 1 GiB. On an Apple M2 Pro one stream encrypts at about 900 MB/s and decrypts at about 550 MB/s. Whole writes and reads against the test S3 container run at about 77 and 101 MB/s, most of it spent waiting for the container.
 - **No redirects.** Storage holds ciphertext, so Larder never hands out signed storage links. All traffic passes through the server, which makes its network link the throughput limit.
 - **Deduplication** is one object per plaintext digest inside one Larder. Access is checked per repository first, so asking for a digest never reveals that another repository holds it.
 
@@ -253,6 +258,7 @@ An object is a standard age v1 file with one `mlkem768x25519` recipient. The pay
 | --- | --- |
 | Bucket copied, now or stored for later quantum decryption | Yes for artifact contents |
 | Someone alters, truncates or swaps stored objects | Detected. They can still delete them |
+| Someone alters the database | They can delete rows, or put back rows larder wrote before. They cannot give a repository another one's contents, or plant keys or contents of their own |
 | Database or its backup copied | Data keys stay wrapped. Package names, digests and access rules are exposed |
 | Bucket listing read | Sizes, counts and times are exposed. Sizes can identify some public images |
 | Recorded network traffic | Yes when the client negotiated the hybrid exchange |

@@ -9,24 +9,31 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
 	"github.com/autobutler-org/larder/internal/config"
 	"github.com/autobutler-org/larder/internal/db"
+	"github.com/autobutler-org/larder/internal/keys"
 	"github.com/autobutler-org/larder/internal/testenv"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/minio/minio-go/v7"
 )
 
 // services are the database and the bucket servers share.
 type services struct {
 	databaseURL string
+	rootKey     string
 	bucket      testenv.Bucket
 }
 
 func newServices(t *testing.T) services {
 	t.Helper()
-	s := services{testenv.Postgres(t), testenv.NewBucket(t)}
+	s := services{databaseURL: testenv.Postgres(t), rootKey: filepath.Join(t.TempDir(), "root.key"), bucket: testenv.NewBucket(t)}
+	if err := keys.Generate(s.rootKey); err != nil {
+		t.Fatal(err)
+	}
 	if _, _, err := db.Migrate(t.Context(), s.pool(t)); err != nil {
 		t.Fatal(err)
 	}
@@ -53,9 +60,10 @@ func (s services) config(t *testing.T, upstreams map[string]config.Upstream) con
 		}
 	}
 	return config.Config{
-		Database: config.Database{URLFile: database},
-		Storage:  config.Storage{Endpoint: s.bucket.Endpoint, Region: "us-east-1", Bucket: s.bucket.Name, CredentialsFile: credentials},
-		OCI:      config.OCI{Upstreams: upstreams},
+		Database:   config.Database{URLFile: database},
+		Storage:    config.Storage{Endpoint: s.bucket.Endpoint, Region: "us-east-1", Bucket: s.bucket.Name, CredentialsFile: credentials},
+		Encryption: config.Encryption{RootKeyFiles: []string{s.rootKey}},
+		OCI:        config.OCI{Upstreams: upstreams},
 	}
 }
 
@@ -218,4 +226,39 @@ func (s services) linked(t *testing.T) (services, links) {
 	t.Cleanup(front.Close)
 	s.bucket.Endpoint = front.URL
 	return s, k
+}
+
+// objectOf names the ready object of a digest.
+func (s services) objectOf(t *testing.T, digest string) (name string) {
+	t.Helper()
+	if err := s.pool(t).QueryRow(t.Context(), "SELECT name FROM objects WHERE digest = $1 AND state = 'ready'", digest).Scan(&name); err != nil {
+		t.Fatal(err)
+	}
+	return name
+}
+
+// object returns the bytes of an object as they are in the bucket.
+func (s services) object(t *testing.T, name string) []byte {
+	t.Helper()
+	object, err := s.bucket.Client.GetObject(t.Context(), s.bucket.Name, name, minio.GetObjectOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer object.Close()
+	raw, err := io.ReadAll(object)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+// rootKeyText returns the key itself, without the file's comment.
+func (s services) rootKeyText(t *testing.T) string {
+	t.Helper()
+	raw, err := os.ReadFile(s.rootKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, key, _ := strings.Cut(string(raw), "\n")
+	return key
 }

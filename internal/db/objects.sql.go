@@ -10,16 +10,17 @@ import (
 )
 
 const beginObject = `-- name: BeginObject :exec
-INSERT INTO objects (name, digest) VALUES ($1, $2)
+INSERT INTO objects (name, digest, data_key) VALUES ($1, $2, $3)
 `
 
 type BeginObjectParams struct {
-	Name   string
-	Digest string
+	Name    string
+	Digest  string
+	DataKey int64
 }
 
 func (q *Queries) BeginObject(ctx context.Context, arg BeginObjectParams) error {
-	_, err := q.db.Exec(ctx, beginObject, arg.Name, arg.Digest)
+	_, err := q.db.Exec(ctx, beginObject, arg.Name, arg.Digest, arg.DataKey)
 	return err
 }
 
@@ -33,9 +34,11 @@ func (q *Queries) DeleteObject(ctx context.Context, name string) error {
 }
 
 const findContent = `-- name: FindContent :one
-SELECT objects.name, objects.size::bigint AS size, contents.media_type
+SELECT objects.name, objects.size::bigint AS size, objects.header_sha256, objects.mac AS object_mac, contents.media_type, contents.mac,
+    data_keys.id AS key_id, data_keys.wrapped, data_keys.mac AS key_mac
 FROM contents
 JOIN objects ON objects.name = contents.object
+JOIN data_keys ON data_keys.id = objects.data_key
 WHERE contents.upstream = $1 AND contents.repository = $2 AND contents.kind = $3 AND contents.digest = $4
     AND objects.state = 'ready'
 `
@@ -48,11 +51,18 @@ type FindContentParams struct {
 }
 
 type FindContentRow struct {
-	Name      string
-	Size      int64
-	MediaType string
+	Name         string
+	Size         int64
+	HeaderSha256 []byte
+	ObjectMac    []byte
+	MediaType    string
+	Mac          []byte
+	KeyID        int64
+	Wrapped      []byte
+	KeyMac       []byte
 }
 
+// The data key comes with the object it opens, so no server can hold an old one.
 func (q *Queries) FindContent(ctx context.Context, arg FindContentParams) (FindContentRow, error) {
 	row := q.db.QueryRow(ctx, findContent,
 		arg.Upstream,
@@ -61,25 +71,42 @@ func (q *Queries) FindContent(ctx context.Context, arg FindContentParams) (FindC
 		arg.Digest,
 	)
 	var i FindContentRow
-	err := row.Scan(&i.Name, &i.Size, &i.MediaType)
+	err := row.Scan(
+		&i.Name,
+		&i.Size,
+		&i.HeaderSha256,
+		&i.ObjectMac,
+		&i.MediaType,
+		&i.Mac,
+		&i.KeyID,
+		&i.Wrapped,
+		&i.KeyMac,
+	)
 	return i, err
 }
 
 const finishObject = `-- name: FinishObject :exec
-UPDATE objects SET state = 'ready', size = $1::bigint
-WHERE objects.name = $2 AND objects.state = 'writing'
+UPDATE objects SET state = 'ready', size = $1::bigint, header_sha256 = $2::bytea, mac = $3::bytea
+WHERE objects.name = $4 AND objects.state = 'writing'
     AND NOT EXISTS (SELECT 1 FROM objects AS other WHERE other.digest = objects.digest AND other.state = 'ready')
 `
 
 type FinishObjectParams struct {
-	Size int64
-	Name string
+	Size         int64
+	HeaderSha256 []byte
+	Mac          []byte
+	Name         string
 }
 
 // Does nothing when the digest already has a ready object. Call it after
 // LockDigest.
 func (q *Queries) FinishObject(ctx context.Context, arg FinishObjectParams) error {
-	_, err := q.db.Exec(ctx, finishObject, arg.Size, arg.Name)
+	_, err := q.db.Exec(ctx, finishObject,
+		arg.Size,
+		arg.HeaderSha256,
+		arg.Mac,
+		arg.Name,
+	)
 	return err
 }
 
@@ -95,15 +122,37 @@ func (q *Queries) LockDigest(ctx context.Context, digest string) error {
 }
 
 const readyObject = `-- name: ReadyObject :one
-SELECT name FROM objects WHERE digest = $1 AND state = 'ready' FOR KEY SHARE
+SELECT objects.name, objects.size::bigint AS size, objects.header_sha256, objects.mac, data_keys.id AS key_id, data_keys.wrapped, data_keys.mac AS key_mac
+FROM objects
+JOIN data_keys ON data_keys.id = objects.data_key
+WHERE objects.digest = $1 AND objects.state = 'ready'
+FOR KEY SHARE OF objects
 `
 
+type ReadyObjectRow struct {
+	Name         string
+	Size         int64
+	HeaderSha256 []byte
+	Mac          []byte
+	KeyID        int64
+	Wrapped      []byte
+	KeyMac       []byte
+}
+
 // Keeps the object's row from being deleted until the transaction ends.
-func (q *Queries) ReadyObject(ctx context.Context, digest string) (string, error) {
+func (q *Queries) ReadyObject(ctx context.Context, digest string) (ReadyObjectRow, error) {
 	row := q.db.QueryRow(ctx, readyObject, digest)
-	var name string
-	err := row.Scan(&name)
-	return name, err
+	var i ReadyObjectRow
+	err := row.Scan(
+		&i.Name,
+		&i.Size,
+		&i.HeaderSha256,
+		&i.Mac,
+		&i.KeyID,
+		&i.Wrapped,
+		&i.KeyMac,
+	)
+	return i, err
 }
 
 const totalSize = `-- name: TotalSize :one
@@ -118,8 +167,8 @@ func (q *Queries) TotalSize(ctx context.Context) (int64, error) {
 }
 
 const upsertContent = `-- name: UpsertContent :exec
-INSERT INTO contents (upstream, repository, kind, digest, object, media_type) VALUES ($1, $2, $3, $4, $5, $6)
-ON CONFLICT (upstream, repository, kind, digest) DO UPDATE SET object = excluded.object, media_type = excluded.media_type
+INSERT INTO contents (upstream, repository, kind, digest, object, media_type, mac) VALUES ($1, $2, $3, $4, $5, $6, $7)
+ON CONFLICT (upstream, repository, kind, digest) DO UPDATE SET object = excluded.object, media_type = excluded.media_type, mac = excluded.mac
 `
 
 type UpsertContentParams struct {
@@ -129,6 +178,7 @@ type UpsertContentParams struct {
 	Digest     string
 	Object     string
 	MediaType  string
+	Mac        []byte
 }
 
 func (q *Queries) UpsertContent(ctx context.Context, arg UpsertContentParams) error {
@@ -139,6 +189,7 @@ func (q *Queries) UpsertContent(ctx context.Context, arg UpsertContentParams) er
 		arg.Digest,
 		arg.Object,
 		arg.MediaType,
+		arg.Mac,
 	)
 	return err
 }

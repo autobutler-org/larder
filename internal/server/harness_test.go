@@ -399,3 +399,22 @@ func (c *collector) find(secret string) []string {
 	}
 	return found
 }
+
+// raw returns the bytes of an answer that may be cut short.
+func (l *larder) raw(t *testing.T, path, byteRange string) (status int, body []byte, err error) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, l.URL+path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if byteRange != "" {
+		req.Header.Set("Range", byteRange)
+	}
+	resp, err := l.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err = io.ReadAll(resp.Body)
+	return resp.StatusCode, body, err
+}

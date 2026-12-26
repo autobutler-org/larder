@@ -34,7 +34,7 @@ docker pull localhost:8080/docker.io/library/alpine:3.22.
 Run larder migrate first; an older database schema is refused. Any number of
 servers can share one database and one bucket.
 
-There is no login and no encryption yet, so listen must be a loopback address.
+There is no login yet, so listen must be a loopback address.
 Telemetry is exported as the standard OTEL_* environment variables say, and
 nowhere without them. JSON logs go to standard error.`,
 		setup: func(fs *flag.FlagSet) runner {

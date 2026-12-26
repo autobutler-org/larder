@@ -18,12 +18,25 @@ type Content struct {
 	Object     string
 	MediaType  string
 	CreatedAt  time.Time
+	Mac        []byte
+}
+
+type DataKey struct {
+	ID                int64
+	Wrapped           []byte
+	Mac               []byte
+	RecoveryRecipient string
+	CreatedAt         time.Time
 }
 
 type Object struct {
-	Name      string
-	State     string
-	Digest    string
-	Size      pgtype.Int8
-	CreatedAt time.Time
+	Name   string
+	State  string
+	Digest string
+	// Bytes before encryption.
+	Size         pgtype.Int8
+	CreatedAt    time.Time
+	DataKey      int64
+	HeaderSha256 []byte
+	Mac          []byte
 }

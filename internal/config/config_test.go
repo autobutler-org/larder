@@ -10,6 +10,7 @@ import (
 const minimal = `
 database: {url_file: /etc/larder/database-url}
 storage: {endpoint: https://nyc3.example.com, bucket: artifacts, credentials_file: /etc/larder/s3}
+encryption: {root_key_files: [/etc/larder/root.key]}
 oci:
   upstreams:
     docker.io: {url: https://registry-1.docker.io}
@@ -49,6 +50,9 @@ func TestParseRejects(t *testing.T) {
 		{"endpoint with credentials", "storage: {endpoint: 'https://u:hunter2@h'}\n", "storage.endpoint must not contain credentials"},
 		{"no bucket", "storage: {endpoint: https://h}\n", "storage.bucket is required"},
 		{"no storage credentials", "storage: {endpoint: https://h, bucket: b}\n", "storage.credentials_file is required"},
+		{"no root key", "storage: {}\n", "larder key generate --out"},
+		{"relative root key", "encryption: {root_key_files: [root.key]}\n", "encryption.root_key_files must be an absolute path"},
+		{"classic recovery key", "encryption: {recovery_recipient: age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kudl5snhqx2jv6v}\n", "age1pq1"},
 		{"upstream without url", "oci: {upstreams: {a.io: {}}}\n", "a.io"},
 		{"upstream url with a path", "oci: {upstreams: {a.io: {url: https://a.io/v2}}}\n", "path"},
 		{"upstream url with credentials", "oci: {upstreams: {a.io: {url: 'https://u:hunter2@a.io'}}}\n", "a.io"},
