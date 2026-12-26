@@ -8,19 +8,20 @@ build order, and [configuration.md](configuration.md) lists the settings that wo
 - Cache images and packages from public registries, and keep serving them when a registry is down.
 - Refuse any release younger than a set age, and steer clients to an older version where the protocol allows it.
 - Host the org's own OCI images and charts.
-- Encrypt every stored artifact before it reaches disk or object storage, with post-quantum key wrapping.
+- Encrypt every stored artifact before it reaches the bucket, with post-quantum key wrapping.
 - Report the four golden signals through OpenTelemetry from the first running version.
-- One binary, one config file, one SQLite file, one root key. The same binary on Kubernetes and Linux.
+- Keep no state in the server. Any number of identical replicas share one Postgres database and one bucket.
+- One binary, one config file, one root key. The same binary on Kubernetes and Linux.
 
 ## Non-goals for v1
 
-- More than one running replica, or automatic failover
+- A second database or a second kind of object storage, such as a local directory
 - Hosting private npm, Go or pub packages
 - PyPI, Cargo, Terraform, Maven, Nix, apt and other protocols
 - A web UI, or an API for editing policy
 - Vulnerability scanning, license policy, signature verification policy
 - Virtual repositories that merge several upstreams under one name
-- Replication, storage quotas per team, and serving outside customers
+- Replication between regions, storage quotas per team, and serving outside customers
 - An automatic bypass for releases that fix a CVE
 
 ## Architecture
@@ -32,17 +33,17 @@ flowchart LR
     kube[Kubernetes nodes]
     dev[Developers]
   end
-  subgraph larder [larder serve, one process]
+  subgraph larder [larder serve, any number of replicas]
     auth[Login and access rules]
     proto[Protocol handlers: OCI, npm, Go, pub]
     gate[Age gate]
     fetch[Fetcher: one fetch per item, verify digest]
     crypt[age encryption]
-    jobs[Background: tag watch, Go index, cleanup, backup]
+    jobs[Background: tag watch, Go index, cleanup]
   end
   up[Public registries]
-  db[(SQLite: names, digests, first seen, tokens)]
-  blobs[(Encrypted objects: local disk or Spaces)]
+  db[(Postgres: names, digests, first seen, tokens)]
+  blobs[(Encrypted objects: one S3-compatible bucket)]
   root[Root key file]
   otel[OpenTelemetry collector, optional]
   clients --> auth --> proto --> gate
@@ -59,6 +60,16 @@ flowchart LR
 It is one Go program that follows the factory repo's conventions, with factory used as a code reference only: a `cmd/larder` command table on the standard `flag` package, business logic in `internal/`, handlers that only translate, sqlc queries, embedded migrations, a Makefile, and `larder doctor`.
 
 Each protocol is a plain package with its own handlers. They share four functions: authorize a request, decide an age, fetch once, and open or store a blob. There is no plugin system.
+
+### Stateless servers
+
+Every replica runs the same binary with the same configuration, and any of them can answer any request. A load balancer needs no sticky sessions.
+
+- **Postgres** holds all metadata. **The bucket** holds all artifacts. Nothing else survives a restart, and nothing else has to.
+- **Local disk is not used.** Artifacts are streamed. A replica needs no volume and can be killed at any moment.
+- **Work that must happen once** is decided in Postgres. Background jobs take a lease there, so one replica runs each job and another takes over when it stops.
+- **In-memory state is only a shortcut**, such as an upstream login. Losing it costs a request and never correctness.
+- **When Postgres or the bucket is down**, every replica is affected, so requests get 503 with `Retry-After`, count as `server_error`, and work again as soon as it returns. `/readyz` stays true: taking all replicas out of the load balancer would turn a clear answer into a refused connection. `/v1/larder/health` reports both dependencies.
 
 ### Names and addresses
 
@@ -78,12 +89,13 @@ listen: ":8443"
 public_url: https://larder.example.com
 tls: {cert_file: /etc/larder/tls.crt, key_file: /etc/larder/tls.key}
 
-data_dir: /var/lib/larder            # SQLite and encrypted temporary files
+database:
+  url_file: /etc/larder/database-url # one line, postgres://…
 storage:
-  kind: s3                           # or: filesystem, with a path
-  endpoint: https://nyc3.digitaloceanspaces.com
+  endpoint: https://nyc3.digitaloceanspaces.com   # any S3-compatible service
+  region: us-east-1                  # the default; some services check it
   bucket: example-larder
-  credentials_file: /etc/larder/s3
+  credentials_file: /etc/larder/s3   # one line, access_key:secret_key
   max_cache_bytes: 500GiB            # hosted images do not count and are never evicted
 
 encryption:
@@ -132,7 +144,7 @@ auth:
       read: ["*"]
 ```
 
-Parsing is strict, and unknown keys are errors. `larder config check` validates the file. SIGHUP reloads exceptions only; other changes need a restart. OpenTelemetry has no section here because it uses the standard `OTEL_*` variables.
+Parsing is strict, and unknown keys are errors. `larder config check` validates the file. Secrets are never in this file. It names files that the platform provides, such as a mounted Kubernetes Secret or a systemd credential. SIGHUP reloads exceptions only; other changes need a restart. OpenTelemetry has no section here because it uses the standard `OTEL_*` variables.
 
 ## Request flows
 
@@ -143,10 +155,10 @@ Parsing is strict, and unknown keys are errors. `larder config check` validates 
 3. For a listing or tag, use the cached copy if it is fresh (5 minutes by default). Otherwise revalidate with the upstream. Docker Hub tags are checked with HEAD, which does not count as a pull.
 4. Ask the age gate.
 5. For a file, serve the stored object if present.
-6. On a miss, start one fetch per item. Other callers wait for the same fetch. It continues if the first caller disconnects, up to a time limit.
-7. Encrypt the stream into a temporary file while hashing the plaintext. Compare the digest or checksum with the metadata. Store the object, record it, then serve it. A mismatch is discarded and reported.
+6. On a miss, start one fetch per item. Other callers of the same replica wait for it. It continues if the first caller disconnects, up to a time limit. Two replicas may fetch the same item at once. Both succeed and one object is kept. [Issue 6](https://github.com/autobutler-org/larder/issues/6) covers sharing a fetch between replicas.
+7. Encrypt the stream into the bucket while hashing the plaintext, in the order [Objects](#objects) describes. Compare the digest or checksum with the metadata. On a match, mark the object ready, then serve it. A mismatch is discarded and reported.
 
-Serving only after verification means no client gets unverified bytes, and plaintext never touches the disk. The cost is a delay on the first pull of a large layer. A 2 GiB test decides whether v1 needs streaming.
+Serving only after verification means no client gets unverified bytes, and nothing touches the disk. The cost is a delay on the first pull of a large layer. A 2 GiB test decides whether v1 needs streaming.
 
 **When an upstream fails:** stale listings are served for up to 7 days, with a `Warning` header and a log line, and stored files keep working. Upstream 429 responses are honored with `Retry-After`. A confirmed 404 is remembered for one minute.
 
@@ -205,7 +217,7 @@ The file lives in a git repository, so review and history come for free. An allo
 
 ```text
 root key        an age post-quantum identity, in a file outside the data
-  -> data key   an age post-quantum identity, stored in SQLite,
+  -> data key   an age post-quantum identity, stored in Postgres,
                 encrypted to the root key and to the optional recovery key
      -> object  an age file, encrypted to the current data key
 ```
@@ -233,15 +245,15 @@ An object is a standard age v1 file with one `mlkem768x25519` recipient. The pay
 | Key wrapping | ML-KEM-768 with X25519, through HPKE | Post-quantum, and still safe if either half fails |
 | Connections | TLS 1.3 with Go's defaults | Post-quantum when the client supports it. Larder terminates TLS itself, so a load balancer does not decide |
 | Certificates and artifact signatures | Classical | Not post-quantum. This allows no later decryption of recorded data |
-| Database | Not encrypted by Larder | Use an encrypted volume |
+| Database | Not encrypted by Larder | Use a database service or volume that encrypts at rest, and TLS to reach it |
 
 ## Threat model
 
 | Threat | Protected? |
 | --- | --- |
-| Bucket, disk or backup copied, now or stored for later quantum decryption | Yes for artifact contents |
+| Bucket copied, now or stored for later quantum decryption | Yes for artifact contents |
 | Someone alters, truncates or swaps stored objects | Detected. They can still delete them |
-| Database file copied | Data keys stay wrapped. Package names, digests and access rules are exposed |
+| Database or its backup copied | Data keys stay wrapped. Package names, digests and access rules are exposed |
 | Bucket listing read | Sizes, counts and times are exposed. Sizes can identify some public images |
 | Recorded network traffic | Yes when the client negotiated the hybrid exchange |
 | **Larder server or root key compromised** | **No.** The server can read everything and serve altered artifacts. Client lockfiles and image digests are the remaining defense |
@@ -289,19 +301,20 @@ OpenTelemetry is part of the walking skeleton. Factory's `internal/telemetry` is
 | Latency | `http.server.request.duration` | histogram, s | method, status, route |
 | | `larder.request.time_to_first_byte` | histogram, s | `protocol`, `cache`, `outcome` |
 | | `http.client.request.duration` | histogram, s | `upstream`, method, status, `error.type` |
-| | `larder.storage.operation.duration` | histogram, s | `operation`, `backend`, `result` |
+| | `larder.storage.operation.duration` | histogram, s | `operation`, `backend` (`postgres`, `bucket`), `result` |
 | Traffic | `larder.requests` | counter | `protocol`, `operation`, `cache`, `outcome` |
 | | `larder.transfer` | counter, bytes | `protocol`, `direction` (`to_client`, `from_client`, `from_upstream`) |
 | Errors | `larder.requests` by `outcome` | counter | as above |
 | | `larder.age_gate.decisions` | counter | `protocol`, `decision`, `mode` |
 | | `larder.integrity.failures` | counter | `source` (`upstream`, `storage`) |
-| Saturation | `larder.storage.usage`, `larder.storage.limit` | gauge, bytes | `kind` (`cache`, `hosted`, `data_dir`) |
+| Saturation | `larder.storage.usage` | gauge, bytes | `kind` (`cache`, `hosted`) |
+| | `larder.bucket.requests.active`, `larder.bucket.requests.limit` | up-down counter | |
 | | `larder.fetches.active`, `larder.fetches.limit`, `larder.fetches.waiting` | gauge | `upstream` |
 | | `larder.uploads.active` | gauge | |
 | | `http.server.active_requests` | up-down counter | method |
-| | `db.client.connection.count`, `.max`, `.wait_time` | gauge, histogram | state |
+| | `db.client.connection.count`, `.max` | up-down counter | state |
 | | Go runtime memory and goroutines | standard | |
-| Background work | `larder.job.last_success.age` | gauge, s | `job` (`tag_watch`, `go_index`, `cleanup`, `backup`) |
+| Background work | `larder.job.last_success.age` | gauge, s | `job` (`tag_watch`, `go_index`, `cleanup`) |
 
 Time to first byte is separate because the total time of a large layer mostly measures the client's connection. Splitting it by `cache` keeps slow upstreams from hiding a slow Larder.
 
@@ -331,25 +344,33 @@ Proposed targets over 28 days:
 1. **Availability, 99.9%.** Good requests are those whose outcome is not `server_error`, out of all requests except `client_error`. This allows about 40 minutes of total failure.
 2. **Latency, 99% of cache hits start within 250 ms.** Measured by time to first byte with `cache="hit"`. The number is a guess until the first month of data.
 
-A server that is down records nothing, so metrics from inside Larder overstate availability. An outside check pulls one small cached image every minute, and its failures count against the first objective. Deploys use the same budget, since one replica means a short gap.
+A server that is down records nothing, so metrics from inside Larder overstate availability. An outside check pulls one small cached image every minute, and its failures count against the first objective. A rolling deploy has no gap. An outage of Postgres or the bucket does use the budget.
 
-Alerts: fast and slow budget burn, `upstream_error` rate by upstream, any integrity failure, storage above 85%, and a background job more than three intervals late.
+Alerts: fast and slow budget burn, `upstream_error` rate by upstream, any integrity failure, the cache above 85% of its limit, and a background job more than three intervals late.
 
 ## Storage and cleanup
 
-### Metadata: SQLite
+### Metadata: Postgres
 
-SQLite for v1, through `modernc.org/sqlite`, which quark already uses and which needs no C compiler.
+Postgres 17 or later, through `pgx` and sqlc. It is the only database Larder supports, and there is no interface for a second one.
 
-- Larder must start before most other services, including a Postgres whose image it may cache.
-- The Linux box needs nothing else installed.
-- The load is small rows and one process. A single writer also makes cleanup simpler to get right.
-
-The cost is one replica and a short gap during deploys. Move to Postgres when a second replica is needed. The database must be on a local or block volume, never a network filesystem.
+- `larder migrate` applies the migrations built into the binary, in one transaction under an advisory lock. Several can run at once.
+- `larder serve` changes no schema. It refuses to start on a schema older than it needs and names the command. It accepts a newer one, so old replicas keep working during a rollout. Migrations must therefore stay compatible with the previous release.
+- A Postgres whose image comes from Larder cannot start before Larder does. Run a managed Postgres, or pull its image from its own registry.
 
 ### Objects
 
-Two backends, filesystem and S3, behind one small interface: put, open at an offset, delete, list. Spaces needs no conditional writes, because random names never collide.
+One S3-compatible bucket: DigitalOcean Spaces now, any other later. Larder uses only basic calls (put, multipart upload, get with a range, head, delete) and no conditional writes, because random names never collide.
+
+An object is written in this order:
+
+1. Insert a row in state `writing` with a new random object name.
+2. Stream the object to that name while hashing it.
+3. If the digest matches, mark the row `ready` in one transaction. If another replica finished the same digest first, use its object and delete this one.
+
+Only `ready` objects are served or count as cached. A replica that dies on the way leaves a `writing` row and maybe an object with the name in that row. Nothing serves it, the next request for the content starts a new write, and cleanup can find it without listing the bucket. No `ready` row ever names an object that was not completely stored.
+
+Set a lifecycle rule on the bucket that aborts unfinished multipart uploads after a day.
 
 ### Cleanup without breaking pushes
 
@@ -357,23 +378,26 @@ Two backends, filesystem and S3, behind one small interface: put, open at an off
 2. Committing a manifest checks, in the same transaction, that every blob it names still exists. If not, it returns `MANIFEST_BLOB_UNKNOWN`, and the client uploads again.
 3. Cleanup removes a record only if nothing refers to it and its lease has ended, in one transaction.
 4. The object itself is deleted an hour later, so downloads in progress finish. A second push of the same content gets a new random name and cannot collide with the delete.
-5. Objects in storage with no record are deleted after 48 hours, and only if the database is healthy and was not just restored.
+5. A `writing` row older than any fetch may take is removed together with its object.
+6. Objects in the bucket with no row are deleted after 48 hours, and only if the database was not just restored.
 
-Cached items are evicted least recently used first when the cache passes its limit. Hosted images are never evicted. If the data volume is nearly full, Larder refuses new fetches and uploads and keeps serving what it has.
+Cached items are evicted least recently used first when the cache passes its limit. Hosted images are never evicted. One replica at a time runs cleanup, under a lease in Postgres.
 
-Upload sessions live in memory with a temporary encrypted file. A restart ends them, and clients retry.
+A push arrives in several requests, and each may reach a different replica. The upload session is a row in Postgres, and its chunks are parts in the bucket. How a digest and an encrypted stream continue on another replica is open; [issue 11](https://github.com/autobutler-org/larder/issues/11) has to settle it.
 
 ### Backup
 
-Every 15 minutes, if anything changed, Larder snapshots SQLite with `VACUUM INTO`, encrypts it to the root and recovery keys, and writes it to storage. Restoring needs the bucket and one of those keys. Hosted images pushed after the last snapshot would need another push. Cached content refills itself, but first-seen times newer than the snapshot start again, which errs toward refusing.
+The platform backs up Postgres, with point-in-time recovery where it is offered. Larder has no backup job of its own. The data keys in a backup stay wrapped, so restoring needs the bucket, a Postgres backup, and the root or recovery key.
+
+After restoring an older backup, objects written since then have no row. Hosted images pushed in that time need another push. Cached content refills itself, but first-seen times newer than the backup start again, which errs toward refusing.
 
 ## Deployment
 
-**Kubernetes.** A Helm chart with one replica, the `Recreate` strategy, a block volume for `data_dir`, and Secrets for keys. A TCP load balancer passes TLS through to Larder. The container is distroless, non-root, with a read-only root filesystem. Certificates are reloaded when the file changes. The chart and image are published to GHCR, not only to Larder.
+**Kubernetes.** A Helm chart with two or more replicas, rolling updates, no volume, and Secrets for the keys, the database URL and the bucket credentials. A job runs `larder migrate` before each upgrade. A TCP load balancer passes TLS through to Larder. The container is distroless, non-root, with a read-only root filesystem. Certificates are reloaded when the file changes. The chart and image are published to GHCR, not only to Larder.
 
-**Linux.** One static binary, a config file and a hardened systemd unit. The root key arrives through `LoadCredential`. Storage can be a local directory or any S3-compatible service.
+**Linux.** One static binary, a config file and a hardened systemd unit. The root key and other secrets arrive through `LoadCredential`. It needs a Postgres and an S3-compatible service, like any other replica.
 
-Both use `larder doctor`, which checks the config, keys, clock, storage read and write, upstream reachability, login issuers, OTLP settings and backup age, and prints a fix for each failure.
+Both use `larder doctor`, which checks the config, keys, clock, the database and its schema version, bucket read and write, upstream reachability, login issuers and OTLP settings, and prints a fix for each failure.
 
 **Order of rollout.** Run in `observe` mode for one full minimum-age period, so first-seen times exist for the images in use. Then switch to `enforce`. Then block direct registry access from Errand runners. Give Renovate the same minimum age plus one day.
 
@@ -382,7 +406,7 @@ Both use `larder doctor`, which checks the config, keys, clock, storage read and
 1. **Skeleton.** Scaffolding, then one public image pulled through Larder with all four golden signals visible.
 2. **Safe to run.** Encryption, login, and correct behavior when upstreams fail.
 3. **Age gate.** OCI, npm and Go, in observe mode for Errand.
-4. **Registry.** Hosted OCI pushes, Spaces storage, cleanup, backup and key rotation.
+4. **Registry.** Hosted OCI pushes, cleanup, restore and key rotation.
 5. **Everywhere.** Chart and systemd unit, pub, enforce mode, objectives and alerts.
 
 ## Rejected options
@@ -399,7 +423,8 @@ Both use `larder doctor`, which checks the config, keys, clock, storage read and
 | Storage-provider encryption (SSE-C or the default) | The provider handles the key or the plaintext |
 | Objects named by digest | A bucket listing would reveal what we use |
 | Signed redirects to storage | Would deliver ciphertext to clients |
-| Postgres | Another service to start first, for a scale we do not have |
+| SQLite and a local disk | Ties the data to one server, so a deploy or a lost node means an outage |
+| A filesystem backend beside S3 | A second code path to keep correct, and replicas could not share it |
 | An API for exceptions | Git already records who approved what |
 | Trusting an image's `created` date | The builder sets it |
 
@@ -411,5 +436,5 @@ Both use `larder doctor`, which checks the config, keys, clock, storage read and
 4. **New images wait up to 7 days** unless Docker Hub vouches for the push time or someone adds an exception. The
    alternative is to allow the first use of a repository and gate only later changes, which is weaker.
 5. **Key custody.** Where do the root key and the offline recovery key live, and who holds the recovery key?
-6. **Objectives.** 99.9% with one replica leaves about 40 minutes in 28 days for deploys and failures together.
+6. **Objectives.** 99.9% leaves about 40 minutes in 28 days. Larder cannot be more available than its Postgres and bucket.
 7. **Direct registry access.** The age gate is advisory until CI runners cannot reach public registries themselves.

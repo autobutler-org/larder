@@ -9,7 +9,6 @@ larder config check --config larder.yaml
 
 ```yaml
 listen: 127.0.0.1:8080
-data_dir: /var/lib/larder
 oci:
   upstreams:
     docker.io: {url: https://registry-1.docker.io}
@@ -19,7 +18,6 @@ oci:
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `listen` | `127.0.0.1:8080` | Address to serve on |
-| `data_dir` | none, required | Absolute path of the directory for the database and stored objects |
 | `oci.upstreams` | none, at least one | Registries to cache, by the first path segment clients use |
 | `oci.upstreams.<name>.url` | none, required | The registry's `https` or `http` address, with no path and no credentials |
 

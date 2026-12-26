@@ -11,7 +11,6 @@ import (
 	"io"
 	"net"
 	"net/url"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -24,9 +23,7 @@ import (
 type Config struct {
 	// Listen is the address to serve on.
 	Listen string `yaml:"listen"`
-	// DataDir holds the database and the stored objects.
-	DataDir string `yaml:"data_dir"`
-	OCI     OCI    `yaml:"oci"`
+	OCI    OCI    `yaml:"oci"`
 }
 
 // OCI configures the container registry side.
@@ -75,12 +72,6 @@ func (c Config) validate() error {
 	var errs []error
 	if _, _, err := net.SplitHostPort(c.Listen); err != nil {
 		errs = append(errs, fmt.Errorf("listen %q is not an address such as 127.0.0.1:8080", c.Listen))
-	}
-	switch {
-	case c.DataDir == "":
-		errs = append(errs, errors.New("data_dir is required, for example data_dir: /var/lib/larder"))
-	case !filepath.IsAbs(c.DataDir):
-		errs = append(errs, fmt.Errorf("data_dir %q must be an absolute path", c.DataDir))
 	}
 	if len(c.OCI.Upstreams) == 0 {
 		errs = append(errs, errors.New("oci.upstreams needs at least one registry, for example docker.io: {url: https://registry-1.docker.io}"))

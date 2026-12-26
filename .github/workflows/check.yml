@@ -24,6 +24,9 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
+    env:
+      # The macOS runners have no Docker. test-services runs these tests.
+      LARDER_TEST_SERVICES: skip
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -32,15 +35,29 @@ jobs:
       - run: make setup
       - run: make check
 
-  test-race:
+  # Every test, against the Postgres and the S3-compatible server that
+  # compose.yaml pins.
+  test-services:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - postgres: 17
+            image: postgres:17@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57
+          - postgres: 18
+            image: "" # the one in compose.yaml
+    name: test-services (postgres ${{ matrix.postgres }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      POSTGRES_IMAGE: ${{ matrix.image }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-      - run: make test/race
+      - run: make services/up
+      - run: make test/services
 
   build:
     runs-on: ubuntu-latest

@@ -12,13 +12,15 @@ what it stores. The plan is in [the epic](https://github.com/autobutler-org/lard
 ```text
 cmd/larder/       the binary: the command table (commands.go) that dispatch and all help come from, and exit codes
 internal/config/  the configuration file: strict parsing and validation
+internal/testenv/ a Postgres schema and an S3 bucket of its own for each test that asks
+compose.yaml      the Postgres and the S3-compatible server the tests use
 docs/             design.md (the v1 plan), configuration.md (the settings that work today)
 ```
 
 ## Make targets
 
 Use the Makefile, not ad-hoc commands. `make help` lists the targets. Before pushing, run `make format`, `make tidy`,
-`make check` and `make test/race`.
+`make check` and `make services/up test/services services/down`.
 
 - The Go version is pinned once, on the `go` line of `go.mod`. The Makefile reads it into `GOTOOLCHAIN`.
 - Dev tools are `tool` directives in `go.mod` and run as `go tool <name>`. Do not install them globally.
@@ -37,8 +39,12 @@ Use the Makefile, not ad-hoc commands. `make help` lists the targets. Before pus
 
 ## Tests
 
-Write the test first and watch it fail. Tests sit beside the code, use the standard `testing` package, and need no
-network. Use table-driven tests where a function has several input cases.
+Write the test first and watch it fail. Tests sit beside the code, use the standard `testing` package, and need nothing
+beyond this machine. Use table-driven tests where a function has several input cases.
+
+Database and storage code is tested against a real Postgres and a real S3-compatible server, never a fake.
+`internal/testenv` reads `LARDER_TEST_DATABASE_URL` and `LARDER_TEST_S3_URL`, which `make test/services` sets. Without
+them those tests are skipped, and in CI they fail.
 
 ## Pull requests and commits
 

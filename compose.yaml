@@ -1,0 +1,37 @@
+# Local tests and CI only: the Postgres and the S3-compatible server that
+# `make services/up` starts and `make test/services` uses. The credentials are
+# throwaway, the ports are bound to loopback, and nothing is kept.
+name: larder-test
+
+services:
+  postgres:
+    image: ${POSTGRES_IMAGE:-postgres:18@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579}
+    environment:
+      POSTGRES_USER: larder
+      POSTGRES_PASSWORD: larder
+      POSTGRES_DB: larder
+      PGDATA: /tmp/pgdata
+    command: postgres -c max_connections=500 -c fsync=off
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-15432}:5432"
+    healthcheck:
+      # Over TCP: the image's setup phase answers on the socket only.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "larder"]
+      interval: 1s
+      timeout: 2s
+      retries: 60
+
+  s3:
+    image: versity/versitygw:v1.12.0@sha256:6c597c8e9f7aa4ea25ebc1c414349949d1b385a08eac84705e1ec2a876bb8158
+    environment:
+      ROOT_ACCESS_KEY: larder
+      ROOT_SECRET_KEY: larder-secret
+      VGW_HEALTH: /health
+    command: --quiet posix /tmp
+    ports:
+      - "127.0.0.1:${S3_PORT:-17070}:7070"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:7070/health"]
+      interval: 1s
+      timeout: 2s
+      retries: 60

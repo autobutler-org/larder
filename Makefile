@@ -27,6 +27,12 @@ COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
 DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 LDFLAGS := -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.date=$(DATE)
 
+# The services in compose.yaml.
+export POSTGRES_PORT ?= 15432
+export S3_PORT ?= 17070
+TEST_DATABASE_URL := postgres://larder:larder@127.0.0.1:$(POSTGRES_PORT)/larder?sslmode=disable
+TEST_S3_URL := http://larder:larder-secret@127.0.0.1:$(S3_PORT)
+
 ##@ General
 
 .PHONY: help
@@ -59,12 +65,27 @@ clean: ## Remove build output
 ##@ Test
 
 .PHONY: test
-test: ## Run the tests
+test: ## Run the tests; those that need Postgres and S3 are skipped unless their variables are set
 	$(GO) test ./...
+	[ -n "$$LARDER_TEST_DATABASE_URL" ] && [ -n "$$LARDER_TEST_S3_URL" ] || \
+		echo "Skipped the tests that need Postgres and S3. To run them: make services/up test/services"
 
 .PHONY: test/race
 test/race: ## Run the tests under the race detector
 	$(GO) test -race ./...
+
+.PHONY: test/services
+test/services: ## Run every test under the race detector, with Postgres and S3 (first: make services/up)
+	LARDER_TEST_DATABASE_URL='$(TEST_DATABASE_URL)' LARDER_TEST_S3_URL='$(TEST_S3_URL)' $(GO) test -race -count=1 ./...
+
+.PHONY: services/up
+services/up: ## Start the test Postgres and S3 server from compose.yaml in the background
+	docker info >/dev/null 2>&1 || { echo "Docker is not running. Start Docker Desktop or the docker daemon, then try again."; exit 1; }
+	docker compose up --detach --wait
+
+.PHONY: services/down
+services/down: ## Remove the test Postgres and S3 server with their data
+	docker compose down --volumes
 
 ##@ Check
 

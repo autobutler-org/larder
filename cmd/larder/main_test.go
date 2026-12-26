@@ -25,8 +25,8 @@ func writeConfig(t *testing.T, text string) string {
 }
 
 func TestDispatch(t *testing.T) {
-	good := writeConfig(t, "data_dir: /var/lib/larder\noci:\n  upstreams:\n    docker.io: {url: https://registry-1.docker.io}\n")
-	unknown := writeConfig(t, "data_dir: /var/lib/larder\nlisten_on: x\n")
+	good := writeConfig(t, "oci:\n  upstreams:\n    docker.io: {url: https://registry-1.docker.io}\n")
+	unknown := writeConfig(t, "listen_on: x\n")
 	tests := []struct {
 		name           string
 		args           []string
