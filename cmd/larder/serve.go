@@ -10,7 +10,10 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
+	"os/signal"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/autobutler-org/larder/internal/config"
@@ -39,6 +42,9 @@ servers can share one database and one bucket.
 
 Every request needs a token, except /healthz and /readyz. Create one with larder
 token create. A listen address that is not loopback needs a certificate in tls.
+Images younger than age_gate.min_age are refused. SIGHUP reloads the exceptions
+file; every other change needs a restart.
+
 Telemetry is exported as the standard OTEL_* environment variables say, and
 nowhere without them. JSON logs go to standard error.`,
 		setup: func(fs *flag.FlagSet) runner {
@@ -60,6 +66,10 @@ nowhere without them. JSON logs go to standard error.`,
 
 // serve runs the server until ctx ends, then lets running requests finish.
 func serve(ctx context.Context, cfg config.Config, stderr io.Writer) error {
+	// From the start, since the signal ends a process that does not ask for it.
+	reload := make(chan os.Signal, 1)
+	signal.Notify(reload, syscall.SIGHUP)
+	defer signal.Stop(reload)
 	// The listener comes first, so a taken address is reported at once.
 	listener, err := new(net.ListenConfig).Listen(ctx, "tcp", cfg.Listen)
 	if err != nil {
@@ -102,10 +112,15 @@ func serve(ctx context.Context, cfg config.Config, stderr io.Writer) error {
 		go func() { failed <- web.ServeTLS(listener, "", "") }()
 	}
 	tel.Logger().Info("listening", "addr", listener.Addr().String(), "version", version)
-	select {
-	case err := <-failed:
-		return fmt.Errorf("serve: %w", err)
-	case <-ctx.Done():
+	for running := true; running; {
+		select {
+		case err := <-failed:
+			return fmt.Errorf("serve: %w", err)
+		case <-reload:
+			srv.Reload(ctx)
+		case <-ctx.Done():
+			running = false
+		}
 	}
 	tel.Logger().Info("shutting down")
 	drain, cancel := context.WithTimeout(context.WithoutCancel(ctx), drainTimeout)

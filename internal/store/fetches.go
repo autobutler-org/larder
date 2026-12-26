@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/autobutler-org/larder/internal/db"
-	"github.com/autobutler-org/larder/internal/keys"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -49,7 +48,8 @@ type Item struct {
 // IsTag reports whether the item is named by a tag, which can move.
 func (i Item) IsTag() bool { return !strings.Contains(i.Reference, ":") }
 
-func (i Item) key(digest string) Key {
+// Key names what the item is once its digest is known.
+func (i Item) Key(digest string) Key {
 	return Key{Upstream: i.Upstream, Repository: i.Repository, Kind: i.Kind, Digest: digest}
 }
 
@@ -107,7 +107,8 @@ func (l *Lease) Release(ctx context.Context) error {
 }
 
 // Fail gives the item up and lets all servers remember why for a while. A tag
-// the upstream no longer has is forgotten.
+// the upstream no longer has must be asked for again after that, also if the
+// upstream is down then.
 func (l *Lease) Fail(ctx context.Context, failure Failure, remember time.Duration) error {
 	return l.query(ctx, "fail", func(ctx context.Context, _ *db.Queries) error {
 		return pgx.BeginFunc(ctx, l.store.pool, func(tx pgx.Tx) error {
@@ -116,7 +117,7 @@ func (l *Lease) Fail(ctx context.Context, failure Failure, remember time.Duratio
 				return err
 			}
 			if failure == FailureNotFound && l.Item.IsTag() {
-				if err := q.DeleteTag(ctx, db.DeleteTagParams{Upstream: l.Item.Upstream, Repository: l.Item.Repository, Tag: l.Item.Reference}); err != nil {
+				if err := q.DeleteTagCheck(ctx, db.DeleteTagCheckParams{Upstream: l.Item.Upstream, Repository: l.Item.Repository, Tag: l.Item.Reference}); err != nil {
 					return err
 				}
 			}
@@ -126,96 +127,52 @@ func (l *Lease) Fail(ctx context.Context, failure Failure, remember time.Duratio
 	})
 }
 
-// Confirm records that the leased tag points to digest and ends the lease. It
-// returns ErrNotFound, and keeps the lease, when that content is not stored.
+// Confirm ends the lease without storing anything. If the item is a tag, it
+// records that the tag points to digest now.
 func (l *Lease) Confirm(ctx context.Context, digest string) error {
-	content, err := l.store.Get(ctx, l.Item.key(digest))
-	if err != nil {
-		return err
-	}
-	_ = content.Close()
 	return l.query(ctx, "confirm", func(ctx context.Context, _ *db.Queries) error {
 		return pgx.BeginFunc(ctx, l.store.pool, func(tx pgx.Tx) error {
 			q := db.New(tx)
 			if err := held(q.EndFetch(ctx, l.fence)); err != nil {
 				return err
 			}
-			return l.tag(ctx, q, digest)
+			return l.point(ctx, q, digest)
 		})
 	})
 }
 
-// tag records what the leased item points to, if it is a tag.
-func (l *Lease) tag(ctx context.Context, q *db.Queries, digest string) error {
+// point records what the leased item points to, if it is a tag.
+func (l *Lease) point(ctx context.Context, q *db.Queries, digest string) error {
 	if !l.Item.IsTag() {
 		return nil
 	}
-	current, err := q.CurrentDataKey(ctx)
-	if err != nil {
+	if err := l.store.pointTag(ctx, q, l.Item.Key(digest), l.Item.Reference); err != nil {
 		return err
 	}
-	key, err := l.store.root.DataKey(keys.Wrapped{ID: current.ID, Sealed: current.Wrapped, MAC: current.Mac})
-	if err != nil {
-		return err
-	}
-	return q.UpsertTag(ctx, db.UpsertTagParams{
-		Upstream: l.Item.Upstream, Repository: l.Item.Repository, Tag: l.Item.Reference, Digest: digest,
-		DataKey: current.ID, Mac: key.Sign(tagFields(l.Item, digest)...),
-	})
+	return q.CheckTag(ctx, db.CheckTagParams{Upstream: l.Item.Upstream, Repository: l.Item.Repository, Tag: l.Item.Reference})
 }
 
-// tagFields is what the row of a tag says, for its signature.
-func tagFields(item Item, digest string) []string {
-	return []string{"tag", item.Upstream, item.Repository, item.Reference, digest}
-}
+// keyError is a failure to open a data key, which is not the database's.
+type keyError struct{ error }
 
-// query is the store's, except that a lost lease is an answer of the database
-// and not a failure of it.
+func (e keyError) Unwrap() error { return e.error }
+
+// query is the store's, except that a lost lease and a keyError are not
+// reported as failures of the database.
 func (l *Lease) query(ctx context.Context, operation string, do func(context.Context, *db.Queries) error) error {
-	lost := false
+	var apart error
 	err := l.store.query(ctx, operation, func(ctx context.Context, q *db.Queries) error {
 		err := do(ctx, q)
-		if lost = errors.Is(err, ErrLeaseLost); lost {
+		if _, ok := errors.AsType[keyError](err); ok || errors.Is(err, ErrLeaseLost) {
+			apart = err
 			return nil
 		}
 		return err
 	})
-	if lost {
-		return ErrLeaseLost
+	if apart != nil {
+		return apart
 	}
 	return err
-}
-
-// Find opens the stored copy of item, or returns ErrNotFound. For a tag, the
-// content's Age says how long ago the upstream was asked about it.
-func (s *Store) Find(ctx context.Context, item Item) (*Content, error) {
-	if !item.IsTag() {
-		return s.Get(ctx, item.key(item.Reference))
-	}
-	var row db.FindTagRow
-	err := s.query(ctx, "find_tag", func(ctx context.Context, q *db.Queries) (err error) {
-		row, err = q.FindTag(ctx, db.FindTagParams{Upstream: item.Upstream, Repository: item.Repository, Tag: item.Reference})
-		return err
-	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, ErrNotFound
-	}
-	if err != nil {
-		return nil, err
-	}
-	key, err := s.root.DataKey(keys.Wrapped{ID: row.KeyID, Sealed: row.Wrapped, MAC: row.KeyMac})
-	if err != nil {
-		return nil, err
-	}
-	if !key.Signed(row.Mac, tagFields(item, row.Digest)...) {
-		return nil, s.forged(ctx, "tag rows", item.key(row.Digest), "the row of the tag "+item.Reference+" in tags")
-	}
-	content, err := s.Get(ctx, item.key(row.Digest))
-	if err != nil {
-		return nil, err
-	}
-	content.Age = time.Duration(row.Age * float64(time.Second))
-	return content, nil
 }
 
 // Pause keeps every server from asking upstream for a time. A longer pause

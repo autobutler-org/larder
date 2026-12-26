@@ -25,17 +25,12 @@ CREATE TABLE pauses (
     until    timestamptz NOT NULL
 );
 
--- What a tag pointed to when the upstream was last asked.
-CREATE TABLE tags (
+-- When an upstream was last asked what a tag points to. The answer is the
+-- latest row of the tag in tags.
+CREATE TABLE tag_checks (
     upstream   text NOT NULL,
     repository text NOT NULL,
     tag        text NOT NULL,
-    digest     text NOT NULL,
     checked_at timestamptz NOT NULL,
-    data_key   bigint NOT NULL REFERENCES data_keys (id),
-    -- Of the names and the digest, under a key derived from data_key. Without
-    -- it, someone who can write to the database could point a tag at any other
-    -- image of its repository.
-    mac        bytea NOT NULL CHECK (length(mac) = 32),
     PRIMARY KEY (upstream, repository, tag)
 );

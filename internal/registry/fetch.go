@@ -160,15 +160,12 @@ func (r *Registry) hold(ctx context.Context, from *source, lease *store.Lease) e
 // fetch waits for its turn at the upstream and downloads the item.
 func (r *Registry) fetch(ctx context.Context, from *source, lease *store.Lease) error {
 	// Another server may have finished between the caller's look and the claim.
-	content, err := r.store.Find(ctx, lease.Item)
-	known := err == nil
-	if known {
-		_ = content.Close()
-		if r.fresh(content) {
-			return lease.Release(ctx)
-		}
-	} else if !errors.Is(err, store.ErrNotFound) {
+	present, known, err := r.present(ctx, lease.Item)
+	if err != nil {
 		return err
+	}
+	if present {
+		return lease.Release(ctx)
 	}
 
 	leave, err := r.enter(ctx, from)

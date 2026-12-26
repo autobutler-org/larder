@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/autobutler-org/larder/internal/auth"
+	"github.com/autobutler-org/larder/internal/config"
 	"github.com/autobutler-org/larder/internal/db"
 	"github.com/autobutler-org/larder/internal/keys"
 )
@@ -34,7 +35,10 @@ This needs the database and the root key, so run it where larder runs.`,
 			push := fs.String("push", "", "allow pushing these `names`")
 			expires := fs.String("expires", "90d", "end the token after this `time`, such as 90d or 12h")
 			return func(ctx context.Context, stdout, stderr io.Writer) int {
-				lifetime, err := parseLifetime(*expires)
+				lifetime, err := config.ParseDuration(*expires)
+				if err != nil {
+					err = fmt.Errorf("--expires: %w", err)
+				}
 				if err == nil && *name == "" {
 					err = errors.New("--name is required")
 				}
@@ -153,20 +157,4 @@ func withTokens(ctx context.Context, path string, stderr io.Writer, do func(*aut
 
 func split(names string) []string {
 	return strings.FieldsFunc(names, func(r rune) bool { return r == ',' || r == ' ' })
-}
-
-// parseLifetime reads a duration, which can also be in days.
-func parseLifetime(text string) (time.Duration, error) {
-	const maxDays = 3650
-	lifetime, err := time.ParseDuration(text)
-	if number, ok := strings.CutSuffix(text, "d"); ok {
-		var days int
-		if days, err = strconv.Atoi(number); err == nil && days <= maxDays {
-			lifetime = time.Duration(days) * 24 * time.Hour
-		}
-	}
-	if err != nil || lifetime < time.Second || lifetime > maxDays*24*time.Hour {
-		return 0, fmt.Errorf("--expires %q must be a time such as 90d or 12h, at most %dd", text, maxDays)
-	}
-	return lifetime, nil
 }

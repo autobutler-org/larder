@@ -1,6 +1,6 @@
 // Package oci serves the read side of the OCI distribution API. It parses
 // requests, calls internal/registry and shapes the answers; it decides
-// nothing about caching.
+// nothing about caching or age.
 package oci
 
 import (
@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/autobutler-org/larder/internal/agegate"
 	"github.com/autobutler-org/larder/internal/login"
 	"github.com/autobutler-org/larder/internal/registry"
 	"github.com/autobutler-org/larder/internal/store"
@@ -104,6 +105,11 @@ func serve(w http.ResponseWriter, r *http.Request, gate *login.Gate, name, refer
 	answer, err := find(r.Context(), upstreamName, repository, reference)
 	if errors.Is(err, registry.ErrUnknownUpstream) {
 		login.Fail(w, http.StatusNotFound, "NAME_UNKNOWN", "larder has no upstream of that name; the first path segment must be one from oci.upstreams")
+		return
+	}
+	if refused, ok := errors.AsType[*agegate.RefusedError](err); ok {
+		info.Outcome = telemetry.OutcomePolicyDenied
+		login.Fail(w, http.StatusForbidden, "DENIED", refused.Message())
 		return
 	}
 	info.Cache, info.Upstream = telemetry.CacheMiss, upstreamName

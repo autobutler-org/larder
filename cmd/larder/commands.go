@@ -9,7 +9,9 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
 
+	"github.com/autobutler-org/larder/internal/agegate"
 	"github.com/autobutler-org/larder/internal/config"
 	"github.com/autobutler-org/larder/internal/db"
 	"github.com/autobutler-org/larder/internal/keys"
@@ -36,6 +38,7 @@ type runner func(ctx context.Context, stdout, stderr io.Writer) int
 func commands() []command {
 	return []command{
 		configCheckCommand(),
+		doctorCommand(),
 		keyGenerateCommand(),
 		migrateCommand(),
 		serveCommand(),
@@ -64,11 +67,15 @@ func configCheckCommand() command {
 	return command{
 		name:    "config check",
 		summary: "Check the configuration file.",
-		about:   "Parse the configuration file and report every problem in it.\nAn unknown key is an error. Nothing is started or changed.",
+		about:   "Parse the configuration file, and the exceptions file it names, and report\nevery problem in them. An unknown key is an error. Nothing is started or changed.",
 		setup: func(fs *flag.FlagSet) runner {
 			path := configFlag(fs)
 			return func(_ context.Context, stdout, stderr io.Writer) int {
-				if _, err := loadConfig(*path); err != nil {
+				cfg, err := loadConfig(*path)
+				if err == nil {
+					_, err = agegate.LoadExceptions(cfg.AgeGate.ExceptionsFile, time.Now())
+				}
+				if err != nil {
 					fmt.Fprintf(stderr, "larder: %v\n", err)
 					return 1
 				}

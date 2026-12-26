@@ -85,9 +85,6 @@ type Content struct {
 	io.ReadSeekCloser
 	Digest, MediaType string
 	Size              int64
-	// Age is how long ago the upstream was last asked about the tag Find was
-	// given. It is 0 for a digest, which cannot change.
-	Age time.Duration
 }
 
 // Store is one database and one bucket.
@@ -287,7 +284,7 @@ func (s *Store) Get(ctx context.Context, key Key) (*Content, error) {
 	}
 	if !dataKey.Signed(row.ObjectMac, objectFields(row.Name, key.Digest, row.Size, row.HeaderSha256)...) ||
 		!dataKey.Signed(row.Mac, contentFields(key, row.Name, row.MediaType)...) {
-		return nil, s.forged(ctx, "rows", key, "the row of that digest in objects")
+		return nil, s.forged(ctx, key)
 	}
 
 	opening, cancel := context.WithTimeout(ctx, opTimeout)
@@ -335,7 +332,7 @@ func (s *Store) Get(ctx context.Context, key Key) (*Content, error) {
 // the lease ran out, and with a *SourceError if reading from r failed. Only
 // ErrLeaseLost and ErrDamaged end the lease.
 func (l *Lease) Save(ctx context.Context, digest, mediaType string, size int64, r io.Reader) error {
-	s, key := l.store, l.Item.key(digest)
+	s, key := l.store, l.Item.Key(digest)
 	name := "o/" + rand.Text()
 	var current db.CurrentDataKeyRow
 	if err := s.query(ctx, "begin", func(ctx context.Context, q *db.Queries) (err error) {
@@ -415,7 +412,7 @@ func (l *Lease) Save(ctx context.Context, digest, mediaType string, size int64, 
 			}); err != nil {
 				return err
 			}
-			return l.tag(ctx, q, digest)
+			return l.point(ctx, q, digest)
 		})
 	})
 	if errors.Is(err, ErrLeaseLost) {
@@ -435,7 +432,7 @@ func (l *Lease) Save(ctx context.Context, digest, mediaType string, size int64, 
 		s.discard(ctx, name)
 	}
 	if forged {
-		return s.forged(ctx, "rows", key, "the row of that digest in objects")
+		return s.forged(ctx, key)
 	}
 	return nil
 }
@@ -450,12 +447,11 @@ func contentFields(key Key, object, mediaType string) []string {
 	return []string{"content", key.Upstream, key.Repository, key.Kind, key.Digest, object, mediaType}
 }
 
-// forged counts and reports rows that larder did not write, and says which to
-// remove.
-func (s *Store) forged(ctx context.Context, rows string, key Key, remove string) error {
+// forged counts and reports rows that larder did not write.
+func (s *Store) forged(ctx context.Context, key Key) error {
 	s.tel.IntegrityFailure(ctx, telemetry.SourceStorage)
-	return fmt.Errorf("%w: the database %s of %s in %s/%s were changed by something else than larder; find out how, then delete %s",
-		ErrDamaged, rows, key.Digest, key.Upstream, key.Repository, remove)
+	return fmt.Errorf("%w: the database rows of %s in %s/%s were changed by something else than larder; find out how, then delete the row of that digest in objects",
+		ErrDamaged, key.Digest, key.Upstream, key.Repository)
 }
 
 // sealCurrent encrypts src to a data key as it is stored.

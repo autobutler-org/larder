@@ -9,7 +9,8 @@ A small, self-hosted artifact registry, meant to replace JFrog Artifactory.
 
 Larder is at the start of development. Today it pulls container images through and caches them in an
 S3-compatible bucket, encrypted, with the metadata in Postgres. Any number of servers can share both. Every request
-needs a token, and CI jobs and pods can trade their own for one. It has no age gate yet. Do not deploy it. The
+needs a token, and CI jobs and pods can trade their own for one. Images younger than a minimum age are refused. Do not deploy it
+yet. The
 [issues](https://github.com/autobutler-org/larder/issues) hold the build order, and [docs/design.md](docs/design.md) has
 the plan.
 
@@ -20,6 +21,7 @@ make setup build
 ./build/larder token create --config larder.yaml --name me --read '*'
 ./build/larder serve --config larder.yaml
 docker login localhost:8080
+# Refused until a week after the first try, unless age_gate.mode is observe.
 docker pull localhost:8080/docker.io/library/alpine:3.22
 ```
 

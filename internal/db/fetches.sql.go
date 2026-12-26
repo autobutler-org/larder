@@ -9,8 +9,23 @@ import (
 	"context"
 )
 
-const claimFetch = `-- name: ClaimFetch :one
+const checkTag = `-- name: CheckTag :exec
+INSERT INTO tag_checks (upstream, repository, tag, checked_at) VALUES ($1, $2, $3, clock_timestamp())
+ON CONFLICT (upstream, repository, tag) DO UPDATE SET checked_at = excluded.checked_at
+`
 
+type CheckTagParams struct {
+	Upstream   string
+	Repository string
+	Tag        string
+}
+
+func (q *Queries) CheckTag(ctx context.Context, arg CheckTagParams) error {
+	_, err := q.db.Exec(ctx, checkTag, arg.Upstream, arg.Repository, arg.Tag)
+	return err
+}
+
+const claimFetch = `-- name: ClaimFetch :one
 INSERT INTO fetches (upstream, repository, kind, reference, until)
 VALUES ($1, $2, $3, $4, clock_timestamp() + make_interval(secs => $5::float8))
 ON CONFLICT (upstream, repository, kind, reference) DO UPDATE SET fence = DEFAULT, failure = NULL, until = excluded.until
@@ -26,8 +41,8 @@ type ClaimFetchParams struct {
 	Seconds    float64
 }
 
-// Every time here is the database's, so servers whose clocks differ agree.
-// Returns no row while another claim runs or a failure is remembered.
+// Every time in this file is the database's, so servers whose clocks differ
+// agree. Returns no row while another claim runs or a failure is remembered.
 func (q *Queries) ClaimFetch(ctx context.Context, arg ClaimFetchParams) (int64, error) {
 	row := q.db.QueryRow(ctx, claimFetch,
 		arg.Upstream,
@@ -50,18 +65,18 @@ func (q *Queries) DeleteOldFetches(ctx context.Context) error {
 	return err
 }
 
-const deleteTag = `-- name: DeleteTag :exec
-DELETE FROM tags WHERE upstream = $1 AND repository = $2 AND tag = $3
+const deleteTagCheck = `-- name: DeleteTagCheck :exec
+DELETE FROM tag_checks WHERE upstream = $1 AND repository = $2 AND tag = $3
 `
 
-type DeleteTagParams struct {
+type DeleteTagCheckParams struct {
 	Upstream   string
 	Repository string
 	Tag        string
 }
 
-func (q *Queries) DeleteTag(ctx context.Context, arg DeleteTagParams) error {
-	_, err := q.db.Exec(ctx, deleteTag, arg.Upstream, arg.Repository, arg.Tag)
+func (q *Queries) DeleteTagCheck(ctx context.Context, arg DeleteTagCheckParams) error {
+	_, err := q.db.Exec(ctx, deleteTagCheck, arg.Upstream, arg.Repository, arg.Tag)
 	return err
 }
 
@@ -134,43 +149,6 @@ func (q *Queries) FindPause(ctx context.Context, upstream string) (float64, erro
 	return seconds, err
 }
 
-const findTag = `-- name: FindTag :one
-SELECT tags.digest, extract(epoch FROM clock_timestamp() - tags.checked_at)::float8 AS age, tags.mac,
-    data_keys.id AS key_id, data_keys.wrapped, data_keys.mac AS key_mac
-FROM tags
-JOIN data_keys ON data_keys.id = tags.data_key
-WHERE tags.upstream = $1 AND tags.repository = $2 AND tags.tag = $3
-`
-
-type FindTagParams struct {
-	Upstream   string
-	Repository string
-	Tag        string
-}
-
-type FindTagRow struct {
-	Digest  string
-	Age     float64
-	Mac     []byte
-	KeyID   int64
-	Wrapped []byte
-	KeyMac  []byte
-}
-
-func (q *Queries) FindTag(ctx context.Context, arg FindTagParams) (FindTagRow, error) {
-	row := q.db.QueryRow(ctx, findTag, arg.Upstream, arg.Repository, arg.Tag)
-	var i FindTagRow
-	err := row.Scan(
-		&i.Digest,
-		&i.Age,
-		&i.Mac,
-		&i.KeyID,
-		&i.Wrapped,
-		&i.KeyMac,
-	)
-	return i, err
-}
-
 const pauseUpstream = `-- name: PauseUpstream :exec
 INSERT INTO pauses (upstream, until) VALUES ($1, clock_timestamp() + make_interval(secs => $2::float8))
 ON CONFLICT (upstream) DO UPDATE SET until = greatest(pauses.until, excluded.until)
@@ -204,29 +182,20 @@ func (q *Queries) RenewFetch(ctx context.Context, arg RenewFetchParams) (int64, 
 	return result.RowsAffected(), nil
 }
 
-const upsertTag = `-- name: UpsertTag :exec
-INSERT INTO tags (upstream, repository, tag, digest, checked_at, data_key, mac) VALUES ($1, $2, $3, $4, clock_timestamp(), $5, $6)
-ON CONFLICT (upstream, repository, tag) DO UPDATE
-SET digest = excluded.digest, checked_at = excluded.checked_at, data_key = excluded.data_key, mac = excluded.mac
+const tagCheckAge = `-- name: TagCheckAge :one
+SELECT extract(epoch FROM clock_timestamp() - checked_at)::float8 AS seconds FROM tag_checks
+WHERE upstream = $1 AND repository = $2 AND tag = $3
 `
 
-type UpsertTagParams struct {
+type TagCheckAgeParams struct {
 	Upstream   string
 	Repository string
 	Tag        string
-	Digest     string
-	DataKey    int64
-	Mac        []byte
 }
 
-func (q *Queries) UpsertTag(ctx context.Context, arg UpsertTagParams) error {
-	_, err := q.db.Exec(ctx, upsertTag,
-		arg.Upstream,
-		arg.Repository,
-		arg.Tag,
-		arg.Digest,
-		arg.DataKey,
-		arg.Mac,
-	)
-	return err
+func (q *Queries) TagCheckAge(ctx context.Context, arg TagCheckAgeParams) (float64, error) {
+	row := q.db.QueryRow(ctx, tagCheckAge, arg.Upstream, arg.Repository, arg.Tag)
+	var seconds float64
+	err := row.Scan(&seconds)
+	return seconds, err
 }

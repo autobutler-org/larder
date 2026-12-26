@@ -4,16 +4,22 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"sync"
+	"time"
 
+	"github.com/autobutler-org/larder/internal/agegate"
 	"github.com/autobutler-org/larder/internal/auth"
 	"github.com/autobutler-org/larder/internal/config"
+	"github.com/autobutler-org/larder/internal/db"
 	"github.com/autobutler-org/larder/internal/login"
 	"github.com/autobutler-org/larder/internal/oci"
 	"github.com/autobutler-org/larder/internal/registry"
+	"github.com/autobutler-org/larder/internal/replica"
 	"github.com/autobutler-org/larder/internal/store"
 	"github.com/autobutler-org/larder/internal/telemetry"
 )
@@ -21,8 +27,17 @@ import (
 // Server is a ready http.Handler and what it must close.
 type Server struct {
 	http.Handler
-	store    *store.Store
-	registry *registry.Registry
+	cfg   config.Config
+	store *store.Store
+	reg   *registry.Registry
+	tel   *telemetry.Telemetry
+	// id is what the other servers know this one by, and hash what its
+	// configuration is. mu keeps announcements of hash in order.
+	id   string
+	mu   sync.Mutex
+	hash string
+	stop context.CancelFunc
+	done chan struct{}
 }
 
 // New connects to the database and the bucket and returns a server for cfg.
@@ -31,7 +46,12 @@ func New(ctx context.Context, cfg config.Config, tel *telemetry.Telemetry) (*Ser
 	if err != nil {
 		return nil, err
 	}
-	reg, err := registry.New(cfg.OCI, st, tel)
+	policy, hash, err := loadRules(ctx, cfg, st)
+	if err != nil {
+		st.Close()
+		return nil, err
+	}
+	reg, err := registry.New(cfg.OCI, policy, st, tel)
 	if err != nil {
 		st.Close()
 		return nil, err
@@ -65,7 +85,77 @@ func New(ctx context.Context, cfg config.Config, tel *telemetry.Telemetry) (*Ser
 		})
 	}
 	mux.Handle("GET /v1/larder/health", gate.Require(health(st)))
-	return &Server{Handler: tel.Middleware(mux), store: st, registry: reg}, nil
+	s := &Server{Handler: tel.Middleware(mux), cfg: cfg, store: st, reg: reg, tel: tel, id: rand.Text(), done: make(chan struct{})}
+	err = s.announce(ctx, hash)
+	if err == nil {
+		err = tel.WatchReplicas(db.New(st.Database()).CountConfigs)
+	}
+	if err != nil {
+		st.Close()
+		return nil, err
+	}
+	running, stop := context.WithCancel(context.WithoutCancel(ctx))
+	s.stop = stop
+	go s.keepAnnouncing(running)
+	return s, nil
+}
+
+// loadRules reads the exceptions file and returns the age gate's rules, and
+// the hash of the whole configuration.
+func loadRules(ctx context.Context, cfg config.Config, st *store.Store) (agegate.Policy, string, error) {
+	// The database's clock, so all servers agree whether the file is valid.
+	now, err := st.Now(ctx)
+	if err != nil {
+		return agegate.Policy{}, "", err
+	}
+	exceptions, err := agegate.LoadExceptions(cfg.AgeGate.ExceptionsFile, now)
+	if err != nil {
+		return agegate.Policy{}, "", err
+	}
+	hash, err := replica.Hash(cfg, exceptions)
+	return agegate.Policy{Mode: cfg.AgeGate.Mode, MinAge: time.Duration(cfg.AgeGate.MinAge), Trusted: cfg.OCI.Trusted, Exceptions: exceptions}, hash, err
+}
+
+// Reload reads the exceptions file again. If it is not valid, the rules stay
+// as they are.
+func (s *Server) Reload(ctx context.Context) {
+	policy, hash, err := loadRules(ctx, s.cfg, s.store)
+	if err != nil {
+		s.tel.Logger().ErrorContext(ctx, "the exceptions were not reloaded, so the previous ones stay in use", "err", err)
+		return
+	}
+	s.reg.SetPolicy(policy)
+	s.tel.Logger().InfoContext(ctx, "reloaded the exceptions", "allow", len(policy.Exceptions.Allow), "deny", len(policy.Exceptions.Deny))
+	if err := s.announce(ctx, hash); err != nil {
+		s.tel.Logger().WarnContext(ctx, "larder tries again shortly", "err", err)
+	}
+}
+
+// announce tells the other servers which configuration this one uses. An
+// empty hash means the same as before.
+func (s *Server) announce(ctx context.Context, hash string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if hash != "" {
+		s.hash = hash
+	}
+	return replica.Announce(ctx, s.store.Database(), s.id, s.hash)
+}
+
+func (s *Server) keepAnnouncing(ctx context.Context) {
+	defer close(s.done)
+	ticker := time.NewTicker(replica.Interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := s.announce(ctx, ""); err != nil && ctx.Err() == nil {
+				s.tel.Logger().WarnContext(ctx, "larder tries again shortly", "err", err)
+			}
+		}
+	}
 }
 
 // health reports whether the database and the bucket answer.
@@ -87,8 +177,14 @@ func health(st *store.Store) http.HandlerFunc {
 
 // StopFetches ends the fetches that go on after their callers left, so another
 // server can start them again at once. Call it once no request is running.
-func (s *Server) StopFetches() { s.registry.Close() }
+func (s *Server) StopFetches() { s.reg.Close() }
 
 // Close closes the database connections. Call it after StopFetches and once
 // telemetry is shut down, which reads the connection counts once more.
-func (s *Server) Close() { s.store.Close() }
+func (s *Server) Close() {
+	s.stop()
+	<-s.done
+	// If this fails, the others take it as gone in a minute.
+	_ = replica.Leave(context.Background(), s.store.Database(), s.id)
+	s.store.Close()
+}

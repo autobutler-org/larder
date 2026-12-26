@@ -39,6 +39,17 @@ type Fetch struct {
 	Until      time.Time
 }
 
+type Manifest struct {
+	Upstream   string
+	Repository string
+	Digest     string
+	FirstSeen  time.Time
+	Children   []string
+	Subject    string
+	DataKey    int64
+	Mac        []byte
+}
+
 type Object struct {
 	Name   string
 	State  string
@@ -56,14 +67,27 @@ type Pause struct {
 	Until    time.Time
 }
 
+type Server struct {
+	ID     string
+	Config string
+	SeenAt time.Time
+}
+
 type Tag struct {
 	Upstream   string
 	Repository string
 	Tag        string
 	Digest     string
-	CheckedAt  time.Time
+	PointedAt  time.Time
 	DataKey    int64
 	Mac        []byte
+}
+
+type TagCheck struct {
+	Upstream   string
+	Repository string
+	Tag        string
+	CheckedAt  time.Time
 }
 
 type Token struct {

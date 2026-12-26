@@ -1,12 +1,15 @@
 // Package registry is the pull-through cache: it answers from the store, and
 // on a miss fetches from the upstream, verifies the digest and stores the
 // content before returning it. All servers together fetch an item once
-// (fetch.go), and a tag whose upstream fails is served from an older copy. The
-// package knows nothing about serving HTTP.
+// (fetch.go), and a tag whose upstream fails resolves as it last did. The age
+// gate decides about every request, by what the store remembers of the
+// manifests it has seen; judge.go has how layers and signatures follow a
+// manifest. The package knows nothing about serving HTTP.
 package registry
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -16,8 +19,10 @@ import (
 	"mime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
+	"github.com/autobutler-org/larder/internal/agegate"
 	"github.com/autobutler-org/larder/internal/config"
 	"github.com/autobutler-org/larder/internal/store"
 	"github.com/autobutler-org/larder/internal/telemetry"
@@ -51,6 +56,7 @@ type Registry struct {
 	upstreams map[string]*source
 	freshFor  time.Duration
 	tel       *telemetry.Telemetry
+	policy    atomic.Pointer[agegate.Policy]
 	fetcher
 }
 
@@ -62,8 +68,9 @@ type source struct {
 }
 
 // New returns a registry for the configured upstreams. Close it.
-func New(cfg config.OCI, st *store.Store, tel *telemetry.Telemetry) (*Registry, error) {
-	r := &Registry{store: st, upstreams: map[string]*source{}, freshFor: cfg.FreshFor, tel: tel, fetcher: newFetcher()}
+func New(cfg config.OCI, policy agegate.Policy, st *store.Store, tel *telemetry.Telemetry) (*Registry, error) {
+	r := &Registry{store: st, upstreams: map[string]*source{}, freshFor: time.Duration(cfg.FreshFor), tel: tel, fetcher: newFetcher()}
+	r.SetPolicy(policy)
 	for name, up := range cfg.Upstreams {
 		client, err := upstream.New(name, up, tel)
 		if err != nil {
@@ -79,64 +86,173 @@ func New(cfg config.OCI, st *store.Store, tel *telemetry.Telemetry) (*Registry, 
 	return r, nil
 }
 
+// SetPolicy changes the rules of the age gate for requests from now on.
+func (r *Registry) SetPolicy(policy agegate.Policy) { r.policy.Store(&policy) }
+
 // Answer is content to serve and how it was found.
 type Answer struct {
 	*store.Content
 	// Cache is telemetry.CacheHit, CacheMiss when the upstream was asked first,
 	// or CacheStale.
 	Cache string
-	// Stale is why the upstream could not confirm a stale copy, or nil.
+	// Stale is why the upstream could not confirm a stale tag, or nil.
 	Stale error
 }
 
-// Manifest returns a manifest by tag or digest. The caller closes it.
+// Manifest returns a manifest by tag or digest. The caller closes it. The error
+// is an *agegate.RefusedError if the age gate refuses it.
 func (r *Registry) Manifest(ctx context.Context, upstreamName, repository, reference string) (*Answer, error) {
-	return r.answer(ctx, store.Item{Upstream: upstreamName, Repository: repository, Kind: store.KindManifest, Reference: reference})
-}
-
-// Blob returns a blob by digest. The caller closes it.
-func (r *Registry) Blob(ctx context.Context, upstreamName, repository, digest string) (*Answer, error) {
-	return r.answer(ctx, store.Item{Upstream: upstreamName, Repository: repository, Kind: store.KindBlob, Reference: digest})
-}
-
-// answer serves item from the store if the copy there is fresh. Otherwise it
-// waits for the upstream, and falls back to a copy that is not too old.
-func (r *Registry) answer(ctx context.Context, item store.Item) (*Answer, error) {
-	from, ok := r.upstreams[item.Upstream]
+	from, ok := r.upstreams[upstreamName]
 	if !ok {
-		return nil, fmt.Errorf("%w: %s", ErrUnknownUpstream, item.Upstream)
+		return nil, fmt.Errorf("%w: %s", ErrUnknownUpstream, upstreamName)
 	}
-	old, err := r.store.Find(ctx, item)
-	if err != nil && !errors.Is(err, store.ErrNotFound) {
+	item := store.Item{Upstream: upstreamName, Repository: repository, Kind: store.KindManifest, Reference: reference}
+	if item.IsTag() {
+		return r.manifestByTag(ctx, from, item)
+	}
+	return r.manifestByDigest(ctx, from, item)
+}
+
+func (r *Registry) manifestByDigest(ctx context.Context, from *source, item store.Item) (*Answer, error) {
+	digest := item.Reference
+	j, err := r.judge(ctx, item.Key(digest), digest)
+	if err != nil {
 		return nil, err
 	}
-	if err == nil && r.fresh(old) {
-		return &Answer{Content: old, Cache: telemetry.CacheHit}, nil
-	}
-	patience := fetchTimeout
-	if old != nil {
-		defer func() {
-			if old != nil {
-				_ = old.Close()
-			}
-		}()
-		if old.Age < config.MaxStale {
-			patience = stalePatience
-		}
-	}
-	if err := r.refresh(ctx, from, item, patience); err != nil {
-		if old == nil || old.Age >= config.MaxStale || ctx.Err() != nil || !errors.Is(err, ErrUpstream) {
+	decision := j.manifest(digest, true)
+	if _, known := j.seen[digest]; !known && decision.Verdict != agegate.Reject {
+		// Its clock starts now, also if larder has a copy: then the record was
+		// lost. Its layers need the record even if it is allowed already.
+		if err := r.refresh(ctx, from, item, fetchTimeout); err != nil {
 			return nil, err
 		}
-		stale := &Answer{Content: old, Cache: telemetry.CacheStale, Stale: err}
-		old = nil
-		return stale, nil
+		if j, err = r.judge(ctx, item.Key(digest), digest); err != nil {
+			return nil, err
+		}
+		decision = j.manifest(digest, true)
 	}
-	content, err := r.store.Find(ctx, item)
+	if err := r.settle(ctx, j.name, digest, decision); err != nil {
+		return nil, err
+	}
+	return r.open(ctx, from, item)
+}
+
+func (r *Registry) manifestByTag(ctx context.Context, from *source, item store.Item) (*Answer, error) {
+	key, tag := item.Key(""), item.Reference
+	history, age, err := r.store.Tag(ctx, item)
+	if err != nil {
+		return nil, err
+	}
+	cache := telemetry.CacheHit
+	var stale error
+	if len(history) == 0 || age >= r.freshFor {
+		cache = telemetry.CacheMiss
+		usable, patience := len(history) > 0 && age < config.MaxStale, fetchTimeout
+		if usable {
+			patience = stalePatience
+		}
+		if err := r.refresh(ctx, from, item, patience); err != nil {
+			if !usable || ctx.Err() != nil || !errors.Is(err, ErrUpstream) {
+				return nil, err
+			}
+			stale = err
+		} else if history, _, err = r.store.Tag(ctx, item); err != nil {
+			return nil, err
+		}
+	}
+	if len(history) == 0 {
+		return nil, fmt.Errorf("%w: the tag %s was removed from it", store.ErrDatabase, tag)
+	}
+	j, err := r.judge(ctx, key, history...)
+	if err != nil {
+		return nil, err
+	}
+	// Only the tags made for it give a manifest the age of what it describes.
+	describes := aboutPattern.MatchString(tag)
+	var missing error
+	for i, digest := range history {
+		decision := j.manifest(digest, describes)
+		if !decision.Allowed() {
+			continue
+		}
+		exact := item
+		exact.Reference = digest
+		answer, err := r.open(ctx, from, exact)
+		if errors.Is(err, ErrNotFound) {
+			// Removed upstream before larder had a copy.
+			missing = cmp.Or(missing, err)
+			continue
+		}
+		if errors.Is(err, ErrUpstream) && ctx.Err() == nil {
+			// An older image that larder has is better than none.
+			missing, stale = err, cmp.Or(stale, err)
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if err := r.settle(ctx, j.name, digest, decision); err != nil {
+			return nil, errors.Join(err, answer.Close())
+		}
+		if i > 0 {
+			r.tel.Logger().InfoContext(ctx, "age gate held a tag back", "name", j.name, "tag", tag, "digest", history[0], "serving", digest,
+				"caller", telemetry.Describe(ctx).Caller)
+		}
+		if cache == telemetry.CacheMiss {
+			answer.Cache = cache
+		}
+		if stale != nil {
+			answer.Cache, answer.Stale = telemetry.CacheStale, stale
+		}
+		return answer, nil
+	}
+	if errors.Is(missing, ErrUpstream) {
+		return nil, missing
+	}
+	if err := r.settle(ctx, j.name, history[0], j.manifest(history[0], describes)); err != nil {
+		return nil, err
+	}
+	return nil, missing
+}
+
+// Blob returns a blob by digest. The caller closes it. The error is an
+// *agegate.RefusedError if no manifest that names the blob is allowed.
+func (r *Registry) Blob(ctx context.Context, upstreamName, repository, digest string) (*Answer, error) {
+	from, ok := r.upstreams[upstreamName]
+	if !ok {
+		return nil, fmt.Errorf("%w: %s", ErrUnknownUpstream, upstreamName)
+	}
+	item := store.Item{Upstream: upstreamName, Repository: repository, Kind: store.KindBlob, Reference: digest}
+	j, err := r.judge(ctx, item.Key(digest), digest)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.settle(ctx, j.name, digest, j.blob(digest)); err != nil {
+		return nil, err
+	}
+	return r.open(ctx, from, item)
+}
+
+// open returns content by digest that may be served, and fetches it if the
+// store has no copy.
+func (r *Registry) open(ctx context.Context, from *source, item store.Item) (*Answer, error) {
+	key := item.Key(item.Reference)
+	content, err := r.store.Get(ctx, key)
+	if err == nil {
+		return &Answer{Content: content, Cache: telemetry.CacheHit}, nil
+	}
+	if !errors.Is(err, store.ErrNotFound) {
+		return nil, err
+	}
+	if err := r.refresh(ctx, from, item, fetchTimeout); err != nil {
+		return nil, err
+	}
+	// Its bytes are read with ctx, since the context of the fetch has ended.
+	content, err = r.store.Get(ctx, key)
 	if errors.Is(err, store.ErrNotFound) {
 		// The same bytes were stored for another repository, and someone
 		// removed that object. Get has forgotten it, so the next try works.
-		return nil, fmt.Errorf("%w: %s was removed from it", store.ErrBucket, item.Reference)
+		return nil, fmt.Errorf("%w: %s was removed from it", store.ErrBucket, key.Digest)
 	}
 	if err != nil {
 		return nil, err
@@ -144,39 +260,89 @@ func (r *Registry) answer(ctx context.Context, item store.Item) (*Answer, error)
 	return &Answer{Content: content, Cache: telemetry.CacheMiss}, nil
 }
 
-// fresh reports whether content can be served without asking the upstream. Its
-// Age is 0 for a digest.
-func (r *Registry) fresh(content *store.Content) bool {
-	return content.Age == 0 || content.Age < r.freshFor
+// present reports whether the store has what a fetch of item would give.
+// known says that it has an older answer for a tag.
+func (r *Registry) present(ctx context.Context, item store.Item) (present, known bool, err error) {
+	if item.IsTag() {
+		history, age, err := r.store.Tag(ctx, item)
+		return len(history) > 0 && age < r.freshFor, len(history) > 0, err
+	}
+	key := item.Key(item.Reference)
+	seen := true
+	if item.Kind == store.KindManifest {
+		j, err := r.judge(ctx, key, key.Digest)
+		if err != nil {
+			return false, false, err
+		}
+		if _, seen = j.seen[key.Digest]; seen && !j.manifest(key.Digest, true).Allowed() {
+			// Refused content is not stored.
+			return true, false, nil
+		}
+	}
+	content, err := r.store.Get(ctx, key)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, err
+	}
+	defer content.Close()
+	if !seen {
+		raw, err := io.ReadAll(content)
+		if err != nil {
+			return false, false, fmt.Errorf("read the stored manifest: %w", err)
+		}
+		if err := r.remember(ctx, key, "", raw); err != nil {
+			return false, false, err
+		}
+	}
+	return true, false, nil
 }
 
-// download gets what lease is for from the upstream and stores it, which ends
-// the lease. known says that the store has an older answer for a tag.
+// remember starts the clock of a manifest, unless it runs already.
+func (r *Registry) remember(ctx context.Context, key store.Key, tag string, raw []byte) error {
+	seen, err := describe(key.Digest, tag, raw)
+	if err != nil {
+		return err
+	}
+	return r.store.Remember(ctx, key, seen)
+}
+
+// download gets what lease is for from the upstream and ends the lease. known
+// is what present returned.
 func (r *Registry) download(ctx context.Context, from *source, lease *store.Lease, known bool) error {
+	item := lease.Item
 	if known {
-		digest, err := from.Digest(ctx, lease.Item.Repository, lease.Item.Reference, manifestTypes)
+		digest, err := from.Digest(ctx, item.Repository, item.Reference, manifestTypes)
 		if err != nil {
 			return upstreamError(err)
 		}
-		if digest != "" {
-			if err := lease.Confirm(ctx, digest); !errors.Is(err, store.ErrNotFound) {
+		if digestPattern.MatchString(digest) {
+			j, err := r.judge(ctx, item.Key(digest), digest)
+			if err != nil {
 				return err
+			}
+			if _, seen := j.seen[digest]; seen {
+				return lease.Confirm(ctx, digest)
 			}
 		}
 	}
-	if lease.Item.Kind == store.KindManifest {
-		return r.fetchManifest(ctx, from, lease)
+	if item.Kind == store.KindManifest {
+		return r.downloadManifest(ctx, from, lease)
 	}
-	resp, err := from.Get(ctx, lease.Item.Repository, "blobs", lease.Item.Reference, nil)
+	resp, err := from.Get(ctx, item.Repository, "blobs", item.Reference, nil)
 	if err != nil {
 		return upstreamError(err)
 	}
 	defer resp.Body.Close()
-	return r.save(ctx, lease, lease.Item.Reference, "application/octet-stream", resp.ContentLength, resp.Body)
+	return r.save(ctx, lease, item.Reference, "application/octet-stream", resp.ContentLength, resp.Body)
 }
 
-func (r *Registry) fetchManifest(ctx context.Context, from *source, lease *store.Lease) error {
-	resp, err := from.Get(ctx, lease.Item.Repository, "manifests", lease.Item.Reference, manifestTypes)
+// downloadManifest records the manifest lease is for. It stores it only if it
+// may be served: one that is refused must not outlive its removal upstream.
+func (r *Registry) downloadManifest(ctx context.Context, from *source, lease *store.Lease) error {
+	item := lease.Item
+	resp, err := from.Get(ctx, item.Repository, "manifests", item.Reference, manifestTypes)
 	if err != nil {
 		return upstreamError(err)
 	}
@@ -192,25 +358,44 @@ func (r *Registry) fetchManifest(ctx context.Context, from *source, lease *store
 	if err != nil || !slices.Contains(manifestTypes, mediaType) {
 		return fmt.Errorf("%w: unsupported manifest type %q", ErrUpstream, mediaType)
 	}
-	digest := lease.Item.Reference
-	if lease.Item.IsTag() {
+	sum := sha256.Sum256(raw)
+	digest, tag, want := "sha256:"+hex.EncodeToString(sum[:]), "", item.Reference
+	if item.IsTag() {
 		// Nothing but the upstream says what a tag points to. When it names
 		// the digest too, the bytes must agree.
-		sum := sha256.Sum256(raw)
-		digest = "sha256:" + hex.EncodeToString(sum[:])
+		tag, want = item.Reference, digest
 		if claimed := resp.Header.Get("Docker-Content-Digest"); strings.HasPrefix(claimed, "sha256:") {
-			digest = claimed
+			want = claimed
 		}
 	}
-	return r.save(ctx, lease, digest, mediaType, int64(len(raw)), bytes.NewReader(raw))
+	if digest != want {
+		return r.mismatch(ctx, want, store.ErrDigestMismatch)
+	}
+	key := item.Key(digest)
+	if err := r.remember(ctx, key, tag, raw); err != nil {
+		return err
+	}
+	j, err := r.judge(ctx, key, digest)
+	if err != nil {
+		return err
+	}
+	if j.manifest(digest, tag == "" || aboutPattern.MatchString(tag)).Allowed() {
+		return r.save(ctx, lease, digest, mediaType, int64(len(raw)), bytes.NewReader(raw))
+	}
+	return lease.Confirm(ctx, digest)
+}
+
+// mismatch counts and reports content that is not what its digest says.
+func (r *Registry) mismatch(ctx context.Context, digest string, err error) error {
+	r.tel.IntegrityFailure(ctx, telemetry.SourceUpstream)
+	return fmt.Errorf("%w: %s: %w", ErrUpstream, digest, err)
 }
 
 // save verifies and stores what an upstream sent.
 func (r *Registry) save(ctx context.Context, lease *store.Lease, digest, mediaType string, size int64, body io.Reader) error {
 	err := lease.Save(ctx, digest, mediaType, size, body)
 	if errors.Is(err, store.ErrDigestMismatch) {
-		r.tel.IntegrityFailure(ctx, telemetry.SourceUpstream)
-		return fmt.Errorf("%w: %s: %w", ErrUpstream, digest, err)
+		return r.mismatch(ctx, digest, err)
 	}
 	if se, ok := errors.AsType[*store.SourceError](err); ok {
 		return upstreamError(se.Err)

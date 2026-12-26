@@ -34,7 +34,11 @@ type services struct {
 	auth config.Auth
 	// freshFor is how long a tag is not checked again. 0 checks every time.
 	freshFor time.Duration
-	bucket   testenv.Bucket
+	// ageGate goes into the configuration too. Without a mode it observes, so
+	// a test about something else can pull at once.
+	ageGate config.AgeGate
+	trusted []string
+	bucket  testenv.Bucket
 }
 
 func newServices(t *testing.T) services {
@@ -92,11 +96,15 @@ func (s services) config(t *testing.T, upstreams map[string]config.Upstream) con
 			t.Fatal(err)
 		}
 	}
+	if s.ageGate.Mode == "" {
+		s.ageGate = config.AgeGate{Mode: config.Observe, MinAge: week}
+	}
 	return config.Config{
 		Database:   config.Database{URLFile: database},
 		Storage:    config.Storage{Endpoint: s.bucket.Endpoint, Region: "us-east-1", Bucket: s.bucket.Name, CredentialsFile: credentials},
 		Encryption: config.Encryption{RootKeyFiles: []string{s.rootKey}},
-		OCI:        config.OCI{Upstreams: upstreams, FreshFor: s.freshFor},
+		AgeGate:    s.ageGate,
+		OCI:        config.OCI{Upstreams: upstreams, Trusted: s.trusted, FreshFor: config.Duration(s.freshFor)},
 		Auth:       s.auth,
 	}
 }

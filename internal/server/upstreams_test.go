@@ -232,7 +232,7 @@ func TestStoppedUpstream(t *testing.T) {
 	if resp, _ := l.get(t, "/v2/a.io/r/manifests/other"); resp.StatusCode != http.StatusBadGateway {
 		t.Errorf("an uncached tag: %d, want 502", resp.StatusCode)
 	}
-	l.exec(t, "UPDATE tags SET checked_at = checked_at - interval '7 days'")
+	l.exec(t, "UPDATE tag_checks SET checked_at = checked_at - interval '7 days'")
 	if resp, _ := l.get(t, tag); resp.StatusCode != http.StatusBadGateway {
 		t.Errorf("a tag not confirmed for 7 days: %d, want 502", resp.StatusCode)
 	}
@@ -285,7 +285,7 @@ func TestTagFreshness(t *testing.T) {
 		}
 		return strings.Join(sent, " "), resp.Header.Get("Docker-Content-Digest")
 	}
-	age := func() { shared.exec(t, "UPDATE tags SET checked_at = checked_at - interval '61 minutes'") }
+	age := func() { shared.exec(t, "UPDATE tag_checks SET checked_at = checked_at - interval '61 minutes'") }
 
 	_, old := asked(one)
 	if methods, _ := asked(two); methods != "" {
@@ -318,8 +318,10 @@ func TestTagFreshness(t *testing.T) {
 	if resp, _ := one.get(t, "/v2/a.io/r/manifests/latest"); resp.StatusCode != http.StatusNotFound {
 		t.Errorf("a removed tag: %d, want 404", resp.StatusCode)
 	}
-	if n := shared.count(t, "tags"); n != 0 {
-		t.Errorf("%d tags are kept, want none", n)
+	up.Close()
+	shared.endLeases(t)
+	if resp, _ := one.get(t, "/v2/a.io/r/manifests/latest"); resp.StatusCode != http.StatusBadGateway {
+		t.Errorf("a removed tag while the upstream is down: %d, want 502", resp.StatusCode)
 	}
 }
 
@@ -471,7 +473,7 @@ func TestShutdownGivesUpFetches(t *testing.T) {
 	eventually(t, "the write starts", func() bool { return len(l.names(t, "writing")) == 1 })
 	leave()
 	<-left
-	l.stopFetches()
+	l.srv.StopFetches()
 	if claims, rows, objects := l.count(t, "fetches"), l.count(t, "objects"), l.bucket.Objects(t); claims+rows+len(objects) != 0 {
 		t.Errorf("%d claims, %d rows and objects %v are left, want none", claims, rows, objects)
 	}

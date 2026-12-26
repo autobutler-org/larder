@@ -2,6 +2,7 @@ package store
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -40,6 +41,7 @@ func TestLeaseThatRanOut(t *testing.T) {
 			"renew":   old.Renew(t.Context()),
 			"save":    old.Save(t.Context(), key.Digest, "", 1, strings.NewReader("x")),
 			"fail":    old.Fail(t.Context(), FailureOther, time.Minute),
+			"confirm": old.Confirm(t.Context(), key.Digest),
 			"release": old.Release(t.Context()),
 		} {
 			if !errors.Is(err, ErrLeaseLost) {
@@ -61,42 +63,40 @@ func TestLeaseThatRanOut(t *testing.T) {
 	}
 }
 
-func TestTagRowCannotBeChanged(t *testing.T) {
+func TestTagHistory(t *testing.T) {
 	s, _ := newStore(t)
 	one, two := keyFor("r", "one"), keyFor("r", "two")
-	tag := Item{Upstream: one.Upstream, Repository: "r", Kind: one.Kind, Reference: "latest"}
-	if err := put(t, t.Context(), s, two, "", 3, strings.NewReader("two")); err != nil {
-		t.Fatal(err)
+	tag := Item{Upstream: one.Upstream, Repository: "r", Kind: KindManifest, Reference: "latest"}
+	expect := func(when string, asked bool, want ...string) {
+		t.Helper()
+		history, age, err := s.Tag(t.Context(), tag)
+		if err != nil || !slices.Equal(history, want) || (age < time.Hour) != asked {
+			t.Errorf("%s: %v asked for %s ago, %v; want %v", when, history, age, err, want)
+		}
 	}
-	lease, err := s.Claim(t.Context(), tag)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := lease.Save(t.Context(), one.Digest, "", 3, strings.NewReader("one")); err != nil {
-		t.Fatal(err)
-	}
-	content, err := s.Find(t.Context(), tag)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := content.Close(); err != nil || content.Digest != one.Digest || content.Age <= 0 {
-		t.Errorf("found %s of age %s, %v", content.Digest, content.Age, err)
-	}
-	for _, change := range []string{"digest = '" + two.Digest + "'", "tag = 'stable'", "repository = 'other'"} {
-		if _, err := s.pool.Exec(t.Context(), "UPDATE tags SET "+change); err != nil {
+	claim := func() *Lease {
+		t.Helper()
+		lease, err := s.Claim(t.Context(), tag)
+		if err != nil {
 			t.Fatal(err)
 		}
-		changed := tag
-		if strings.HasPrefix(change, "tag") {
-			changed.Reference = "stable"
-		} else if strings.HasPrefix(change, "repository") {
-			changed.Repository = "other"
-		}
-		if _, err := s.Find(t.Context(), changed); !errors.Is(err, ErrDamaged) {
-			t.Errorf("%s gave %v, want ErrDamaged", change, err)
-		}
-		if _, err := s.pool.Exec(t.Context(), "UPDATE tags SET digest = $1, tag = 'latest', repository = 'r'", one.Digest); err != nil {
-			t.Fatal(err)
-		}
+		return lease
 	}
+	expect("never asked for", false)
+	if err := claim().Confirm(t.Context(), one.Digest); err != nil {
+		t.Fatal(err)
+	}
+	expect("confirmed without a copy", true, one.Digest)
+	if err := claim().Save(t.Context(), two.Digest, "", 3, strings.NewReader("two")); err != nil {
+		t.Fatal(err)
+	}
+	expect("moved", true, two.Digest, one.Digest)
+	if err := claim().Confirm(t.Context(), one.Digest); err != nil {
+		t.Fatal(err)
+	}
+	expect("moved back", true, one.Digest, two.Digest)
+	if err := claim().Fail(t.Context(), FailureNotFound, 0); err != nil {
+		t.Fatal(err)
+	}
+	expect("removed", false, one.Digest, two.Digest)
 }

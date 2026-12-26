@@ -17,10 +17,15 @@ storage:
   credentials_file: /etc/larder/s3
 encryption:
   root_key_files: [/etc/larder/root.key]
+age_gate:
+  mode: observe # then enforce; see "Minimum age"
+  min_age: 7d
+  exceptions_file: /etc/larder/exceptions.yaml
 oci:
   upstreams:
     docker.io: {url: https://registry-1.docker.io}
     ghcr.io: {url: https://ghcr.io}
+  trusted: [ghcr.io/autobutler-org/]
 ```
 
 | Key | Default | Meaning |
@@ -35,7 +40,11 @@ oci:
 | `storage.credentials_file` | none, required | Absolute path of a file with one line, `access_key:secret_key` |
 | `encryption.root_key_files` | none, at least one | Absolute paths of files with one root key each. Every key opens what is stored, and the first one encrypts new data keys |
 | `encryption.recovery_recipient` | none | The public half of a key kept offline, which can open the data keys too. It starts with `age1pq1` |
-| `oci.fresh_for` | `5m` | How long a tag is served before larder asks its upstream again, up to `168h`. `0s` asks every time |
+| `age_gate.mode` | `enforce` | `enforce` refuses what is too young. `observe` serves it, and logs and counts what it would refuse |
+| `age_gate.min_age` | `7d` | How long ago larder must have seen an image first, such as `7d` or `12h` |
+| `age_gate.exceptions_file` | none | Absolute path of the [exceptions file](#exceptions) |
+| `oci.trusted` | none | Images that need no age: prefixes that end in a slash, or full names, each starting with a name from `oci.upstreams` |
+| `oci.fresh_for` | `5m` | How long a tag is served before larder asks its upstream again, at most `7d` |
 | `oci.upstreams` | none, at least one | Registries to cache, by the first path segment clients use |
 | `oci.upstreams.<name>.url` | none, required | The registry's `https` or `http` address, with no path and no credentials |
 | `oci.upstreams.<name>.credentials_file` | none | Absolute path of a file with one line, `username:password`. Without it larder pulls anonymously |
@@ -154,6 +163,56 @@ any other claim. Prefer the `_id` claims: a name can be taken by someone else af
 Larder asks an issuer for its keys at the first login. If the issuer is down, keys larder already has work for up
 to a day. Without them, logins through it get 503. Everything else works. Signatures must be RS256, ES256 or ES384.
 
+## Minimum age
+
+Larder refuses an image until `age_gate.min_age` has passed since it first saw the digest in that repository, because
+registries give images no publish time that can be trusted. The answer is 403 `DENIED` and says when the image was first
+seen and when it becomes available.
+
+- **Everything is checked**: tags and digests, GET and HEAD, and what is already cached.
+- **A tag** resolves to the newest digest it was seen to point to that is old enough. When a tag moves, the previous
+  image is served until the new one is old enough.
+- **Layers, configs and the images of an index** are served when an allowed manifest names them. Pull an image by its
+  tag or manifest digest before asking for a layer.
+- **Signatures, attestations and SBOMs** follow the image they describe, when their layers are of nothing but such types.
+- **A refused image is not stored.** If its registry removes it before it is old enough, larder never serves it.
+- **Ages and expiries use the clock of Postgres**, so all servers agree.
+- **A lost record** starts the clock again. A record that something else than larder changed is ignored, which refuses the
+  image and logs an error, until someone deletes the row.
+
+Larder starts with no records, so under `enforce` every image is refused at first. Run with `mode: observe` for one
+`min_age` first. Then set `enforce` and restart the servers.
+
+### Exceptions
+
+```yaml
+allow:
+  - protocol: oci
+    name: docker.io/library/caddy
+    digest: "sha256:…"
+    reason: CVE-2026-0000
+    approved_by: alice
+    expires: 2027-01-08
+deny:
+  - {protocol: oci, name: docker.io/evil/app, version: "*", reason: malware report}
+  - {protocol: oci, name: docker.io/evil/other, digest: "sha256:…", reason: malware report}
+```
+
+An allow entry needs every key shown. `expires` is a date, meaning its first moment in UTC, or a time such as
+`2027-01-08T15:00:00Z`, at most 30 days away. The entry stops working then without a restart, and may stay in the file.
+A deny entry names one digest, or everything of a name with `version: "*"`. It beats an allow entry and `oci.trusted`, and
+holds in `observe` mode too. What a denied index or image names is denied as well, unless an allowed one names it.
+
+`larder config check` checks this file too. After a change, send SIGHUP to every server, which reloads this file and
+nothing else. If it is not valid, the server keeps its previous rules and logs an error. Then wait until all servers use it:
+
+```sh
+larder doctor --config larder.yaml --wait-config
+```
+
+`doctor` compares the two files it reads with what the running servers use, so it needs the same configuration file as
+they have. A server that was killed counts as running for one more minute.
+
 ## Pulling
 
 Pull through larder by putting the upstream's name in front of the repository:
@@ -165,6 +224,8 @@ larder serve --config larder.yaml
 docker login localhost:8080   # any user name, and the token as the password
 docker pull localhost:8080/docker.io/library/alpine:3.22
 ```
+
+With `age_gate.mode: enforce` the first pull of an image is refused; see [Minimum age](#minimum-age).
 
 Docker Hub's official images need the `library/` prefix. An `http` upstream is not protected in transit: a digest
 protects a pull by digest, and nothing protects a tag.
