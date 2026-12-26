@@ -28,8 +28,8 @@ import (
 	"github.com/autobutler-org/larder/internal/telemetry"
 )
 
-// abortInterval is how often a server looks for uploads others left unfinished.
-const abortInterval = 10 * time.Minute
+// jobInterval is how often a server looks whether a background job is due.
+const jobInterval = 15 * time.Second
 
 // Server is a ready http.Handler and what it must close.
 type Server struct {
@@ -125,10 +125,12 @@ func New(ctx context.Context, cfg config.Config, tel *telemetry.Telemetry) (*Ser
 	running, stop := context.WithCancel(context.WithoutCancel(ctx))
 	s.stop = stop
 	s.done.Go(func() { s.keepAnnouncing(running) })
+	for _, job := range s.jobs() {
+		s.done.Go(func() { s.keepRunning(running, job) })
+	}
 	if s.index != nil {
 		s.done.Go(func() { s.index.Run(running) })
 	}
-	s.done.Go(func() { s.keepAborting(running) })
 	return s, nil
 }
 
@@ -189,17 +191,21 @@ func (s *Server) keepAnnouncing(ctx context.Context) {
 	}
 }
 
-// keepAborting removes the uploads other servers left unfinished.
-func (s *Server) keepAborting(ctx context.Context) {
-	ticker := time.NewTicker(abortInterval)
+// jobs are the background work the servers share.
+func (s *Server) jobs() []store.Job {
+	return []store.Job{
+		{Name: "cleanup", Every: time.Minute, Limit: 5 * time.Minute, Do: s.store.Cleanup},
+		{Name: "sweep", Every: 24 * time.Hour, Limit: time.Hour, Do: func(ctx context.Context) error { return s.store.Sweep(ctx, registry.BlobsOf) }},
+	}
+}
+
+// keepRunning does job whenever it is due and no other server does it.
+func (s *Server) keepRunning(ctx context.Context, job store.Job) {
+	ticker := time.NewTicker(jobInterval)
 	defer ticker.Stop()
 	for {
-		n, err := s.store.AbortAbandoned(ctx)
-		if n > 0 {
-			s.tel.Logger().InfoContext(ctx, "aborted uploads a killed server left", "uploads", n)
-		}
-		if err != nil && ctx.Err() == nil {
-			s.tel.Logger().WarnContext(ctx, "larder tries again later", "err", err)
+		if err := s.store.Run(ctx, job); err != nil && ctx.Err() == nil {
+			s.tel.Logger().WarnContext(ctx, "a background job failed, and larder tries again later", "job", job.Name, "err", err)
 		}
 		select {
 		case <-ctx.Done():

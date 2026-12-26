@@ -197,14 +197,15 @@ func (r *Registry) goQuery(ctx context.Context, mod, query string) (*Answer, err
 	if _, err := r.goVersions(ctx, mod); err != nil {
 		return nil, err
 	}
-	history, cache, stale, err := r.current(ctx, r.golang.from, goItem(mod, query))
+	raw, history, cache, stale, err := r.goCurrent(ctx, goItem(mod, query))
 	if err != nil {
 		return nil, err
 	}
-	version, err := r.goResolved(ctx, mod, query, history[0])
+	info, err := parseGoInfo(mod, raw)
 	if err != nil {
 		return nil, err
 	}
+	version := info.Version
 	if query == goLatest {
 		if version, err = r.goNewest(ctx, mod, version, history[1:]); err != nil {
 			return nil, err
@@ -307,12 +308,7 @@ func (r *Registry) GoList(ctx context.Context, mod string) (versions []string, c
 
 // goListed returns the versions the mirror lists.
 func (r *Registry) goListed(ctx context.Context, mod string) (versions []string, cache string, stale, err error) {
-	item := goItem(mod, goList)
-	history, cache, stale, err := r.current(ctx, r.golang.from, item)
-	if err != nil {
-		return nil, "", nil, err
-	}
-	raw, err := r.goText(ctx, item, history[0])
+	raw, _, cache, stale, err := r.goCurrent(ctx, goItem(mod, goList))
 	if err != nil {
 		return nil, "", nil, err
 	}
@@ -323,6 +319,29 @@ func (r *Registry) goListed(ctx context.Context, mod string) (versions []string,
 		}
 	}
 	return versions, cache, stale, nil
+}
+
+// goCurrent is current for an answer larder reads itself, which it returns too.
+// Cleanup may have removed the copy, and then the mirror is asked again.
+func (r *Registry) goCurrent(ctx context.Context, item store.Item) (raw []byte, history []string, cache string, stale, err error) {
+	if history, cache, stale, err = r.current(ctx, r.golang.from, item); err != nil {
+		return nil, nil, "", nil, err
+	}
+	raw, err = r.goText(ctx, item, history[0])
+	if !errors.Is(err, store.ErrNotFound) {
+		return raw, history, cache, stale, err
+	}
+	if err = r.refresh(ctx, r.golang.from, item, fetchTimeout); err != nil {
+		return nil, nil, "", nil, err
+	}
+	if history, _, err = r.store.Tag(ctx, item); err != nil {
+		return nil, nil, "", nil, err
+	}
+	if len(history) == 0 {
+		return nil, nil, "", nil, fmt.Errorf("%w: the tag %s was removed from it", store.ErrDatabase, item.Reference)
+	}
+	raw, err = r.goText(ctx, item, history[0])
+	return raw, history, telemetry.CacheMiss, nil, err
 }
 
 // goText reads a small file from the store.

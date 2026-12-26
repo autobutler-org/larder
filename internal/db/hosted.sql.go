@@ -183,11 +183,12 @@ func (q *Queries) HasRepository(ctx context.Context, repository string) (bool, e
 }
 
 const heldReferences = `-- name: HeldReferences :many
-SELECT kind, digest FROM contents
-WHERE upstream = '' AND repository = $1
-    AND (kind = 'blob' AND digest = ANY ($2::text[]) OR kind = 'manifest' AND digest = ANY ($3::text[]))
-ORDER BY kind, digest
-FOR KEY SHARE
+SELECT contents.kind, contents.digest FROM contents
+JOIN objects ON objects.name = contents.object
+WHERE contents.upstream = '' AND contents.repository = $1
+    AND (contents.kind = 'blob' AND contents.digest = ANY ($2::text[]) OR contents.kind = 'manifest' AND contents.digest = ANY ($3::text[]))
+ORDER BY contents.kind, contents.digest
+FOR KEY SHARE OF contents, objects
 `
 
 type HeldReferencesParams struct {
@@ -201,8 +202,8 @@ type HeldReferencesRow struct {
 	Digest string
 }
 
-// Which of these digests a hosted repository has. They cannot be deleted
-// until the transaction ends.
+// Which of these digests a hosted repository has. Neither they nor their
+// objects can be removed until the transaction ends.
 func (q *Queries) HeldReferences(ctx context.Context, arg HeldReferencesParams) ([]HeldReferencesRow, error) {
 	rows, err := q.db.Query(ctx, heldReferences, arg.Repository, arg.Blobs, arg.Manifests)
 	if err != nil {

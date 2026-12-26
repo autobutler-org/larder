@@ -343,7 +343,9 @@ OpenTelemetry is part of the walking skeleton. Factory's `internal/telemetry` is
 | Errors | `larder.requests` by `outcome` | counter | as above |
 | | `larder.age_gate.decisions` | counter | `protocol`, `decision`, `mode` |
 | | `larder.integrity.failures` | counter | `source` (`upstream`, `storage`) |
-| Saturation | `larder.storage.usage` | gauge, bytes | `kind` (`cache`, `hosted`) |
+| Saturation | `larder.storage.usage` | gauge, bytes | `kind` (`cache`, `hosted`, `removed`) |
+| | `larder.storage.limit` | gauge, bytes | `kind` (`cache`) |
+| | `larder.storage.removed` | counter, bytes | `kind` (`cache`, `hosted`, `unknown`) |
 | | `larder.storage.requests.active`, `.limit`, `.waiting` | up-down counter | |
 | | `larder.storage.throttled` | counter | |
 | | `larder.transfers.active`, `.limit` | up-down counter | `direction` (`upload`, `download`) |
@@ -352,7 +354,7 @@ OpenTelemetry is part of the walking skeleton. Factory's `internal/telemetry` is
 | | `http.server.active_requests` | up-down counter | method |
 | | `db.client.connection.count`, `.max` | up-down counter | state |
 | | Go runtime memory and goroutines | standard | |
-| Background work | `larder.job.last_success.age` | gauge, s | `job` (`tag_watch`, `go_index`, `cleanup`) |
+| Background work | `larder.job.last_success.age` | gauge, s | `job` (`tag_watch`, `go_index`, `cleanup`, `sweep`) |
 
 Time to first byte is separate because the total time of a large layer mostly measures the client's connection. Splitting it by `cache` keeps slow upstreams from hiding a slow Larder.
 
@@ -408,18 +410,21 @@ An object is written in this order:
 
 Only `ready` objects are served or count as cached. A replica that dies on the way leaves a `writing` row and maybe an object with the name in that row. Nothing serves it, the next request for the content starts a new write, and cleanup can find it without listing the bucket. No `ready` row ever names an object that was not completely stored.
 
-An object that does not fit in one part of 16 MiB is a multipart upload. Its ID is saved in the object's row, with the time of its last part. An hour after that, any replica takes it for abandoned: it locks the row, aborts the upload, and deletes the object and the row. A writer that was only slow then fails instead of marking the object ready. Set a lifecycle rule on the bucket that aborts unfinished multipart uploads after a day, for a replica killed before it saved the ID.
+An object that does not fit in one part of 16 MiB is a multipart upload. Its ID is saved in the object's row, with the time of its last part. An hour after that, or after the start of a write without one, any replica takes it for abandoned: it locks the row, aborts the upload, and deletes the object and the row. A writer that was only slow then fails instead of marking the object ready, and deletes what it wrote. Set a lifecycle rule on the bucket that aborts unfinished multipart uploads after a day, for a replica killed before it saved the ID.
 
 ### Cleanup without breaking pushes
 
-1. A push stores its blob, then records it with a lease of 24 hours. Checking for a blob with HEAD, or mounting it, renews the lease if the caller may read it.
-2. Committing a manifest checks, in the same transaction, that every blob it names still exists. If not, it returns `MANIFEST_BLOB_UNKNOWN`, and the client uploads again.
-3. Cleanup removes a record only if nothing refers to it and its lease has ended, in one transaction.
-4. The object itself is deleted an hour later, so downloads in progress finish. A second push of the same content gets a new random name and cannot collide with the delete.
-5. A `writing` row older than any fetch may take is removed together with its object.
-6. Objects in the bucket with no row are deleted after 48 hours, and only if the database was not just restored.
+1. A push stores its blob, then records it with a lease of 24 hours. Checking for a blob with HEAD renews the lease, and mounting it gives the new repository its own, if the caller may read it.
+2. Committing a manifest checks, in the same transaction, that every blob it names still exists, and takes a shared lock on their rows and objects. If one is missing, it returns `MANIFEST_BLOB_UNKNOWN`, and the client uploads again. The names of the blobs are recorded with the manifest.
+3. Cleanup removes a blob's record only if no manifest of its repository names it and its lease has ended, in one transaction with an exclusive lock. It asks again once it has the lock, so exactly one of a commit and cleanup wins. Manifests are removed only when a client deletes them.
+4. An object that no repository has is marked: its row moves from `objects` to `removed_objects` in one transaction, under the same kind of lock. Nothing can refer to it from then on, because the foreign key has no row to point to. A second push of the same content gets a new random name and cannot collide with the delete.
+5. The object is deleted 6 hours after the mark. A download may take 5 hours, so those in progress finish. If a hosted repository ever had the object, it is deleted after 8 days, longer than snapshots are kept, so a restored database finds it.
+6. A `writing` row older than any fetch may take is removed together with its object, and an upload without a chunk for 24 hours with its segments.
+7. A daily listing notes objects that no row names, and deletes those it noted 48 hours ago.
 
-Cached items are evicted least recently used first when the cache passes its limit. Hosted images are never evicted. One replica at a time runs cleanup, under a lease in Postgres.
+Cached items are marked least recently used first when the cache passes its limit. Hosted images are never evicted. One replica at a time runs cleanup, under a lease in Postgres. The lease only saves work: every step is safe on several replicas at once.
+
+**A restored or empty database** does not know objects that are worth keeping. Every minute cleanup records a random name in Postgres and then writes it to the bucket, to `larder/turn`. If the bucket has a name the database does not know, the database is another one, or an older state of the same one. Unknown objects are then kept for 8 days from the last time this was seen. They are also kept while the database has no object at all.
 
 ### Uploads
 

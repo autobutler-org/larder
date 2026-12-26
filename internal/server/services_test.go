@@ -39,21 +39,25 @@ type services struct {
 	// a test about something else can pull at once.
 	ageGate config.AgeGate
 	trusted []string
-	npm     config.Packages
-	pub     config.Packages
-	golang  *config.Go
-	bucket  testenv.Bucket
+	// maxCache is the limit of the cache.
+	maxCache config.Bytes
+	npm      config.Packages
+	pub      config.Packages
+	golang   *config.Go
+	bucket   testenv.Bucket
 }
 
 func newServices(t *testing.T) services {
 	t.Helper()
-	s := services{hosted: []string{"ours/"}, databaseURL: testenv.Postgres(t), rootKey: filepath.Join(t.TempDir(), "root.key"), bucket: testenv.NewBucket(t)}
+	s := services{hosted: []string{"ours/"}, maxCache: config.DefaultMaxCacheBytes, databaseURL: testenv.Postgres(t), rootKey: filepath.Join(t.TempDir(), "root.key"), bucket: testenv.NewBucket(t)}
 	if err := keys.Generate(s.rootKey); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := db.Migrate(t.Context(), s.pool(t)); err != nil {
 		t.Fatal(err)
 	}
+	// A test that is about them starts the background jobs itself.
+	s.exec(t, "UPDATE jobs SET until = now() + interval '1 day'")
 	s.token, _ = s.create(t, "tester", auth.Access{Push: []string{"*"}}, time.Hour)
 	return s
 }
@@ -105,7 +109,7 @@ func (s services) config(t *testing.T, upstreams map[string]config.Upstream) con
 	}
 	return config.Config{
 		Database:   config.Database{URLFile: database},
-		Storage:    config.Storage{Endpoint: s.bucket.Endpoint, Region: "us-east-1", Bucket: s.bucket.Name, CredentialsFile: credentials},
+		Storage:    config.Storage{Endpoint: s.bucket.Endpoint, Region: "us-east-1", Bucket: s.bucket.Name, CredentialsFile: credentials, MaxCacheBytes: s.maxCache},
 		Encryption: config.Encryption{RootKeyFiles: []string{s.rootKey}},
 		AgeGate:    s.ageGate,
 		OCI:        config.OCI{Upstreams: upstreams, Trusted: s.trusted, Hosted: s.hosted, FreshFor: config.Duration(s.freshFor)},
