@@ -243,7 +243,8 @@ protects a pull by digest, and nothing protects a tag.
   a 429, or a 503 with `Retry-After`, no server asks that upstream for anything until the time is over: what
   `Retry-After` says, up to a day, or a minute without one.
 - **A layer is sent once all of it is verified,** so the first pull of a large one is silent until larder has it.
-  [design.md](design.md#pull-through) has what that means for Docker and containerd.
+  Docker waits. containerd gives up when that takes more than 30 seconds, and a pull works once larder has the layer.
+  [design.md](design.md#pull-through) has the measurements.
 
 An upstream may only redirect larder, or send it to a token endpoint, at a public address or at its own host and port.
 The upstream's own address in this file may be private. Credentials do not follow a redirect to another host.

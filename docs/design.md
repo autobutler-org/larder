@@ -158,7 +158,16 @@ Parsing is strict, and unknown keys are errors. `larder config check` validates 
 6. On a miss, start one fetch per item over all replicas. The one that fetches holds a claim in Postgres, as [Claims](#claims) describes. Other callers wait. The fetch continues if the first caller disconnects, up to a time limit.
 7. Encrypt the stream into the bucket while hashing the plaintext, in the order [Objects](#objects) describes. Compare the digest or checksum with the metadata. On a match, mark the object ready, then serve it. A mismatch is discarded and reported.
 
-Serving only after verification means no client gets unverified bytes, and nothing touches the disk. The cost is a delay on the first pull of a large layer. A 2 GiB test decides whether v1 needs streaming.
+Serving only after verification means no client gets unverified bytes, and nothing touches the disk. The cost is a delay on the first pull of a large layer.
+
+`make test/large-pull` measures that delay: an uncached 2 GiB layer from an upstream limited to 6 MB/s. Results from 2026-12-26:
+
+| Client | Result |
+| --- | --- |
+| Docker 29.4.2 | Waited, and finished after 6 minutes 28 seconds |
+| containerd 2.4.3, with `ctr` | Failed after 32 seconds. It waits 30 seconds for response headers |
+
+So v1 needs streaming, which [issue 27](https://github.com/autobutler-org/larder/issues/27) adds. Until then the containerd half of that test fails. The Kubernetes side of containerd was not measured. By default it also cancels a pull that makes no progress for 5 minutes.
 
 **When an upstream fails:** stale tags and listings are served for up to 7 days, with a `Warning` header and a log line, and stored files keep working. A caller waits at most 5 seconds when there is a stale copy. Upstream 429 responses are honored with `Retry-After`, by every replica and for the whole upstream. A confirmed 404 is remembered for one minute and ends a tag, and any other failure for 10 seconds.
 
