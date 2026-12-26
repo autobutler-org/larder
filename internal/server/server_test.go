@@ -344,14 +344,14 @@ func TestOnePullIsOneTrace(t *testing.T) {
 		{"saturation", "larder.storage.usage", []string{"kind", "cache"}, size},
 		{"latency", "larder.storage.operation.duration", []string{"backend", "bucket", "operation", "write", "result", "ok"}, 1},
 		{"latency", "larder.storage.operation.duration", []string{"backend", "postgres", "operation", "finish", "result", "ok"}, 1},
-		{"saturation", "larder.bucket.requests.limit", nil, 1},
+		{"saturation", "larder.storage.requests.limit", nil, 1},
 		{"saturation", "db.client.connection.max", nil, 1},
 	} {
 		if got := c.sum(check.metric, check.labels...); got < check.atLeast {
 			t.Errorf("%s: %s%v = %v, want at least %v", check.signal, check.metric, check.labels, got, check.atLeast)
 		}
 	}
-	for _, idle := range []string{"http.server.active_requests", "larder.fetches.active", "larder.bucket.requests.active"} {
+	for _, idle := range []string{"http.server.active_requests", "larder.fetches.active", "larder.storage.requests.active"} {
 		if _, ok := c.metrics[idle]; !ok || c.sum(idle) != 0 {
 			t.Errorf("saturation: %s = %v after the pull, want it exported as 0", idle, c.sum(idle))
 		}

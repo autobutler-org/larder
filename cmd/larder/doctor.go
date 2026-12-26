@@ -9,16 +9,20 @@ import (
 	"time"
 
 	"github.com/autobutler-org/larder/internal/agegate"
+	"github.com/autobutler-org/larder/internal/config"
 	"github.com/autobutler-org/larder/internal/db"
 	"github.com/autobutler-org/larder/internal/replica"
+	"github.com/autobutler-org/larder/internal/store"
 )
 
 func doctorCommand() command {
 	return command{
 		name:    "doctor",
-		summary: "Check that every running server uses this configuration.",
-		about: `Check the configuration file, the exceptions file and the database, and that
-every running server uses exactly these two files. The exit code is 1 if not.
+		summary: "Check the bucket, and that every running server uses this configuration.",
+		about: `Check the configuration file, the exceptions file, the database and the bucket,
+and that every running server uses exactly these two files. The exit code is 1
+if not. In the bucket doctor lists, writes, reads and deletes an object of its
+own, and names the permission that is missing.
 
 After a change to the exceptions file, send SIGHUP to each server and run larder
 doctor --wait-config. It returns once all of them use the new file. A server
@@ -32,7 +36,12 @@ that finds the file invalid keeps its previous rules and logs why.`,
 				if *wait {
 					limit = *timeout
 				}
-				if err := checkServers(ctx, *path, limit, stdout); err != nil {
+				cfg, err := loadConfig(*path)
+				if err == nil {
+					// Both, so that one run shows everything there is to fix.
+					err = errors.Join(checkBucket(ctx, cfg, stdout), checkServers(ctx, cfg, limit, stdout))
+				}
+				if err != nil {
 					fmt.Fprintf(stderr, "larder: %v\n", err)
 					return 1
 				}
@@ -42,13 +51,17 @@ that finds the file invalid keeps its previous rules and logs why.`,
 	}
 }
 
-// checkServers compares the running servers with the files path names. It
-// gives them until limit to agree.
-func checkServers(ctx context.Context, path string, limit time.Duration, stdout io.Writer) error {
-	cfg, err := loadConfig(path)
-	if err != nil {
+func checkBucket(ctx context.Context, cfg config.Config, stdout io.Writer) error {
+	if err := store.CheckBucket(ctx, cfg.Storage); err != nil {
 		return err
 	}
+	fmt.Fprintf(stdout, "the bucket %s can be listed, written, read and deleted from\n", cfg.Storage.Bucket)
+	return nil
+}
+
+// checkServers compares the running servers with cfg and the exceptions file
+// it names. It gives them until limit to agree.
+func checkServers(ctx context.Context, cfg config.Config, limit time.Duration, stdout io.Writer) error {
 	pool, err := db.Open(ctx, cfg.Database.URLFile)
 	if err != nil {
 		return err

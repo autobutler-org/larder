@@ -6,6 +6,7 @@ package oci
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"regexp"
@@ -84,7 +85,7 @@ func cutLast(s, sep string) (before, after string, found bool) {
 	return s[:i], s[i+len(sep):], true
 }
 
-type lookup func(ctx context.Context, upstreamName, repository, reference string) (*store.Content, bool, error)
+type lookup func(ctx context.Context, upstreamName, repository, reference string, whole bool) (*store.Content, bool, error)
 
 // serve answers with what find returns for name, whose first segment is the
 // upstream.
@@ -100,7 +101,13 @@ func serve(w http.ResponseWriter, r *http.Request, gate *login.Gate, name, refer
 	if !gate.CanRead(w, r, name) {
 		return
 	}
-	content, cached, err := find(r.Context(), upstreamName, repository, reference)
+	if strings.Contains(r.Header.Get("Range"), ",") {
+		// For several ranges net/http reads from a goroutine that can outlive
+		// the request, and so the content. No registry client asks for them.
+		r.Header.Del("Range")
+	}
+	whole := r.Method == http.MethodGet && r.Header.Get("Range") == ""
+	content, cached, err := find(r.Context(), upstreamName, repository, reference, whole)
 	if errors.Is(err, registry.ErrUnknownUpstream) {
 		login.Fail(w, http.StatusNotFound, "NAME_UNKNOWN", "larder has no upstream of that name; the first path segment must be one from oci.upstreams")
 		return
@@ -152,12 +159,7 @@ func serve(w http.ResponseWriter, r *http.Request, gate *login.Gate, name, refer
 	h.Set("Docker-Content-Digest", content.Digest)
 	h.Set("ETag", `"`+content.Digest+`"`)
 	h.Set("X-Content-Type-Options", "nosniff")
-	if strings.Contains(r.Header.Get("Range"), ",") {
-		// For several ranges net/http reads from a goroutine that can outlive
-		// the request, and so the content. No registry client asks for them.
-		r.Header.Del("Range")
-	}
-	stored := &checkedReader{ReadSeeker: content}
+	stored := &checkedReader{Content: content, header: h}
 	http.ServeContent(w, r, "", time.Time{}, stored)
 	if stored.err != nil {
 		// The answer is cut short, and net/http closes the connection because
@@ -166,14 +168,24 @@ func serve(w http.ResponseWriter, r *http.Request, gate *login.Gate, name, refer
 	}
 }
 
-// checkedReader remembers a read error, which http.ServeContent drops.
+// checkedReader remembers a read error, which http.ServeContent drops. Before
+// the first read it passes on where the range ends that ServeContent chose.
 type checkedReader struct {
-	io.ReadSeeker
-	err error
+	*store.Content
+	header http.Header
+	begun  bool
+	err    error
 }
 
 func (c *checkedReader) Read(p []byte) (int, error) {
-	n, err := c.ReadSeeker.Read(p)
+	if !c.begun {
+		c.begun = true
+		var first, last int64
+		if _, err := fmt.Sscanf(c.header.Get("Content-Range"), "bytes %d-%d/", &first, &last); err == nil {
+			c.Until(last + 1)
+		}
+	}
+	n, err := c.Content.Read(p)
 	if err != nil && !errors.Is(err, io.EOF) {
 		c.err = err
 	}

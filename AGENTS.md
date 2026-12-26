@@ -22,7 +22,8 @@ internal/agegate/ the age decision, a pure function, and the exceptions file; no
 internal/registry/ the pull-through cache: age gate, store, then upstream, verify, store, serve; no HTTP serving
 internal/upstream/ requests to a remote registry, and its login (go-containerregistry); no digests, no storage
 internal/store/   stored content: encrypted objects in the bucket and their rows in Postgres, and the order both are written in;
-                  also the signed records of when a manifest was first seen (seen.go)
+                  the bucket's limits, retries, uploads and doctor check (bucket.go); also the signed records of when a
+                  manifest was first seen (seen.go)
 internal/replica/ which configuration each running server uses; no server acts on it
 internal/keys/    the root key file, and the secrets in Postgres that are encrypted to it; no database access
 internal/db/      the Postgres pool, migrations/ and the sqlc output of sql/queries/; no rules

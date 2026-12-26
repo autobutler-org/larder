@@ -9,6 +9,28 @@ import (
 	"context"
 )
 
+const abandonedUpload = `-- name: AbandonedUpload :one
+SELECT name, upload_id::text AS upload_id FROM objects
+WHERE state = 'writing' AND upload_id IS NOT NULL AND upload_seen_at < now() - interval '1 hour'
+ORDER BY upload_seen_at LIMIT 1
+FOR UPDATE SKIP LOCKED
+`
+
+type AbandonedUploadRow struct {
+	Name     string
+	UploadID string
+}
+
+// Locks the row, so its writer can no longer finish, and skips one that another
+// server is removing. A part may take 30 minutes to arrive: that is how long a
+// fetch may take.
+func (q *Queries) AbandonedUpload(ctx context.Context) (AbandonedUploadRow, error) {
+	row := q.db.QueryRow(ctx, abandonedUpload)
+	var i AbandonedUploadRow
+	err := row.Scan(&i.Name, &i.UploadID)
+	return i, err
+}
+
 const beginObject = `-- name: BeginObject :exec
 INSERT INTO objects (name, digest, data_key) VALUES ($1, $2, $3)
 `
@@ -108,6 +130,24 @@ func (q *Queries) FinishObject(ctx context.Context, arg FinishObjectParams) erro
 		arg.Name,
 	)
 	return err
+}
+
+const keepUpload = `-- name: KeepUpload :execrows
+UPDATE objects SET upload_id = $1::text, upload_seen_at = now() WHERE name = $2 AND state = 'writing'
+`
+
+type KeepUploadParams struct {
+	UploadID string
+	Name     string
+}
+
+// Records the multipart upload of an object, and later that it goes on.
+func (q *Queries) KeepUpload(ctx context.Context, arg KeepUploadParams) (int64, error) {
+	result, err := q.db.Exec(ctx, keepUpload, arg.UploadID, arg.Name)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const lockDigest = `-- name: LockDigest :exec

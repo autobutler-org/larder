@@ -104,7 +104,7 @@ func TestRepositoryCannotBeMappedToAnothersContent(t *testing.T) {
 				}
 			}
 			attack.do(t, s, exec, copyObject)
-			opened, err := s.Get(t.Context(), keyFor("mine", attack.digest))
+			opened, err := s.Get(t.Context(), keyFor("mine", attack.digest), true)
 			if err == nil {
 				got, _ := io.ReadAll(opened)
 				_ = opened.Close()

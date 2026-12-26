@@ -38,14 +38,17 @@ func TestSizesAndRanges(t *testing.T) {
 	s, _ := newStore(t)
 	for _, size := range []int{0, 1, chunkSize - 1, chunkSize, chunkSize + 1, 3 * chunkSize, headSize, headSize + 5, 5*chunkSize + 7} {
 		content := randomBytes(size)
-		opened, err := s.Get(t.Context(), save(t, s, content))
-		if err != nil {
-			t.Fatalf("%d bytes: %v", size, err)
+		key := save(t, s, content)
+		for _, whole := range []bool{true, false} {
+			opened, err := s.Get(t.Context(), key, whole)
+			if err != nil {
+				t.Fatalf("%d bytes: %v", size, err)
+			}
+			if err := iotest.TestReader(opened, content); err != nil {
+				t.Errorf("%d bytes, whole %v: %v", size, whole, err)
+			}
+			_ = opened.Close()
 		}
-		if err := iotest.TestReader(opened, content); err != nil {
-			t.Errorf("%d bytes: %v", size, err)
-		}
-		_ = opened.Close()
 	}
 }
 
@@ -56,7 +59,7 @@ func TestObjectReplacedWhileReadIsDamage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	opened, err := s.Get(t.Context(), save(t, s, randomBytes(1<<20)))
+	opened, err := s.Get(t.Context(), save(t, s, randomBytes(1<<20)), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,7 +179,7 @@ func TestRootKeyMustOpenTheDataKeys(t *testing.T) {
 	if _, err := open(t, alone); err == nil || !strings.Contains(err.Error(), "recovery key cannot stand in") {
 		t.Errorf("a recovery key as the root key gave %v, want it refused", err)
 	}
-	if opened, err := s.Get(t.Context(), key); err != nil {
+	if opened, err := s.Get(t.Context(), key, true); err != nil {
 		t.Errorf("after the data key was wrapped again: %v", err)
 	} else {
 		_ = opened.Close()
@@ -247,7 +250,7 @@ func BenchmarkGiB(b *testing.B) {
 	b.Run("get", func(b *testing.B) {
 		b.SetBytes(gibibyte)
 		for b.Loop() {
-			opened, err := s.Get(b.Context(), content)
+			opened, err := s.Get(b.Context(), content, true)
 			if err != nil {
 				b.Fatal(err)
 			}

@@ -143,6 +143,8 @@ type link struct {
 	conns map[net.Conn]bool
 	// Set by hook.
 	before, after func(*http.Request)
+	// Set by answer.
+	instead func(http.ResponseWriter, *http.Request) bool
 }
 
 func (l *link) set(down bool) {
@@ -169,6 +171,21 @@ func (l *link) hooks() (before, after func(*http.Request)) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.before, l.after
+}
+
+// answer sets what answers a request in place of the bucket when it returns
+// true.
+func (l *link) answer(instead func(http.ResponseWriter, *http.Request) bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.instead = instead
+}
+
+func (l *link) answers(w http.ResponseWriter, r *http.Request) bool {
+	l.mu.Lock()
+	instead := l.instead
+	l.mu.Unlock()
+	return instead != nil && instead(w, r)
 }
 
 func (l *link) isDown() bool {
@@ -254,6 +271,9 @@ func (s services) linked(t *testing.T) (services, links) {
 		}
 		if k.bucket.isDown() {
 			panic(http.ErrAbortHandler)
+		}
+		if k.bucket.answers(w, r) {
+			return
 		}
 		proxy.ServeHTTP(w, r)
 		if after != nil {

@@ -24,7 +24,7 @@ down never delays a request; larder drops data and logs a warning. JSON logs go 
 | `http.server.request.duration` | histogram | `http.request.method`, `http.response.status_code`, `http.route`, `url.scheme` | Latency: whole requests, in seconds |
 | `larder.request.time_to_first_byte` | histogram | `protocol`, `cache`, `outcome` | Latency: until the answer starts, in seconds |
 | `http.client.request.duration` | histogram | `upstream`, `http.request.method`, `http.response.status_code`, `error.type` | Latency: requests to upstreams with their bodies, in seconds. Logins count too. Requests to an issuer of `auth.issuers` carry its name as `upstream` |
-| `larder.storage.operation.duration` | histogram | `backend`, `operation`, `result` | Latency: `backend` is `postgres` (`login`, `now`, `remember`, `tag`, `lineage`, `find`, `begin`, `finish`, `forget`, `measure`) or `bucket` (`open`, `write`, `delete`). `write` includes waiting for the upstream. `result` is `ok`, `error` or `canceled`, in seconds |
+| `larder.storage.operation.duration` | histogram | `backend`, `operation`, `result` | Latency: `backend` is `postgres` (`login`, `now`, `remember`, `tag`, `lineage`, `find`, `begin`, `finish`, `upload`, `forget`, `measure`) or `bucket` (`open`, `write`, `delete`). `write` includes waiting for the upstream, and `delete` aborting a multipart upload. `result` is `ok`, `error` or `canceled`, in seconds |
 | `larder.requests` | counter | `protocol`, `operation`, `cache`, `outcome` | Traffic and errors: registry requests by how they ended |
 | `larder.transfer` | counter | `protocol`, `direction` | Traffic: bytes `to_client` and `from_upstream` |
 | `larder.integrity.failures` | counter | `source` | Errors: content from `upstream` that did not match its digest, or an object from `storage` or its database row that is not what larder wrote |
@@ -34,8 +34,12 @@ down never delays a request; larder drops data and logs a warning. JSON logs go 
 | `http.server.active_requests` | updowncounter | `http.request.method`, `url.scheme` | Saturation: requests in progress |
 | `larder.fetches.active` | updowncounter | `upstream` | Saturation: fetches in progress |
 | `larder.storage.usage` | gauge | `kind` | Saturation: bytes of `cache` objects in the bucket. Every server reports the same number, so take the maximum and never the sum |
-| `larder.bucket.requests.active` | updowncounter | | Saturation: requests to the bucket in progress or waiting for a connection |
-| `larder.bucket.requests.limit` | updowncounter | | Saturation: the most requests to the bucket at once. More than this wait |
+| `larder.storage.requests.active` | updowncounter | | Saturation: requests to the bucket in progress |
+| `larder.storage.requests.waiting` | updowncounter | | Saturation: requests to the bucket that wait for others to end |
+| `larder.storage.requests.limit` | updowncounter | | Saturation: the most requests to the bucket at once |
+| `larder.storage.throttled` | counter | | Errors: requests the bucket refused with 503 or 429. Larder tries them again, so a few cause no failed request |
+| `larder.transfers.active` | updowncounter | `direction` | Saturation: objects being stored (`upload`, without manifests) or served (`download`) |
+| `larder.transfers.limit` | updowncounter | `direction` | Saturation: the most of them at once |
 | `db.client.connection.count` | updowncounter | `db.client.connection.pool.name`, `db.client.connection.state` | Saturation: database connections, `used` or `idle` |
 | `db.client.connection.max` | updowncounter | `db.client.connection.pool.name` | Saturation: the most connections allowed |
 | `go.memory.used` | updowncounter | `go.memory.type` | Saturation: memory the Go runtime uses |

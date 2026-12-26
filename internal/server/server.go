@@ -24,6 +24,9 @@ import (
 	"github.com/autobutler-org/larder/internal/telemetry"
 )
 
+// abortInterval is how often a server looks for uploads others left unfinished.
+const abortInterval = 10 * time.Minute
+
 // Server is a ready http.Handler and what it must close.
 type Server struct {
 	http.Handler
@@ -37,7 +40,7 @@ type Server struct {
 	mu   sync.Mutex
 	hash string
 	stop context.CancelFunc
-	done chan struct{}
+	done sync.WaitGroup
 }
 
 // New connects to the database and the bucket and returns a server for cfg.
@@ -85,7 +88,7 @@ func New(ctx context.Context, cfg config.Config, tel *telemetry.Telemetry) (*Ser
 		})
 	}
 	mux.Handle("GET /v1/larder/health", gate.Require(health(st)))
-	s := &Server{Handler: tel.Middleware(mux), cfg: cfg, store: st, reg: reg, tel: tel, id: rand.Text(), done: make(chan struct{})}
+	s := &Server{Handler: tel.Middleware(mux), cfg: cfg, store: st, reg: reg, tel: tel, id: rand.Text()}
 	err = s.announce(ctx, hash)
 	if err == nil {
 		err = tel.WatchReplicas(db.New(st.Database()).CountConfigs)
@@ -96,7 +99,8 @@ func New(ctx context.Context, cfg config.Config, tel *telemetry.Telemetry) (*Ser
 	}
 	running, stop := context.WithCancel(context.WithoutCancel(ctx))
 	s.stop = stop
-	go s.keepAnnouncing(running)
+	s.done.Go(func() { s.keepAnnouncing(running) })
+	s.done.Go(func() { s.keepAborting(running) })
 	return s, nil
 }
 
@@ -143,7 +147,6 @@ func (s *Server) announce(ctx context.Context, hash string) error {
 }
 
 func (s *Server) keepAnnouncing(ctx context.Context) {
-	defer close(s.done)
 	ticker := time.NewTicker(replica.Interval)
 	defer ticker.Stop()
 	for {
@@ -154,6 +157,26 @@ func (s *Server) keepAnnouncing(ctx context.Context) {
 			if err := s.announce(ctx, ""); err != nil && ctx.Err() == nil {
 				s.tel.Logger().WarnContext(ctx, "larder tries again shortly", "err", err)
 			}
+		}
+	}
+}
+
+// keepAborting removes the uploads other servers left unfinished.
+func (s *Server) keepAborting(ctx context.Context) {
+	ticker := time.NewTicker(abortInterval)
+	defer ticker.Stop()
+	for {
+		n, err := s.store.AbortAbandoned(ctx)
+		if n > 0 {
+			s.tel.Logger().InfoContext(ctx, "aborted uploads a killed server left", "uploads", n)
+		}
+		if err != nil && ctx.Err() == nil {
+			s.tel.Logger().WarnContext(ctx, "larder tries again later", "err", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
 		}
 	}
 }
@@ -179,7 +202,7 @@ func health(st *store.Store) http.HandlerFunc {
 // and telemetry is shut down, which reads the connection counts once more.
 func (s *Server) Close() {
 	s.stop()
-	<-s.done
+	s.done.Wait()
 	// If this fails, the others take it as gone in a minute.
 	_ = replica.Leave(context.Background(), s.store.Database(), s.id)
 	s.store.Close()

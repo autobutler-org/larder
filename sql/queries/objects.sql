@@ -40,3 +40,16 @@ DELETE FROM objects WHERE name = $1;
 
 -- name: TotalSize :one
 SELECT coalesce(sum(size), 0)::bigint FROM objects WHERE state = 'ready';
+
+-- name: KeepUpload :execrows
+-- Records the multipart upload of an object, and later that it goes on.
+UPDATE objects SET upload_id = sqlc.arg(upload_id)::text, upload_seen_at = now() WHERE name = sqlc.arg(name) AND state = 'writing';
+
+-- name: AbandonedUpload :one
+-- Locks the row, so its writer can no longer finish, and skips one that another
+-- server is removing. A part may take 30 minutes to arrive: that is how long a
+-- fetch may take.
+SELECT name, upload_id::text AS upload_id FROM objects
+WHERE state = 'writing' AND upload_id IS NOT NULL AND upload_seen_at < now() - interval '1 hour'
+ORDER BY upload_seen_at LIMIT 1
+FOR UPDATE SKIP LOCKED;
