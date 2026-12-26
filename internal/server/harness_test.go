@@ -67,9 +67,14 @@ func newUpstream(t *testing.T) *fakeUpstream {
 // recorded side.
 func (f *fakeUpstream) push(t *testing.T, repository string, img v1.Image) {
 	t.Helper()
+	f.pushTag(t, repository, "latest", img)
+}
+
+func (f *fakeUpstream) pushTag(t *testing.T, repository, tag string, img v1.Image) {
+	t.Helper()
 	direct := httptest.NewServer(f.backend)
 	defer direct.Close()
-	ref, err := name.ParseReference(strings.TrimPrefix(direct.URL, "http://") + "/" + repository + ":latest")
+	ref, err := name.ParseReference(strings.TrimPrefix(direct.URL, "http://") + "/" + repository + ":" + tag)
 	if err != nil {
 		t.Fatal(err)
 	}

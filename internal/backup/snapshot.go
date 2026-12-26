@@ -21,7 +21,7 @@ import (
 // A snapshot is an age file. Inside are lines of JSON and the tables as COPY
 // writes them:
 //
-//	{"format":1,"schema":9,"taken":"…"}
+//	{"format":1,"schema":10,"taken":"…"}
 //	{"table":"data_keys","columns":["id",…]}
 //	<length><bytes> … <length 0>
 //	… more tables …
@@ -58,6 +58,9 @@ func tables() []table {
 		{"hosted_tags", ""},
 		{"hosted_referrers", ""},
 		{"go_versions", ""},
+		{"sightings", ""},
+		{"repositories", ""},
+		{"watched_tags", ""},
 	}
 }
 

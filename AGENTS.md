@@ -23,12 +23,14 @@ internal/goindex/ reads the Go index, which says when each module version was re
 internal/npm/     the HTTP handlers for the npm registry API; no caching rules
 internal/agegate/ the age decision, a pure function, and the exceptions file; no clock, no storage
 internal/registry/ the pull-through cache: age gate, store, then upstream, verify, store, serve; npm.go and
-                  packument.go do it for packages; also which names are hosted, and the rules for pushed manifests;
-                  no HTTP serving
-internal/upstream/ requests to a remote registry, and its login (go-containerregistry); npm.go for npm; no digests, no storage
+                  packument.go do it for packages; the hourly tag watch (watch.go); also which names are hosted, and the
+                  rules for pushed manifests; no HTTP serving
+internal/upstream/ requests to a remote registry, and its login (go-containerregistry), and to Docker Hub's API for push
+                  times (tags.go); npm.go for npm; no digests, no storage
 internal/store/   stored content: encrypted objects in the bucket and their rows in Postgres, and the order both are written in;
                   the bucket's limits, retries, uploads and doctor check (bucket.go); the signed records of when a manifest was
-                  first seen (seen.go); uploads that span requests, tags and referrers of hosted repositories; key rotation (rotate.go)
+                  first seen (seen.go) and what the tag watch noted (watch.go); uploads that span requests, tags and
+                  referrers of hosted repositories; key rotation (rotate.go)
 internal/backup/  snapshots of the database and copies of hosted objects in a second bucket, and restoring them; a new table
                   goes into tables or leftOut in snapshot.go
 internal/replica/ which configuration each running server uses; no server acts on it, but key rotation asks it first

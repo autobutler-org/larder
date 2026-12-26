@@ -447,6 +447,7 @@ func TestCatalog(t *testing.T) {
 	l.get(t, "/v2/a.io/r/blobs/"+digest)
 	l.get(t, "/v2/", "Authorization", "Bearer nonsense")
 	l.pushBlob(t, "ours/app", []byte("pushed"))
+	l.watch(t)
 	l.flush(t)
 
 	raw, err := os.ReadFile("../../docs/observability.md")
@@ -533,6 +534,8 @@ func TestSecretsAreNotExported(t *testing.T) {
 		"signed url":       "canary-signed-url",
 		"signed url, down": "canary-signed-down",
 		"upstream error":   "canary-body-of-an-error",
+		"signed list":      "canary-signed-list",
+		"signed hub":       "canary-signed-hub",
 		"root key":         strings.TrimSpace(backing.rootKeyText(t)),
 		"any age key":      "AGE-SECRET-KEY-",
 	}
@@ -561,6 +564,9 @@ func TestSecretsAreNotExported(t *testing.T) {
 		case r.URL.Path == "/layer":
 			_, _ = w.Write(content)
 			return true
+		case strings.HasSuffix(r.URL.Path, "/tags/list"):
+			http.Redirect(w, r, down.URL+"/list?sig="+secrets["signed list"], http.StatusTemporaryRedirect)
+			return true
 		case strings.HasSuffix(r.URL.Path, "/blobs/"+digest):
 			http.Redirect(w, r, up.URL+"/layer?sig="+secrets["signed url"], http.StatusTemporaryRedirect)
 			return true
@@ -587,7 +593,11 @@ func TestSecretsAreNotExported(t *testing.T) {
 	packages := newNPMRegistry(t)
 	packages.publish("r", "1.0.0", 30*day)
 	backing.npm = config.NPM{URL: packages.URL}
-	l := backing.start(t, map[string]config.Upstream{"a.io": {URL: up.URL, CredentialsFile: credentials}})
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, down.URL+"/hub?sig="+secrets["signed hub"], http.StatusTemporaryRedirect)
+	}))
+	defer hub.Close()
+	l := backing.start(t, map[string]config.Upstream{"a.io": {URL: up.URL, CredentialsFile: credentials, HubURL: hub.URL}})
 	l.readTo(t, modules)
 	header := []string{
 		"Authorization", "Basic " + base64.StdEncoding.EncodeToString([]byte("dana:"+secrets["static token"])),
@@ -626,6 +636,14 @@ func TestSecretsAreNotExported(t *testing.T) {
 			if bytes.Contains(body, []byte(secret)) {
 				t.Errorf("%s: the answer holds the %s", path, name)
 			}
+		}
+	}
+	up.push(t, "team/app", img)
+	l.get(t, "/v2/a.io/team/app/manifests/latest"+suffix, header...)
+	l.watch(t)
+	for _, line := range []string{"could not be watched", "Docker Hub did not say"} {
+		if !strings.Contains(l.logs.String(), line) {
+			t.Errorf("nothing was logged with %q", line)
 		}
 	}
 	pushed := []byte(secrets["pushed bytes"])

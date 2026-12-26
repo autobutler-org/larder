@@ -249,6 +249,7 @@ const memoryLimit = 640 << 20
 func TestSixteenLargeUploadsStayWithinMemory(t *testing.T) {
 	var mu sync.Mutex
 	var received int64
+	stored := map[string]bool{}
 	sink := testenv.NewBucket(t).Through(t, func(w http.ResponseWriter, r *http.Request) bool {
 		query := r.URL.Query()
 		switch {
@@ -260,8 +261,20 @@ func TestSixteenLargeUploadsStayWithinMemory(t *testing.T) {
 			w.Header().Set("ETag", `"0"`)
 			return true
 		case r.Method == http.MethodPost && query.Has("uploadId"):
+			mu.Lock()
+			stored[r.URL.Path] = true
+			mu.Unlock()
 			_, _ = io.WriteString(w, `<CompleteMultipartUploadResult><Bucket>b</Bucket><ETag>"0"</ETag></CompleteMultipartUploadResult>`)
 			return true
+		case r.Method == http.MethodHead:
+			// All have one digest, so each save looks for what another stored.
+			mu.Lock()
+			defer mu.Unlock()
+			if stored[r.URL.Path] {
+				w.Header().Set("ETag", `"0"`)
+				w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
+			}
+			return stored[r.URL.Path]
 		}
 		return false
 	})

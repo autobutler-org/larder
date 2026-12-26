@@ -5,7 +5,6 @@ import (
 	"errors"
 	"math"
 	"slices"
-	"strconv"
 	"time"
 
 	"github.com/autobutler-org/larder/internal/db"
@@ -28,11 +27,11 @@ type Manifest struct {
 }
 
 func manifestFields(key Key, m Manifest) []string {
-	return append([]string{"manifest", key.Upstream, key.Repository, m.Digest, strconv.FormatInt(m.FirstSeen.UnixMicro(), 10), m.Subject}, m.Children...)
+	return append([]string{"manifest", key.Upstream, key.Repository, m.Digest, micros(m.FirstSeen), m.Subject}, m.Children...)
 }
 
 func tagFields(key Key, tag, digest string, at time.Time) []string {
-	return []string{"tag", key.Upstream, key.Repository, tag, digest, strconv.FormatInt(at.UnixMicro(), 10)}
+	return []string{"tag", key.Upstream, key.Repository, tag, digest, micros(at)}
 }
 
 // signers opens the data keys that signed rows, each once.
@@ -116,33 +115,62 @@ func (s *Store) Remember(ctx context.Context, key Key, m Manifest) error {
 	})
 }
 
-// Lineage returns the time, and what larder remembers of digests in key's
-// repository, of every manifest that names them, directly or not, and of the
-// images those describe. A record larder did not write is reported and left
-// out.
+// Lineage is what larder remembers of some digests in one repository.
+type Lineage struct {
+	Now time.Time
+	// Seen has the digests themselves, every manifest that names them, directly
+	// or not, and the images those describe.
+	Seen []Manifest
+	// Sighted says since when each of all these is known to exist, if larder
+	// learned that in another way than by reading it. See Sight.
+	Sighted map[string]time.Time
+}
+
+// Lineage returns what larder remembers of digests in key's repository. A
+// record larder did not write is reported and left out.
 //
 // ponytail: reads every manifest of the repository that shares the layer.
 // Look for one that is old enough first if a repository ever has thousands.
-func (s *Store) Lineage(ctx context.Context, key Key, digests ...string) (now time.Time, seen []Manifest, err error) {
-	var damaged []string
-	err = s.signing(ctx, "lineage", func(ctx context.Context, q *db.Queries, k *signers) (database, _ error) {
-		if now, database = q.Now(ctx); database != nil {
+func (s *Store) Lineage(ctx context.Context, key Key, digests ...string) (Lineage, error) {
+	line := Lineage{Sighted: map[string]time.Time{}}
+	var damaged, damagedSightings []string
+	err := s.signing(ctx, "lineage", func(ctx context.Context, q *db.Queries, k *signers) (database, _ error) {
+		if line.Now, database = q.Now(ctx); database != nil {
 			return database, nil
 		}
 		rows, err := q.Lineage(ctx, db.LineageParams{Digests: digests, Upstream: key.Upstream, Repository: key.Repository})
 		if err != nil {
 			return err, nil
 		}
+		all := slices.Clone(digests)
 		for _, row := range rows {
+			all = append(all, row.Digest)
 			signer, err := k.open(row.DataKey)
 			if err != nil {
 				return nil, err
 			}
 			m := Manifest{row.Digest, row.FirstSeen, row.Children, row.Subject}
 			if signer.Signed(row.Mac, manifestFields(key, m)...) {
-				seen = append(seen, m)
+				line.Seen = append(line.Seen, m)
 			} else {
 				damaged = append(damaged, m.Digest)
+			}
+		}
+		sightings, err := q.Sightings(ctx, db.SightingsParams{Upstream: key.Upstream, Repository: key.Repository, Digests: all})
+		if err != nil {
+			return err, nil
+		}
+		for _, row := range sightings {
+			signer, err := k.open(row.DataKey)
+			if err != nil {
+				return nil, err
+			}
+			of := key
+			of.Digest = row.Digest
+			if signer.Signed(row.Mac, sightingFields(of, row.SeenAt)...) {
+				line.Sighted[row.Digest] = row.SeenAt
+			} else {
+				damagedSightings = append(damagedSightings, row.Digest)
 			}
 		}
 		return nil, nil
@@ -150,7 +178,10 @@ func (s *Store) Lineage(ctx context.Context, key Key, digests ...string) (now ti
 	for _, digest := range damaged {
 		s.reportRow(ctx, key, "manifests", digest)
 	}
-	return now, seen, err
+	for _, digest := range damagedSightings {
+		s.reportRow(ctx, key, "sightings", digest)
+	}
+	return line, err
 }
 
 // Tag returns every digest the tag item names was seen to point to, the latest

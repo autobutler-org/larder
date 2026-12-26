@@ -112,6 +112,10 @@ test/conformance: ## Run the OCI distribution conformance suite against larder (
 		$(GO) -C "$$dir" test -c -o "$(CURDIR)/build/conformance.test" .
 	LARDER_TEST_CONFORMANCE='$(CURDIR)/build/conformance.test' LARDER_TEST_DATABASE_URL='$(TEST_DATABASE_URL)' LARDER_TEST_S3_URL='$(TEST_S3_URL)' $(GO) test -count=1 -run TestConformance ./internal/server
 
+.PHONY: test/docker-hub
+test/docker-hub: ## Check against Docker Hub itself that the tag watch uses no pulls (needs the network, no Docker)
+	LARDER_TEST_DOCKER_HUB=1 $(GO) test -v -count=1 -run TestDockerHubCountsNoPulls ./internal/upstream
+
 .PHONY: test/large-pull
 test/large-pull: ## Pull an uncached 2 GiB layer from a slow upstream with Docker and containerd, in about 7 minutes (Linux only, after make services/up)
 	[ "$$(uname)" = Linux ] || { echo "This needs a Docker daemon and containerd on this machine. Run it on Linux, or in CI: gh workflow run check.yml --ref <branch>"; exit 1; }
