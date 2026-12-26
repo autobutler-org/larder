@@ -24,9 +24,9 @@ down never delays a request; larder drops data and logs a warning. JSON logs go 
 | `http.server.request.duration` | histogram | `http.request.method`, `http.response.status_code`, `http.route`, `url.scheme` | Latency: whole requests, in seconds |
 | `larder.request.time_to_first_byte` | histogram | `protocol`, `cache`, `outcome` | Latency: until the answer starts, in seconds |
 | `http.client.request.duration` | histogram | `upstream`, `http.request.method`, `http.response.status_code`, `error.type` | Latency: requests to upstreams with their bodies, in seconds. Logins count too. Requests to an issuer of `auth.issuers` carry its name as `upstream` |
-| `larder.storage.operation.duration` | histogram | `backend`, `operation`, `result` | Latency: `backend` is `postgres` (`login`, `now`, `remember`, `tag`, `lineage`, `find`, `find_pause`, `claim`, `renew`, `release`, `fail`, `confirm`, `pause`, `begin`, `finish`, `upload`, `forget`, `measure`) or `bucket` (`open`, `write`, `delete`). `write` includes waiting for the upstream, and `delete` aborting a multipart upload. `result` is `ok`, `error` or `canceled`, in seconds |
+| `larder.storage.operation.duration` | histogram | `backend`, `operation`, `result` | Latency: `backend` is `postgres` (`login`, `now`, `remember`, `tag`, `lineage`, `find`, `find_pause`, `claim`, `renew`, `release`, `fail`, `confirm`, `pause`, `begin`, `finish`, `upload`, `forget`, `measure`, `mount`, `list`, `remove`, and `upload_begin`, `upload_find`, `upload_append`, `upload_segments`, `upload_end`) or `bucket` (`open`, `check`, `write`, `delete`). `write` includes waiting for the upstream or the client, and `delete` aborting a multipart upload. `result` is `ok`, `error` or `canceled`, in seconds |
 | `larder.requests` | counter | `protocol`, `operation`, `cache`, `outcome`, `upstream` | Traffic and errors: registry requests by how they ended. `upstream` is there only with the outcome `upstream_error`, to tell which one fails |
-| `larder.transfer` | counter | `protocol`, `direction` | Traffic: bytes `to_client` and `from_upstream` |
+| `larder.transfer` | counter | `protocol`, `direction` | Traffic: bytes `to_client`, `from_client` and `from_upstream` |
 | `larder.integrity.failures` | counter | `source` | Errors: content from `upstream` that did not match its digest, or an object from `storage` or its database row that is not what larder wrote |
 | `larder.age_gate.decisions` | counter | `protocol`, `decision`, `mode` | Errors: one per request the age gate decided about. `decision` is `allow`, `exception` (allowed by the exceptions file), `refuse` (too young, or first seen at an unknown time) or `deny` (by the exceptions file). `mode` is `enforce` or `observe`, and `observe` serves what it would `refuse` |
 | `larder.replica.configs` | gauge | | Saturation: different configurations, with their exceptions, that the running servers use. More than 1 for longer than a rollout means a server missed a change. Every server reports the same number, so take the maximum |
@@ -36,7 +36,8 @@ down never delays a request; larder drops data and logs a warning. JSON logs go 
 | `larder.fetches.limit` | updowncounter | `upstream` | Saturation: the most fetches one server runs at once, from `max_fetches`. More than this wait |
 | `larder.fetches.waiting` | updowncounter | `upstream` | Saturation: fetches waiting for one of those to end. Requests that share a fetch are one |
 | `larder.lease.lost` | counter | `upstream` | Errors: fetches whose lease ran out before they were done, because the server was paused or cut off from Postgres. The result is dropped and the item is looked up again |
-| `larder.storage.usage` | gauge | `kind` | Saturation: bytes of `cache` objects in the bucket. Every server reports the same number, so take the maximum and never the sum |
+| `larder.uploads.active` | updowncounter | | Saturation: blobs and chunks being received from clients |
+| `larder.storage.usage` | gauge | `kind` | Saturation: bytes in the bucket before encryption. `hosted` is what hosted repositories and unfinished uploads need, and `cache` is the rest. Every server reports the same number, so take the maximum and never the sum |
 | `larder.storage.requests.active` | updowncounter | | Saturation: requests to the bucket in progress |
 | `larder.storage.requests.waiting` | updowncounter | | Saturation: requests to the bucket that wait for others to end |
 | `larder.storage.requests.limit` | updowncounter | | Saturation: the most requests to the bucket at once |
@@ -57,10 +58,13 @@ down never delays a request; larder drops data and logs a warning. JSON logs go 
 
 `protocol` is `oci`, or `auth` for the token endpoints, whose `operation` is `token` or `oidc`. A registry request without
 a working login has the operation `login`. Container clients send one first to learn how to log in, so those are normal.
+For hosted repositories, `upload` is every request that sends a blob, `push` stores a manifest, and `delete`, `tags` and
+`referrers` are what they say. `manifest` and `blob` are pulls.
 
 `cache` is `hit`, `miss` when larder asked the upstream first, `stale` when the upstream did not confirm a tag and
-larder served its last known image, or `none`. A stale answer has a `Warning` header, and its log line has the reason in
-`err`. It counts as `ok`, so watch the rate of `cache="stale"` as well.
+larder served its last known image, `hosted` for repositories that have no upstream, or `none`. A stale answer has a
+`Warning` header, and its log line has the reason in `err`. It counts as `ok`, so watch the rate of `cache="stale"` as
+well.
 
 `outcome` says whose fault a failure is:
 
@@ -68,7 +72,7 @@ larder served its last known image, or `none`. A stale answer has a `Warning` he
 | --- | --- | --- |
 | `ok` | Served, also a stale copy | No |
 | `policy_denied` | Refused by the age gate, with status 403 | No |
-| `client_error` | Bad request, refused login, no access, not found, or the client left | No |
+| `client_error` | Bad request, refused login, no access, not found, a push that does not match its digest, or the client left | No |
 | `upstream_error` | The upstream failed, limits larder's requests or sent content that does not match its digest, or an issuer is down | No |
 | `server_error` | larder's fault: Postgres or the bucket is down, damaged data or a bug | Yes |
 

@@ -41,6 +41,7 @@ type instruments struct {
 	activeRequests  metric.Int64UpDownCounter
 	activeFetches   metric.Int64UpDownCounter
 	throttled       metric.Int64Counter
+	activeUploads   metric.Int64UpDownCounter
 	waitingFetches  metric.Int64UpDownCounter
 	fetchLimit      metric.Int64UpDownCounter
 	leasesLost      metric.Int64Counter
@@ -77,6 +78,7 @@ func newInstruments(m metric.Meter) (*instruments, error) {
 		activeRequests:  active("http.server.active_requests", "{request}", "HTTP server requests in progress."),
 		activeFetches:   active("larder.fetches.active", "{fetch}", "Fetches from upstreams in progress."),
 		throttled:       counter("larder.storage.throttled", "{request}", "Requests the bucket refused because there were too many."),
+		activeUploads:   active("larder.uploads.active", "{upload}", "Blobs, or chunks of them, being received from clients."),
 		waitingFetches:  active("larder.fetches.waiting", "{fetch}", "Fetches that wait for others from the same upstream to end."),
 		fetchLimit:      active("larder.fetches.limit", "{fetch}", "The most fetches from an upstream at once."),
 		leasesLost:      counter("larder.lease.lost", "{lease}", "Fetches whose lease ran out before they were done."),
@@ -139,6 +141,14 @@ func (t *Telemetry) StorageThrottled(ctx context.Context) {
 	t.instruments.throttled.Add(context.WithoutCancel(ctx), 1)
 }
 
+// Upload marks a blob, or a chunk of one, as being received until the result is
+// called.
+func (t *Telemetry) Upload(ctx context.Context) func() {
+	ctx = context.WithoutCancel(ctx)
+	t.instruments.activeUploads.Add(ctx, 1)
+	return func() { t.instruments.activeUploads.Add(ctx, -1) }
+}
+
 // FetchWaiting marks a fetch from upstream as waiting for its turn until the
 // result is called.
 func (t *Telemetry) FetchWaiting(ctx context.Context, upstream string) func() {
@@ -173,10 +183,10 @@ type Limit struct {
 // export of every other metric.
 const watchTimeout = 5 * time.Second
 
-// WatchStorage reports, at each collection, the size of the cached objects,
-// pool's connections, and the requests to the bucket, uploads and downloads
-// in progress with their limits.
-func (t *Telemetry) WatchStorage(cached func(context.Context) (int64, error), pool *pgxpool.Pool, requests, uploads, downloads Limit) error {
+// WatchStorage reports, at each collection, the size of the cached and the
+// hosted objects, pool's connections, and the requests to the bucket, uploads
+// and downloads in progress with their limits.
+func (t *Telemetry) WatchStorage(sizes func(context.Context) (cached, hosted int64, err error), pool *pgxpool.Pool, requests, uploads, downloads Limit) error {
 	m := t.instruments.meter
 	usage, err1 := m.Int64ObservableGauge("larder.storage.usage", metric.WithUnit("By"), metric.WithDescription("Bytes stored in the bucket."))
 	var errs []error
@@ -217,10 +227,11 @@ func (t *Telemetry) WatchStorage(cached func(context.Context) (int64, error), po
 		done := t.StorageOperation(ctx, BackendPostgres, "measure")
 		// ponytail: sums every row at each export. Keep a running total if the
 		// table grows past what that costs.
-		size, err := cached(ctx)
+		cached, hosted, err := sizes(ctx)
 		done(err)
 		if err == nil {
-			o.ObserveInt64(usage, size, metric.WithAttributes(attribute.String("kind", "cache")))
+			o.ObserveInt64(usage, cached, metric.WithAttributes(attribute.String("kind", "cache")))
+			o.ObserveInt64(usage, hosted, metric.WithAttributes(attribute.String("kind", "hosted")))
 		}
 		// Not returned: the failed operation is already counted, and an error
 		// here would be logged as a failed export.

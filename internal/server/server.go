@@ -75,7 +75,7 @@ func New(ctx context.Context, cfg config.Config, tel *telemetry.Telemetry) (*Ser
 	mux := http.NewServeMux()
 	// Every path needs a login unless it is listed here without one.
 	mux.Handle("/", gate.Require(http.NotFoundHandler()))
-	mux.Handle("/v2/", oci.Handler(reg, gate))
+	mux.Handle("/v2/", oci.Handler(reg, st, gate))
 	mux.HandleFunc(login.TokenPath, gate.Token)
 	mux.HandleFunc(login.OIDCPath, gate.Exchange)
 	// Neither probe depends on Postgres or the bucket. Every server shares

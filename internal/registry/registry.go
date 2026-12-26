@@ -2,9 +2,11 @@
 // on a miss fetches from the upstream, verifies the digest and stores the
 // content before returning it. All servers together fetch an item once
 // (fetch.go), and a tag whose upstream fails resolves as it last did. The age
-// gate decides about every request, by what the store remembers of the
-// manifests it has seen; judge.go has how layers and signatures follow a
-// manifest. The package knows nothing about serving HTTP.
+// gate decides about every request for such content, by what the store
+// remembers of the manifests it has seen; judge.go has how layers and
+// signatures follow a manifest. The package also decides which names are
+// hosted, and what a pushed manifest must look like (hosted.go). It knows
+// nothing about serving HTTP.
 package registry
 
 import (
@@ -44,8 +46,9 @@ var manifestTypes = []string{
 var (
 	// ErrUnknownUpstream means no upstream has that name in the configuration.
 	ErrUnknownUpstream = errors.New("no such upstream in the configuration")
-	// ErrNotFound means the upstream does not have the content.
-	ErrNotFound = errors.New("not found upstream")
+	// ErrNotFound means the upstream, or the hosted repository, does not have
+	// the content.
+	ErrNotFound = errors.New("not found")
 	// ErrUpstream means the upstream failed or sent something unusable.
 	ErrUpstream = errors.New("upstream failed")
 )
@@ -54,6 +57,7 @@ var (
 type Registry struct {
 	store     *store.Store
 	upstreams map[string]*source
+	hosted    []string
 	freshFor  time.Duration
 	tel       *telemetry.Telemetry
 	policy    atomic.Pointer[agegate.Policy]
@@ -67,9 +71,10 @@ type source struct {
 	slots chan struct{}
 }
 
-// New returns a registry for the configured upstreams. Close it.
+// New returns a registry for the configured upstreams and hosted prefixes. Close
+// it.
 func New(cfg config.OCI, policy agegate.Policy, st *store.Store, tel *telemetry.Telemetry) (*Registry, error) {
-	r := &Registry{store: st, upstreams: map[string]*source{}, freshFor: time.Duration(cfg.FreshFor), tel: tel, fetcher: newFetcher()}
+	r := &Registry{store: st, upstreams: map[string]*source{}, hosted: cfg.Hosted, freshFor: time.Duration(cfg.FreshFor), tel: tel, fetcher: newFetcher()}
 	r.SetPolicy(policy)
 	for name, up := range cfg.Upstreams {
 		client, err := upstream.New(name, up, tel)
