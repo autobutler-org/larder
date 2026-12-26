@@ -12,6 +12,7 @@ import (
 
 	"github.com/autobutler-org/larder/internal/config"
 	"github.com/autobutler-org/larder/internal/db"
+	"github.com/autobutler-org/larder/internal/keys"
 )
 
 // command is one entry of the command table. Dispatch and all help are
@@ -35,6 +36,7 @@ type runner func(ctx context.Context, stdout, stderr io.Writer) int
 func commands() []command {
 	return []command{
 		configCheckCommand(),
+		keyGenerateCommand(),
 		migrateCommand(),
 		serveCommand(),
 		versionCommand(),
@@ -68,6 +70,29 @@ func configCheckCommand() command {
 					return 1
 				}
 				fmt.Fprintf(stdout, "%s is valid\n", *path)
+				return 0
+			}
+		},
+	}
+}
+
+func keyGenerateCommand() command {
+	return command{
+		name:    "key generate",
+		summary: "Create a root key.",
+		about: `Write a new root key to a file only its owner can read. An existing file is
+never overwritten.
+
+Every larder server needs the same key. Keep a copy somewhere else as well:
+without it, nothing larder stored can be read.`,
+		setup: func(fs *flag.FlagSet) runner {
+			out := fs.String("out", "/etc/larder/root.key", "write the key to `file`")
+			return func(_ context.Context, stdout, stderr io.Writer) int {
+				if err := keys.Generate(*out); err != nil {
+					fmt.Fprintf(stderr, "larder: %v\n", err)
+					return 1
+				}
+				fmt.Fprintf(stdout, "wrote %s\nKeep a copy outside larder, and name the file in encryption.root_key_files.\n", *out)
 				return 0
 			}
 		},

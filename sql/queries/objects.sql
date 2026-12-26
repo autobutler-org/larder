@@ -1,12 +1,14 @@
 -- name: FindContent :one
-SELECT objects.name, objects.size::bigint AS size, contents.media_type
+-- The data key comes with the object it opens, so no server can hold an old one.
+SELECT objects.name, objects.size::bigint AS size, objects.header_sha256, contents.media_type, data_keys.wrapped
 FROM contents
 JOIN objects ON objects.name = contents.object
+JOIN data_keys ON data_keys.id = objects.data_key
 WHERE contents.upstream = $1 AND contents.repository = $2 AND contents.kind = $3 AND contents.digest = $4
     AND objects.state = 'ready';
 
 -- name: BeginObject :exec
-INSERT INTO objects (name, digest) VALUES ($1, $2);
+INSERT INTO objects (name, digest, data_key) VALUES ($1, $2, $3);
 
 -- name: LockDigest :exec
 -- Held until the transaction ends, so servers finishing the same digest take
@@ -16,7 +18,7 @@ SELECT pg_advisory_xact_lock(hashtextextended('larder digest ' || sqlc.arg(diges
 -- name: FinishObject :exec
 -- Does nothing when the digest already has a ready object. Call it after
 -- LockDigest.
-UPDATE objects SET state = 'ready', size = sqlc.arg(size)::bigint
+UPDATE objects SET state = 'ready', size = sqlc.arg(size)::bigint, header_sha256 = sqlc.arg(header_sha256)::bytea
 WHERE objects.name = sqlc.arg(name) AND objects.state = 'writing'
     AND NOT EXISTS (SELECT 1 FROM objects AS other WHERE other.digest = objects.digest AND other.state = 'ready');
 

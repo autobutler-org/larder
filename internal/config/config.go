@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 
+	"filippo.io/age"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -24,10 +25,11 @@ import (
 // uses it; docs/design.md has the ones still to come.
 type Config struct {
 	// Listen is the address to serve on.
-	Listen   string   `yaml:"listen"`
-	Database Database `yaml:"database"`
-	Storage  Storage  `yaml:"storage"`
-	OCI      OCI      `yaml:"oci"`
+	Listen     string     `yaml:"listen"`
+	Database   Database   `yaml:"database"`
+	Storage    Storage    `yaml:"storage"`
+	Encryption Encryption `yaml:"encryption"`
+	OCI        OCI        `yaml:"oci"`
 }
 
 // Database is the Postgres database that holds all metadata.
@@ -43,6 +45,16 @@ type Storage struct {
 	Bucket   string `yaml:"bucket"`
 	// CredentialsFile holds one line, access_key:secret_key.
 	CredentialsFile string `yaml:"credentials_file"`
+}
+
+// Encryption configures the key everything stored is protected by.
+type Encryption struct {
+	// RootKeyFiles each hold one key made by larder key generate. The first
+	// one protects new data keys. There are two only while it is replaced.
+	RootKeyFiles []string `yaml:"root_key_files"`
+	// RecoveryRecipient is the public half of an offline key that can open
+	// everything too, or empty.
+	RecoveryRecipient string `yaml:"recovery_recipient"`
 }
 
 // OCI configures the container registry side.
@@ -107,6 +119,17 @@ func (c Config) validate() error {
 		checkFile("storage.credentials_file", c.Storage.CredentialsFile))
 	if c.Storage.Bucket == "" {
 		errs = append(errs, errors.New("storage.bucket is required"))
+	}
+	if len(c.Encryption.RootKeyFiles) == 0 {
+		errs = append(errs, errors.New("encryption.root_key_files is required; create a key with: larder key generate --out /etc/larder/root.key"))
+	}
+	for _, path := range c.Encryption.RootKeyFiles {
+		errs = append(errs, checkFile("encryption.root_key_files", path))
+	}
+	if to := c.Encryption.RecoveryRecipient; to != "" {
+		if _, err := age.ParseHybridRecipient(to); err != nil {
+			errs = append(errs, errors.New("encryption.recovery_recipient must be a post-quantum age public key, which starts with age1pq1"))
+		}
 	}
 	if len(c.OCI.Upstreams) == 0 {
 		errs = append(errs, errors.New("oci.upstreams needs at least one registry, for example docker.io: {url: https://registry-1.docker.io}"))

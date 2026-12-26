@@ -14,12 +14,13 @@ import (
 
 	"github.com/autobutler-org/larder/internal/config"
 	"github.com/autobutler-org/larder/internal/db"
+	"github.com/autobutler-org/larder/internal/keys"
 	"github.com/autobutler-org/larder/internal/telemetry"
 	"github.com/autobutler-org/larder/internal/testenv"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-func write(t *testing.T, text string) string {
+func write(t testing.TB, text string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "secret")
 	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
@@ -28,7 +29,16 @@ func write(t *testing.T, text string) string {
 	return path
 }
 
-func newConfig(t *testing.T) (config.Config, testenv.Bucket) {
+func newKey(t testing.TB) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "root.key")
+	if err := keys.Generate(path); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func newConfig(t testing.TB) (config.Config, testenv.Bucket) {
 	t.Helper()
 	bucket := testenv.NewBucket(t)
 	return config.Config{
@@ -37,10 +47,11 @@ func newConfig(t *testing.T) (config.Config, testenv.Bucket) {
 			Endpoint: bucket.Endpoint, Region: "us-east-1", Bucket: bucket.Name,
 			CredentialsFile: write(t, bucket.AccessKey+":"+bucket.SecretKey),
 		},
+		Encryption: config.Encryption{RootKeyFiles: []string{newKey(t)}},
 	}, bucket
 }
 
-func migrate(t *testing.T, cfg config.Config) {
+func migrate(t testing.TB, cfg config.Config) {
 	t.Helper()
 	pool, err := db.Open(t.Context(), cfg.Database.URLFile)
 	if err != nil {
@@ -52,7 +63,7 @@ func migrate(t *testing.T, cfg config.Config) {
 	}
 }
 
-func open(t *testing.T, cfg config.Config) (*Store, error) {
+func open(t testing.TB, cfg config.Config) (*Store, error) {
 	t.Helper()
 	tel, err := telemetry.New(t.Context(), "test", io.Discard)
 	if err != nil {
@@ -65,7 +76,7 @@ func open(t *testing.T, cfg config.Config) (*Store, error) {
 	return s, err
 }
 
-func newStore(t *testing.T) (*Store, testenv.Bucket) {
+func newStore(t testing.TB) (*Store, testenv.Bucket) {
 	t.Helper()
 	cfg, bucket := newConfig(t)
 	migrate(t, cfg)

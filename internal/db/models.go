@@ -20,10 +20,20 @@ type Content struct {
 	CreatedAt  time.Time
 }
 
+type DataKey struct {
+	ID                int64
+	Wrapped           []byte
+	RecoveryRecipient string
+	CreatedAt         time.Time
+}
+
 type Object struct {
-	Name      string
-	State     string
-	Digest    string
-	Size      pgtype.Int8
-	CreatedAt time.Time
+	Name   string
+	State  string
+	Digest string
+	// Bytes before encryption.
+	Size         pgtype.Int8
+	CreatedAt    time.Time
+	DataKey      int64
+	HeaderSha256 []byte
 }

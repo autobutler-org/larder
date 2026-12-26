@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -19,12 +20,17 @@ import (
 
 func serveConfig(t *testing.T, listen, databaseURL string, bucket testenv.Bucket) string {
 	t.Helper()
+	rootKey := filepath.Join(t.TempDir(), "root.key")
+	if code, stdout, stderr := runCLI(t, "key", "generate", "--out", rootKey); code != 0 || !strings.Contains(stdout, rootKey) {
+		t.Fatalf("key generate: exit code %d, %q, %q", code, stdout, stderr)
+	}
 	return writeConfig(t, fmt.Sprintf(`
 listen: %s
 database: {url_file: %s}
 storage: {endpoint: "%s", bucket: %s, credentials_file: %s}
+encryption: {root_key_files: [%s]}
 oci: {upstreams: {a.io: {url: https://a.io}}}
-`, listen, writeConfig(t, databaseURL), bucket.Endpoint, bucket.Name, writeConfig(t, bucket.AccessKey+":"+bucket.SecretKey)))
+`, listen, writeConfig(t, databaseURL), bucket.Endpoint, bucket.Name, writeConfig(t, bucket.AccessKey+":"+bucket.SecretKey), rootKey))
 }
 
 func TestServe(t *testing.T) {
@@ -37,7 +43,7 @@ func TestServe(t *testing.T) {
 	if code, _, stderr := runCLI(t, "serve", "--config", path); code != 1 || !strings.Contains(stderr, "run `larder migrate`") {
 		t.Fatalf("on an empty database: exit code %d, stderr %q; want it refused with the command to run", code, stderr)
 	}
-	for _, want := range []string{"applied 1 migrations", "applied 0 migrations"} {
+	for _, want := range []string{"applied 2 migrations", "applied 0 migrations"} {
 		if code, stdout, stderr := runCLI(t, "migrate", "--config", path); code != 0 || !strings.Contains(stdout, want) {
 			t.Fatalf("migrate: exit code %d, %q, %q; want %q", code, stdout, stderr, want)
 		}
@@ -78,6 +84,19 @@ func TestServe(t *testing.T) {
 	cancel()
 	if got := <-code; got != 0 {
 		t.Errorf("exit code %d after an interrupt, want 0", got)
+	}
+}
+
+func TestServeNeedsARootKey(t *testing.T) {
+	path := serveConfig(t, "127.0.0.1:0", "postgres://unused", testenv.Bucket{Name: "unused", Endpoint: "http://unused"})
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := strings.Replace(string(raw), "root.key", "none.key", 1)
+	code, _, stderr := runCLI(t, "serve", "--config", writeConfig(t, text))
+	if code != 1 || !strings.Contains(stderr, "larder key generate --out ") {
+		t.Errorf("exit code %d, stderr %q; want the command that creates a key", code, stderr)
 	}
 }
 

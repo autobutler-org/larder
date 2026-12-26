@@ -15,6 +15,8 @@ storage:
   endpoint: https://nyc3.digitaloceanspaces.com
   bucket: example-larder
   credentials_file: /etc/larder/s3
+encryption:
+  root_key_files: [/etc/larder/root.key]
 oci:
   upstreams:
     docker.io: {url: https://registry-1.docker.io}
@@ -29,6 +31,8 @@ oci:
 | `storage.region` | `us-east-1` | The region to sign requests for |
 | `storage.bucket` | none, required | The bucket. It must exist, and larder must be its only user |
 | `storage.credentials_file` | none, required | Absolute path of a file with one line, `access_key:secret_key` |
+| `encryption.root_key_files` | none, at least one | Absolute paths of files with one root key each. Every key opens what is stored, and the first one encrypts new data keys |
+| `encryption.recovery_recipient` | none | The public half of a key kept offline, which can open the data keys too. It starts with `age1pq1` |
 | `oci.upstreams` | none, at least one | Registries to cache, by the first path segment clients use |
 | `oci.upstreams.<name>.url` | none, required | The registry's `https` or `http` address, with no path and no credentials |
 | `oci.upstreams.<name>.credentials_file` | none | Absolute path of a file with one line, `username:password`. Without it larder pulls anonymously |
@@ -46,7 +50,36 @@ Larder keeps nothing on local disk. Any number of servers can share one database
 another cached. A server that is killed while it stores something can leave an object nothing uses; larder does not
 remove those yet. Set a lifecycle rule on the bucket that aborts unfinished multipart uploads after a day.
 
-**Until larder encrypts what it stores, use a test bucket.** Each upload holds up to 16 MiB in memory.
+Each upload holds up to 16 MiB in memory.
+
+## Encryption keys
+
+Everything larder puts in the bucket is encrypted first. Create the root key once and give the same file to every server:
+
+```sh
+larder key generate --out /etc/larder/root.key
+```
+
+The command never overwrites a file. **Keep a copy of the root key outside larder.** Without it, or the recovery key,
+nothing in the bucket can be read again. Do not publish the root key's public half either: with it, someone who can write
+to the database could plant a key of their own.
+
+A recovery key is a second way in. Create it with `age-keygen -pq` (age 1.3 or later) on a machine that is not a larder
+server, keep the file offline, and set `encryption.recovery_recipient` to the public key it prints. The next start of a
+server encrypts the existing data keys to it as well.
+
+On its first start larder creates a data key in the database. Objects are encrypted to it, and it is encrypted to the
+root key. A server whose root key does not open every data key refuses to start.
+
+An object that was changed in the bucket is refused with status 500, and `larder.integrity.failures{source="storage"}`
+rises. The log names the object. Remove it from the bucket and larder fetches the content again.
+
+To read an object without larder, save the `wrapped` column of its `data_keys` row to a file, then use the `age` tool:
+
+```sh
+age -d -i root.key -o data.key wrapped.age
+age -d -i data.key object.age
+```
 
 ## Pulling
 

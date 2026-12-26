@@ -522,6 +522,8 @@ func TestSecretsAreNotExported(t *testing.T) {
 		"registry token":   "canary-registry-token",
 		"signed url":       "canary-signed-url",
 		"signed url, down": "canary-signed-down",
+		"root key":         strings.TrimSpace(backing.rootKeyText(t)),
+		"any age key":      "AGE-SECRET-KEY-",
 	}
 	up := newUpstream(t)
 	img := randomImage(t)

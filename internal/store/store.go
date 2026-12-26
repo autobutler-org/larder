@@ -8,8 +8,9 @@
 // server killed at any point leaves nothing that can be served, and a row that
 // names what it left. Nothing removes such leftovers yet (issue 13).
 //
-// Objects are not encrypted yet (issue 4), so the server must not be reachable
-// from other machines. The package knows nothing about registries or HTTP.
+// Objects are encrypted before they leave the process, as age files (object.go)
+// to a data key that internal/keys opens with the root key. The package knows
+// nothing about registries or HTTP.
 package store
 
 import (
@@ -28,6 +29,7 @@ import (
 
 	"github.com/autobutler-org/larder/internal/config"
 	"github.com/autobutler-org/larder/internal/db"
+	"github.com/autobutler-org/larder/internal/keys"
 	"github.com/autobutler-org/larder/internal/telemetry"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -56,6 +58,8 @@ var (
 	ErrNotFound = errors.New("not stored")
 	// ErrDigestMismatch means the bytes read do not have the digest wanted.
 	ErrDigestMismatch = errors.New("the content does not match its digest")
+	// ErrDamaged means an object in the bucket is not what larder stored.
+	ErrDamaged = errors.New("the stored copy is damaged")
 	// ErrDatabase means Postgres did not do what was asked.
 	ErrDatabase = errors.New("the database is unavailable")
 	// ErrBucket means the bucket did not do what was asked.
@@ -85,15 +89,20 @@ type Store struct {
 	pool   *pgxpool.Pool
 	client *minio.Client
 	bucket string
+	root   *keys.Root
 	tel    *telemetry.Telemetry
 }
 
 // Open connects to the database and the bucket cfg names. It fails when either
-// cannot be used, and when the database's schema is too old. It changes
-// neither.
+// cannot be used, when the database's schema is too old, and when the root key
+// does not open the data keys. It creates the first data key.
 func Open(ctx context.Context, cfg config.Config, tel *telemetry.Telemetry) (_ *Store, err error) {
 	ctx, cancel := context.WithTimeout(ctx, 3*opTimeout)
 	defer cancel()
+	root, err := keys.Load(cfg.Encryption.RootKeyFiles, cfg.Encryption.RecoveryRecipient)
+	if err != nil {
+		return nil, err
+	}
 	pool, err := db.Open(ctx, cfg.Database.URLFile)
 	if err != nil {
 		return nil, err
@@ -104,6 +113,9 @@ func Open(ctx context.Context, cfg config.Config, tel *telemetry.Telemetry) (_ *
 		}
 	}()
 	if err := db.CheckSchema(ctx, pool); err != nil {
+		return nil, err
+	}
+	if err := prepareDataKeys(ctx, pool, root, cfg.Encryption.RecoveryRecipient); err != nil {
 		return nil, err
 	}
 	client, err := newClient(cfg.Storage, tel)
@@ -120,7 +132,48 @@ func Open(ctx context.Context, cfg config.Config, tel *telemetry.Telemetry) (_ *
 	if err := tel.WatchStorage(db.New(pool).TotalSize, pool, maxBucketRequests); err != nil {
 		return nil, err
 	}
-	return &Store{pool: pool, client: client, bucket: cfg.Storage.Bucket, tel: tel}, nil
+	return &Store{pool: pool, client: client, bucket: cfg.Storage.Bucket, root: root, tel: tel}, nil
+}
+
+// prepareDataKeys checks that root opens every data key, creates one if there
+// is none, and wraps those again that are not encrypted to today's recovery
+// key.
+func prepareDataKeys(ctx context.Context, pool *pgxpool.Pool, root *keys.Root, recovery string) error {
+	// Read committed, so what follows the lock sees what its last holder did.
+	err := pgx.BeginTxFunc(ctx, pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+		q := db.New(tx)
+		if err := q.LockDataKeys(ctx); err != nil {
+			return err
+		}
+		stored, err := q.DataKeys(ctx)
+		if err != nil {
+			return err
+		}
+		for _, key := range stored {
+			wrapped, err := root.Rewrap(key.Wrapped)
+			if err != nil {
+				return fmt.Errorf("data key %d: %w\nCheck that encryption.root_key_files names the root key this database was created with", key.ID, err)
+			}
+			if key.RecoveryRecipient == recovery {
+				continue
+			}
+			if err := q.RewrapDataKey(ctx, db.RewrapDataKeyParams{ID: key.ID, Wrapped: wrapped, RecoveryRecipient: recovery}); err != nil {
+				return err
+			}
+		}
+		if len(stored) > 0 {
+			return nil
+		}
+		wrapped, err := root.NewDataKey()
+		if err != nil {
+			return err
+		}
+		return q.InsertDataKey(ctx, db.InsertDataKeyParams{Wrapped: wrapped, RecoveryRecipient: recovery})
+	})
+	if err != nil {
+		return fmt.Errorf("prepare the data keys: %w", err)
+	}
+	return nil
 }
 
 func newClient(cfg config.Storage, tel *telemetry.Telemetry) (*minio.Client, error) {
@@ -216,30 +269,46 @@ func (s *Store) Get(ctx context.Context, key Key) (*Content, error) {
 		return nil, err
 	}
 
-	stat, cancel := context.WithTimeout(ctx, opTimeout)
+	dataKey, err := s.root.DataKey(row.Wrapped)
+	if err != nil {
+		return nil, err
+	}
+
+	opening, cancel := context.WithTimeout(ctx, opTimeout)
 	defer cancel()
 	done := s.tel.StorageOperation(ctx, telemetry.BackendBucket, "open")
-	info, err := s.client.StatObject(stat, s.bucket, row.Name, minio.StatObjectOptions{})
-	if minio.ToErrorResponse(err).Code == minio.NoSuchKey {
+	sealed, err := s.openObject(opening, row.Name)
+	switch minio.ToErrorResponse(err).Code {
+	case minio.NoSuchKey:
 		done(nil)
 		// Someone removed the object. Forget it, so it is fetched again.
 		if err := s.forget(ctx, row.Name); err != nil {
 			return nil, err
 		}
 		return nil, ErrNotFound
+	case minio.InvalidRange:
+		// The object is empty. Larder writes no such object.
+		done(nil)
+		return nil, (&object{ctx: ctx, store: s, name: row.Name}).damaged(errors.New("it is empty"))
 	}
-	done(err)
 	if err != nil {
+		done(err)
 		return nil, fmt.Errorf("%w: open %s: %w", ErrBucket, row.Name, err)
 	}
-	if info.Size != row.Size {
-		s.tel.IntegrityFailure(ctx, telemetry.SourceStorage)
-		return nil, fmt.Errorf("the stored copy of %s is damaged: object %s has %d bytes, want %d; remove the object and larder fetches it again",
-			key.Digest, row.Name, info.Size, row.Size)
+	plain, size, err := unseal(sealed, row.HeaderSha256, dataKey)
+	done(sealed.err)
+	if err == nil && size != row.Size {
+		err = fmt.Errorf("it holds %d bytes, want %d", size, row.Size)
 	}
+	if err != nil {
+		_ = sealed.Close()
+		return nil, sealed.damaged(err)
+	}
+	_ = sealed.Close()
+	sealed.ctx = ctx
 	return &Content{
-		ReadSeekCloser: &object{ctx: ctx, store: s, name: row.Name, etag: info.ETag, size: row.Size},
-		Digest:         key.Digest, MediaType: row.MediaType, Size: row.Size,
+		ReadSeekCloser: plaintext{io.NewSectionReader(verified{plain, sealed}, 0, size), sealed},
+		Digest:         key.Digest, MediaType: row.MediaType, Size: size,
 	}, nil
 }
 
@@ -249,8 +318,12 @@ func (s *Store) Get(ctx context.Context, key Key) (*Content, error) {
 // from r failed.
 func (s *Store) Save(ctx context.Context, key Key, mediaType string, size int64, r io.Reader) error {
 	name := "o/" + rand.Text()
-	if err := s.query(ctx, "begin", func(ctx context.Context, q *db.Queries) error {
-		return q.BeginObject(ctx, db.BeginObjectParams{Name: name, Digest: key.Digest})
+	var current db.CurrentDataKeyRow
+	if err := s.query(ctx, "begin", func(ctx context.Context, q *db.Queries) (err error) {
+		if current, err = q.CurrentDataKey(ctx); err != nil {
+			return err
+		}
+		return q.BeginObject(ctx, db.BeginObjectParams{Name: name, Digest: key.Digest, DataKey: current.ID})
 	}); err != nil {
 		return err
 	}
@@ -260,8 +333,16 @@ func (s *Store) Save(ctx context.Context, key Key, mediaType string, size int64,
 	ctx = context.WithoutCancel(ctx)
 	hash := sha256.New()
 	src := &source{r: io.TeeReader(r, hash)}
+	sealed, sealedSize, header, err := s.sealCurrent(src, size, current.Wrapped)
+	if err != nil {
+		s.discard(ctx, name)
+		if src.err != nil {
+			return &SourceError{src.err}
+		}
+		return err
+	}
 	done := s.tel.StorageOperation(ctx, telemetry.BackendBucket, "write")
-	info, err := s.client.PutObject(ctx, s.bucket, name, src, size, minio.PutObjectOptions{
+	_, err = s.client.PutObject(ctx, s.bucket, name, sealed, sealedSize, minio.PutObjectOptions{
 		ContentType: "application/octet-stream", PartSize: partSize,
 		// Buffers each part, so a failed one can be sent again, and lets the
 		// bucket refuse bytes damaged on the way.
@@ -289,7 +370,7 @@ func (s *Store) Save(ctx context.Context, key Key, mediaType string, size int64,
 			if err := q.LockDigest(ctx, key.Digest); err != nil {
 				return err
 			}
-			if err := q.FinishObject(ctx, db.FinishObjectParams{Name: name, Size: info.Size}); err != nil {
+			if err := q.FinishObject(ctx, db.FinishObjectParams{Name: name, Size: src.n, HeaderSha256: header[:]}); err != nil {
 				return err
 			}
 			if kept, err = q.ReadyObject(ctx, key.Digest); err != nil {
@@ -315,6 +396,15 @@ func (s *Store) Save(ctx context.Context, key Key, mediaType string, size int64,
 	return nil
 }
 
+// sealCurrent encrypts src to a data key as it is stored.
+func (s *Store) sealCurrent(src io.Reader, size int64, wrapped []byte) (io.Reader, int64, [sha256.Size]byte, error) {
+	key, err := s.root.DataKey(wrapped)
+	if err != nil {
+		return nil, 0, [sha256.Size]byte{}, err
+	}
+	return seal(src, size, key.Recipient())
+}
+
 // discard removes an object that never became ready. The row goes last, so it
 // names the object for as long as there may be one.
 func (s *Store) discard(ctx context.Context, name string) {
@@ -335,76 +425,17 @@ func (s *Store) forget(ctx context.Context, name string) error {
 	return s.query(ctx, "forget", func(ctx context.Context, q *db.Queries) error { return q.DeleteObject(ctx, name) })
 }
 
-// object reads one object of the bucket. It asks for the bytes from the
-// current offset on at the first Read after opening or seeking.
-type object struct {
-	ctx        context.Context
-	store      *Store
-	name, etag string
-	size, off  int64
-	body       io.ReadCloser
-}
-
-func (o *object) Read(p []byte) (int, error) {
-	if o.off >= o.size {
-		return 0, io.EOF
-	}
-	if o.body == nil {
-		opts := minio.GetObjectOptions{}
-		err := opts.SetMatchETag(o.etag)
-		if err == nil && o.off > 0 {
-			err = opts.SetRange(o.off, 0)
-		}
-		if err == nil {
-			o.body, _, _, err = minio.Core{Client: o.store.client}.GetObject(o.ctx, o.store.bucket, o.name, opts)
-		}
-		if err != nil {
-			return 0, fmt.Errorf("%w: read %s: %w", ErrBucket, o.name, err)
-		}
-	}
-	n, err := o.body.Read(p)
-	o.off += int64(n)
-	if err != nil && (!errors.Is(err, io.EOF) || o.off < o.size) {
-		return n, fmt.Errorf("%w: read %s: %w", ErrBucket, o.name, err)
-	}
-	return n, err
-}
-
-func (o *object) Seek(offset int64, whence int) (int64, error) {
-	switch whence {
-	case io.SeekCurrent:
-		offset += o.off
-	case io.SeekEnd:
-		offset += o.size
-	}
-	if offset < 0 {
-		return 0, errors.New("seek before the start of the object")
-	}
-	if offset != o.off {
-		_ = o.Close()
-		o.off = offset
-	}
-	return offset, nil
-}
-
-func (o *object) Close() error {
-	if o.body == nil {
-		return nil
-	}
-	err := o.body.Close()
-	o.body = nil
-	return err
-}
-
-// source remembers the error of the reader it wraps, which an upload does not
-// tell apart from its own.
+// source counts the bytes of the reader it wraps and remembers its error,
+// which an upload does not tell apart from its own.
 type source struct {
 	r   io.Reader
+	n   int64
 	err error
 }
 
 func (s *source) Read(p []byte) (int, error) {
 	n, err := s.r.Read(p)
+	s.n += int64(n)
 	if err != nil && !errors.Is(err, io.EOF) {
 		s.err = err
 	}
