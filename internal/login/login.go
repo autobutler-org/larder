@@ -114,7 +114,7 @@ func (g *Gate) refuse(w http.ResponseWriter, r *http.Request, err error, challen
 		info.Outcome = telemetry.OutcomeClientError
 		w.WriteHeader(telemetry.StatusClientGone)
 	case refused && refusal.Reason == auth.ReasonUnavailable:
-		info.Outcome = telemetry.OutcomeUpstreamError
+		info.Outcome, info.Upstream = telemetry.OutcomeUpstreamError, refusal.Issuer
 		w.Header().Set("Retry-After", RetryAfter)
 		Fail(w, http.StatusServiceUnavailable, "UNAVAILABLE", "the issuer of the token cannot be asked for its keys; try again shortly")
 	case refused:

@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -31,11 +32,13 @@ func TestServersShareWhatTheyCache(t *testing.T) {
 	}
 }
 
+// Two repositories with the same layer are two fetches.
 func TestConcurrentFirstPullsKeepOneObject(t *testing.T) {
 	clearOTEL(t)
 	up := newUpstream(t)
 	img := randomImage(t)
-	up.push(t, "r", img)
+	up.push(t, "r0", img)
+	up.push(t, "r1", img)
 	digest, content := firstLayer(t, img)
 	// Answers only once both servers have asked, so both must fetch.
 	var both sync.WaitGroup
@@ -50,10 +53,10 @@ func TestConcurrentFirstPullsKeepOneObject(t *testing.T) {
 	upstreams := map[string]config.Upstream{"a.io": {URL: up.URL}}
 	shared := newServices(t)
 	var pulls sync.WaitGroup
-	for range 2 {
+	for i := range 2 {
 		l := shared.start(t, upstreams)
 		pulls.Go(func() {
-			resp, body := l.get(t, "/v2/a.io/r/blobs/"+digest)
+			resp, body := l.get(t, fmt.Sprintf("/v2/a.io/r%d/blobs/%s", i, digest))
 			if resp.StatusCode != http.StatusOK || !bytes.Equal(body, content) {
 				t.Errorf("got %d with %d bytes, want the layer", resp.StatusCode, len(body))
 			}
@@ -137,6 +140,7 @@ func TestKilledServerLeavesNothingServed(t *testing.T) {
 				}
 			}
 
+			shared.endLeases(t)
 			before := len(up.requests("/blobs/"))
 			for range 2 {
 				if resp, body := survivor.get(t, path); resp.StatusCode != http.StatusOK || !bytes.Equal(body, content) {

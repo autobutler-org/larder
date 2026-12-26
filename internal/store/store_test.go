@@ -102,6 +102,20 @@ func keyFor(repository, content string) Key {
 	return Key{Upstream: "a.io", Repository: repository, Kind: KindBlob, Digest: fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(content)))}
 }
 
+// put claims key and saves r as its content.
+func put(t testing.TB, ctx context.Context, s *Store, key Key, mediaType string, size int64, r io.Reader) error {
+	t.Helper()
+	lease, err := s.Claim(t.Context(), Item{Upstream: key.Upstream, Repository: key.Repository, Kind: key.Kind, Reference: key.Digest})
+	if err != nil {
+		return err
+	}
+	err = lease.Save(ctx, key.Digest, mediaType, size, r)
+	if err != nil {
+		_ = lease.Release(t.Context())
+	}
+	return err
+}
+
 func rows(t *testing.T, pool *pgxpool.Pool) (n int) {
 	t.Helper()
 	if err := pool.QueryRow(t.Context(), "SELECT count(*) FROM objects").Scan(&n); err != nil {
@@ -118,7 +132,7 @@ func TestSaveKeepsOneObjectPerDigest(t *testing.T) {
 		if i == 1 {
 			size = -1 // the upstream did not say
 		}
-		if err := s.Save(t.Context(), keyFor(repository, text), "text/x", size, strings.NewReader(text)); err != nil {
+		if err := put(t, t.Context(), s, keyFor(repository, text), "text/x", size, strings.NewReader(text)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -145,16 +159,16 @@ func TestSaveKeepsOneObjectPerDigest(t *testing.T) {
 func TestFailedSaveLeavesNothing(t *testing.T) {
 	s, bucket := newStore(t)
 	broken := errors.New("connection reset")
-	err := s.Save(t.Context(), keyFor("r", "x"), "", 2, io.MultiReader(strings.NewReader("x"), iotest.ErrReader(broken)))
+	err := put(t, t.Context(), s, keyFor("r", "x"), "", 2, io.MultiReader(strings.NewReader("x"), iotest.ErrReader(broken)))
 	if se, ok := errors.AsType[*SourceError](err); !ok || !errors.Is(se, broken) {
 		t.Errorf("a failing reader gave %v, want a SourceError", err)
 	}
-	if err := s.Save(t.Context(), keyFor("r", "x"), "", 1, strings.NewReader("y")); !errors.Is(err, ErrDigestMismatch) {
+	if err := put(t, t.Context(), s, keyFor("r", "x"), "", 1, strings.NewReader("y")); !errors.Is(err, ErrDigestMismatch) {
 		t.Errorf("wrong bytes gave %v, want ErrDigestMismatch", err)
 	}
 	canceled, cancel := context.WithCancel(t.Context())
 	cancel()
-	if err := s.Save(canceled, keyFor("r", "x"), "", 1, strings.NewReader("x")); !errors.Is(err, context.Canceled) {
+	if err := put(t, canceled, s, keyFor("r", "x"), "", 1, strings.NewReader("x")); !errors.Is(err, context.Canceled) {
 		t.Errorf("a canceled save gave %v", err)
 	}
 	if stored := bucket.Objects(t); len(stored) != 0 || rows(t, s.pool) != 0 {

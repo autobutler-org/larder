@@ -28,6 +28,9 @@ func TestParse(t *testing.T) {
 	if cfg.Storage.Region != "us-east-1" {
 		t.Errorf("region defaults to %q, want us-east-1", cfg.Storage.Region)
 	}
+	if cfg.OCI.FreshFor != Duration(5*time.Minute) {
+		t.Errorf("fresh_for defaults to %s, want 5m", time.Duration(cfg.OCI.FreshFor))
+	}
 	if cfg.AgeGate.Mode != Enforce || time.Duration(cfg.AgeGate.MinAge) != 7*24*time.Hour {
 		t.Errorf("the age gate defaults to %+v, want enforce and 7 days", cfg.AgeGate)
 	}
@@ -61,6 +64,9 @@ func TestParseRejects(t *testing.T) {
 		{"upstream url with a path", "oci: {upstreams: {a.io: {url: https://a.io/v2}}}\n", "path"},
 		{"upstream url with credentials", "oci: {upstreams: {a.io: {url: 'https://u:hunter2@a.io'}}}\n", "a.io"},
 		{"upstream url scheme", "oci: {upstreams: {a.io: {url: ftp://a.io}}}\n", "http"},
+		{"negative fetch limit", "oci: {upstreams: {a.io: {url: https://a.io, max_fetches: -1}}}\n", "max_fetches must be 1 or more"},
+		{"negative freshness", minimal + "  fresh_for: -1s\n", "must be a time such as"},
+		{"fresh for longer than stale copies last", minimal + "  fresh_for: 8d\n", "oci.fresh_for"},
 		{"unknown age gate mode", "age_gate: {mode: off}\n", "age_gate.mode"},
 		{"no minimum age", "age_gate: {min_age: 0d}\n", `"0d" must be a time such as`},
 		{"minimum age without a unit", "age_gate: {min_age: 7}\n", `"7" must be a time such as`},

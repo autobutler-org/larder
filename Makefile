@@ -31,7 +31,11 @@ LDFLAGS := -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.date=$(DA
 export POSTGRES_PORT ?= 15432
 export S3_PORT ?= 17070
 TEST_DATABASE_URL := postgres://larder:larder@127.0.0.1:$(POSTGRES_PORT)/larder?sslmode=disable
+# The speed of the upstream in test/large-pull, in MB/s.
+LARGE_PULL_RATE ?= 6
 TEST_S3_URL := http://larder:larder-secret@127.0.0.1:$(S3_PORT)
+
+MEMORY_TEST := TestSixteenLargeUploadsStayWithinMemory
 
 ##@ General
 
@@ -75,8 +79,10 @@ test/race: ## Run the tests under the race detector
 	$(GO) test -race ./...
 
 .PHONY: test/services
-test/services: ## Run every test under the race detector, with Postgres and S3 (first: make services/up)
-	LARDER_TEST_DATABASE_URL='$(TEST_DATABASE_URL)' LARDER_TEST_S3_URL='$(TEST_S3_URL)' $(GO) test -race -count=1 ./...
+test/services: ## Run every test, with Postgres and S3 (first: make services/up)
+	LARDER_TEST_DATABASE_URL='$(TEST_DATABASE_URL)' LARDER_TEST_S3_URL='$(TEST_S3_URL)' $(GO) test -race -count=1 -skip '^$(MEMORY_TEST)$$' ./...
+	# Alone, since it keeps every processor busy and other tests watch the clock.
+	LARDER_TEST_DATABASE_URL='$(TEST_DATABASE_URL)' LARDER_TEST_S3_URL='$(TEST_S3_URL)' $(GO) test -v -count=1 -run '^$(MEMORY_TEST)$$' ./internal/store
 
 .PHONY: services/up
 services/up: ## Start the test Postgres and S3 server from compose.yaml in the background
@@ -92,6 +98,12 @@ test/docker: ## Pull an image from Docker Hub through larder with the Docker CLI
 	[ "$$(uname)" = Linux ] || { echo "Docker Desktop cannot reach a loopback address on this machine. Run this on Linux; CI does."; exit 1; }
 	docker info >/dev/null 2>&1 || { echo "Docker is not running. Start the docker daemon, then try again."; exit 1; }
 	LARDER_TEST_DOCKER=1 LARDER_TEST_DATABASE_URL='$(TEST_DATABASE_URL)' LARDER_TEST_S3_URL='$(TEST_S3_URL)' $(GO) test -count=1 -run TestDockerPull ./internal/server
+
+.PHONY: test/large-pull
+test/large-pull: ## Pull an uncached 2 GiB layer from a slow upstream with Docker and containerd, in about 7 minutes (Linux only, after make services/up)
+	[ "$$(uname)" = Linux ] || { echo "This needs a Docker daemon and containerd on this machine. Run it on Linux, or in CI: gh workflow run check.yml --ref <branch>"; exit 1; }
+	docker info >/dev/null 2>&1 || { echo "Docker is not running. Start the docker daemon, then try again."; exit 1; }
+	LARDER_TEST_LARGE_PULL_RATE='$(LARGE_PULL_RATE)' LARDER_TEST_DATABASE_URL='$(TEST_DATABASE_URL)' LARDER_TEST_S3_URL='$(TEST_S3_URL)' $(GO) test -v -count=1 -timeout 30m -run TestLargePull ./internal/server
 
 ##@ Check
 

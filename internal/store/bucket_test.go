@@ -50,7 +50,7 @@ func TestPartBoundaries(t *testing.T) {
 			if !known {
 				length = -1
 			}
-			if err := s.Save(t.Context(), key, "", length, iotest.HalfReader(bytes.NewReader(content))); err != nil {
+			if err := put(t, t.Context(), s, key, "", length, iotest.HalfReader(bytes.NewReader(content))); err != nil {
 				t.Fatalf("%d bytes, known %v: %v", size, known, err)
 			}
 			opened, err := s.Get(t.Context(), key, true)
@@ -105,7 +105,7 @@ func TestFailedUploadLeavesNothing(t *testing.T) {
 		}), bytes.NewReader(content)), ErrDatabase},
 	}
 	for name, tt := range tests {
-		err := s.Save(t.Context(), keyFor("r", "x"), "", -1, tt.r)
+		err := put(t, t.Context(), s, keyFor("r", "x"), "", -1, tt.r)
 		if !errors.Is(err, tt.want) {
 			t.Errorf("%s: %v, want %v", name, err, tt.want)
 		}
@@ -185,12 +185,12 @@ func TestFullStoreSaysTheBucketIsBusy(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
 	defer cancel()
-	if err := s.Save(ctx, keyFor("r", "x"), "", 1, strings.NewReader("x")); !errors.Is(err, ErrBucket) {
+	if err := put(t, ctx, s, keyFor("r", "x"), "", 1, strings.NewReader("x")); !errors.Is(err, ErrBucket) {
 		t.Errorf("one upload too many gave %v, want ErrBucket", err)
 	}
 	manifest := keyFor("r", "x")
 	manifest.Kind = KindManifest
-	if err := s.Save(t.Context(), manifest, "", 1, strings.NewReader("x")); err != nil {
+	if err := put(t, t.Context(), s, manifest, "", 1, strings.NewReader("x")); err != nil {
 		t.Errorf("a manifest had to wait for layers: %v", err)
 	}
 }
@@ -291,9 +291,26 @@ func TestSixteenLargeUploadsStayWithinMemory(t *testing.T) {
 	var saves sync.WaitGroup
 	for i := range 16 {
 		saves.Go(func() {
-			key := Key{Upstream: "a.io", Repository: fmt.Sprintf("r%d", i), Kind: KindBlob, Digest: digest}
-			if err := s.Save(t.Context(), key, "", gibibyte, io.LimitReader(zeros{}, gibibyte)); err != nil {
+			lease, err := s.Claim(t.Context(), Item{Upstream: "a.io", Repository: fmt.Sprintf("r%d", i), Kind: KindBlob, Reference: digest})
+			if err != nil {
 				t.Error(err)
+				return
+			}
+			saved := make(chan error)
+			go func() {
+				saved <- lease.Save(t.Context(), digest, "", gibibyte, io.LimitReader(zeros{}, gibibyte))
+			}()
+			for {
+				select {
+				case err := <-saved:
+					if err != nil {
+						t.Error(err)
+					}
+					return
+				case <-time.After(RenewEvery):
+					// Fails harmlessly if the save has just ended the lease.
+					_ = lease.Renew(t.Context())
+				}
 			}
 		})
 	}

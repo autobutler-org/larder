@@ -3,8 +3,10 @@
 // memory or on disk that another server would need, so any number of servers
 // can share one database and one bucket.
 //
-// Save writes in a fixed order: a row in state "writing", the object, then the
-// state "ready" once the digest matched. Get only sees ready objects, so a
+// A server claims an item before it fetches it (fetches.go), so one download
+// serves all of them. Save writes in a fixed order: a row in state "writing",
+// the object, then the state "ready" once the digest matched, if the claim
+// still holds. Get only sees ready objects, so a
 // server killed at any point leaves nothing that can be served, and a row that
 // names what it left. AbortAbandoned removes unfinished multipart uploads.
 // Nothing removes other leftovers yet (issue 13).
@@ -319,11 +321,14 @@ func (s *Store) open(ctx context.Context, key Key, row db.FindContentRow, dataKe
 	}, nil
 }
 
-// Save reads content to its end and stores it under key. size is the number of
-// bytes r will give, or -1. It returns ErrDigestMismatch, and stores nothing,
-// when the bytes do not have key's digest, and a *SourceError when reading
-// from r failed.
-func (s *Store) Save(ctx context.Context, key Key, mediaType string, size int64, r io.Reader) error {
+// Save reads content to its end, stores it as what the leased item is, and ends
+// the lease. digest is the item's own, or what its tag points to. size is the
+// number of bytes r will give, or -1. When it fails it stores nothing: with
+// ErrDigestMismatch if the bytes do not have the digest, with ErrLeaseLost if
+// the lease ran out, and with a *SourceError if reading from r failed. Only
+// ErrLeaseLost and ErrDamaged end the lease.
+func (l *Lease) Save(ctx context.Context, digest, mediaType string, size int64, r io.Reader) error {
+	s, key := l.store, l.Item.Key(digest)
 	if key.Kind != KindManifest {
 		if err := s.uploads.acquire(ctx); err != nil {
 			return fmt.Errorf("%w: %d other uploads are running: %w", ErrBucket, maxUploads, err)
@@ -385,11 +390,15 @@ func (s *Store) Save(ctx context.Context, key Key, mediaType string, size int64,
 
 	var kept string
 	forged := false
-	err = s.query(ctx, "finish", func(ctx context.Context, _ *db.Queries) error {
+	err = l.query(ctx, "finish", func(ctx context.Context, _ *db.Queries) error {
 		// Read committed, so what follows the lock sees what its last holder did.
 		return pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
 			q := db.New(tx)
 			if err := q.LockDigest(ctx, key.Digest); err != nil {
+				return err
+			}
+			// From here to the commit nobody else can claim the item.
+			if err := held(q.EndFetch(ctx, l.fence)); err != nil {
 				return err
 			}
 			if err := q.FinishObject(ctx, db.FinishObjectParams{Name: name, Size: src.n, HeaderSha256: header[:], Mac: dataKey.Sign(objectFields(name, key.Digest, src.n, header[:])...)}); err != nil {
@@ -407,12 +416,19 @@ func (s *Store) Save(ctx context.Context, key Key, mediaType string, size int64,
 				forged = true
 				return nil
 			}
-			return q.UpsertContent(ctx, db.UpsertContentParams{
+			if err := q.UpsertContent(ctx, db.UpsertContentParams{
 				Upstream: key.Upstream, Repository: key.Repository, Kind: key.Kind, Digest: key.Digest, Object: kept, MediaType: mediaType,
 				Mac: signer.Sign(contentFields(key, kept, mediaType)...),
-			})
+			}); err != nil {
+				return err
+			}
+			return l.point(ctx, q, digest)
 		})
 	})
+	if errors.Is(err, ErrLeaseLost) {
+		s.discard(ctx, name, "")
+		return err
+	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		return fmt.Errorf("%w: the row of %s was removed during the write", ErrDatabase, name)
 	}
