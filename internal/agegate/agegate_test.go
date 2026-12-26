@@ -1,0 +1,124 @@
+package agegate
+
+import (
+	"strings"
+	"testing"
+	"time"
+)
+
+const (
+	digest = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+	other  = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+	day    = 24 * time.Hour
+)
+
+var now = time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+
+func TestDecide(t *testing.T) {
+	exceptions := Exceptions{
+		Allow: []Allow{
+			{Protocol: OCI, Name: "a.io/urgent", Digest: digest, Expires: now.Add(time.Hour)},
+			{Protocol: OCI, Name: "a.io/expired", Digest: digest, Expires: now},
+			{Protocol: OCI, Name: "a.io/both", Digest: digest, Expires: now.Add(time.Hour)},
+		},
+		Deny: []Deny{
+			{Protocol: OCI, Name: "a.io/both", Digest: digest},
+			{Protocol: OCI, Name: "a.io/bad", Version: "*"},
+			{Protocol: OCI, Name: "a.io/ours/bad", Digest: digest},
+		},
+	}
+	for _, tt := range []struct {
+		name, item, version string
+		released            time.Time
+		want                Verdict
+	}{
+		{"old enough to the second", "a.io/r", digest, now.Add(-7 * day), Accept},
+		{"a second too young", "a.io/r", digest, now.Add(-7*day + time.Second), Refuse},
+		{"from the future", "a.io/r", digest, now.Add(time.Hour), Refuse},
+		{"unknown time", "a.io/r", digest, time.Time{}, Refuse},
+		{"trusted prefix", "a.io/ours/x", digest, time.Time{}, Accept},
+		{"trusted name", "a.io/one", digest, now, Accept},
+		{"like a trusted name", "a.io/one2", digest, now, Refuse},
+		{"like a trusted prefix", "a.io/oursx/x", digest, now, Refuse},
+		{"exception", "a.io/urgent", digest, now, Exception},
+		{"exception for another digest", "a.io/urgent", other, now, Refuse},
+		{"expired exception", "a.io/expired", digest, now, Refuse},
+		{"deny beats allow", "a.io/both", digest, now.Add(-30 * day), Reject},
+		{"deny everything of a name", "a.io/bad", other, now.Add(-30 * day), Reject},
+		{"deny beats trust", "a.io/ours/bad", digest, now, Reject},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, mode := range []string{Observe, Enforce} {
+				p := Policy{Mode: mode, MinAge: 7 * day, Trusted: []string{"a.io/ours/", "a.io/one"}, Exceptions: exceptions}
+				d := p.Decide(now, Item{OCI, tt.item, tt.version, tt.released})
+				if d.Verdict != tt.want {
+					t.Errorf("%s: %s, want %s", mode, d.Verdict, tt.want)
+				}
+				if want := tt.want == Accept || tt.want == Exception || tt.want == Refuse && mode == Observe; d.Allowed() != want {
+					t.Errorf("%s: allowed %v, want %v", mode, d.Allowed(), want)
+				}
+			}
+		})
+	}
+}
+
+func TestMessageSaysWhen(t *testing.T) {
+	p := Policy{Mode: Enforce, MinAge: 7 * day}
+	got := p.Decide(now, Item{OCI, "a.io/r", digest, now}).Message()
+	for _, want := range []string{"a.io/r", digest, "2027-01-01T12:00:00Z", "2027-01-08T12:00:00Z", "minimum age 7d", "exceptions"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("%q does not say %q", got, want)
+		}
+	}
+}
+
+func TestParseExceptions(t *testing.T) {
+	const good = `
+allow:
+  - {protocol: oci, name: docker.io/library/caddy, digest: "` + digest + `", reason: first use, approved_by: alice, expires: 2027-01-31}
+  - {protocol: oci, name: docker.io/library/caddy, digest: "` + other + `", reason: old, approved_by: alice, expires: 2026-01-01T10:00:00Z}
+deny:
+  - {protocol: oci, name: docker.io/evil/app, version: "*", reason: malware report}
+  - {protocol: oci, name: docker.io/evil/other, digest: "` + digest + `", reason: malware report}
+`
+	e, err := ParseExceptions([]byte(good), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(e.Allow) != 2 || len(e.Deny) != 2 || !e.Allow[0].Expires.Equal(time.Date(2027, 1, 31, 0, 0, 0, 0, time.UTC)) {
+		t.Errorf("read %+v", e)
+	}
+	if _, err := ParseExceptions(nil, now); err != nil {
+		t.Errorf("an empty file: %v", err)
+	}
+	for _, tt := range []struct{ name, old, replacement, want string }{
+		{"no digest", `digest: "` + digest + `", reason: first`, "reason: first", "allow[0]: digest"},
+		{"short digest", digest + `", reason: first`, `sha256:11", reason: first`, "allow[0]: digest"},
+		{"a tag for a digest", `digest: "` + digest + `", reason: first`, "version: latest, reason: first", "field version not found"},
+		{"any version", `digest: "` + digest + `", reason: first`, `version: "*", reason: first`, "field version not found"},
+		{"no reason", "reason: first use, ", "", "allow[0]: reason"},
+		{"blank reason", "reason: first use", `reason: " "`, "allow[0]: reason"},
+		{"no approver", "approved_by: alice, expires: 2027-01-31", "expires: 2027-01-31", "allow[0]: approved_by"},
+		{"no expiry", ", expires: 2027-01-31", "", "allow[0]: expires"},
+		{"expiry too far away", "2027-01-31", "2027-02-01", "allow[0]: expires"},
+		{"expiry that is no date", "2027-01-31", "soon", "soon"},
+		{"no name", "name: docker.io/library/caddy, digest: \"" + digest, "digest: \"" + digest, "allow[0]: name"},
+		{"name without a registry", "docker.io/library/caddy, digest: \"" + digest, "caddy, digest: \"" + digest, "allow[0]: name"},
+		{"unknown protocol", "{protocol: oci", "{protocol: npm", "allow[0]: protocol"},
+		{"unknown key", "approved_by: alice", "approved: alice", "approved"},
+		{"deny without a digest", `version: "*", `, "", "deny[0]: set digest"},
+		{"deny a tag", `version: "*"`, "version: latest", "deny[0]: set digest"},
+		{"deny without a reason", `"*", reason: malware report`, `"*"`, "deny[0]: reason"},
+		{"two documents", "\ndeny:", "\n---\ndeny:", "more than one"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			text := strings.Replace(good, tt.old, tt.replacement, 1)
+			if text == good {
+				t.Fatal("nothing was replaced")
+			}
+			if _, err := ParseExceptions([]byte(text), now); err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("got %v, want it to contain %q", err, tt.want)
+			}
+		})
+	}
+}

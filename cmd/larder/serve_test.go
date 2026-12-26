@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -52,7 +53,7 @@ func TestServe(t *testing.T) {
 	if code, _, stderr := runCLI(t, "serve", "--config", path); code != 1 || !strings.Contains(stderr, "run `larder migrate`") {
 		t.Fatalf("on an empty database: exit code %d, stderr %q; want it refused with the command to run", code, stderr)
 	}
-	for _, want := range []string{"applied 3 migrations", "applied 0 migrations"} {
+	for _, want := range []string{"applied 4 migrations", "applied 0 migrations"} {
 		if code, stdout, stderr := runCLI(t, "migrate", "--config", path); code != 0 || !strings.Contains(stdout, want) {
 			t.Fatalf("migrate: exit code %d, %q, %q; want %q", code, stdout, stderr, want)
 		}
@@ -90,6 +91,76 @@ func TestServe(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Errorf("/readyz: %d", resp.StatusCode)
 	}
+	cancel()
+	if got := <-code; got != 0 {
+		t.Errorf("exit code %d after an interrupt, want 0", got)
+	}
+}
+
+// A signal makes a running server read the exceptions file again, and larder
+// doctor says when it has.
+func TestReloadAndDoctor(t *testing.T) {
+	path := serveConfig(t, "127.0.0.1:0", testenv.Postgres(t), testenv.NewBucket(t))
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exceptions := writeConfig(t, "")
+	path = writeConfig(t, string(raw)+"age_gate: {exceptions_file: "+exceptions+"}\n")
+	if code, _, stderr := runCLI(t, "migrate", "--config", path); code != 0 {
+		t.Fatal(stderr)
+	}
+	if code, stdout, stderr := runCLI(t, "doctor", "--config", path); code != 1 || !strings.Contains(stdout, "no server is running") || !strings.Contains(stderr, "larder serve") {
+		t.Errorf("without a server: exit code %d, %q, %q", code, stdout, stderr)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	logs, stderr := io.Pipe()
+	code := make(chan int, 1)
+	go func() {
+		code <- dispatch(ctx, []string{"serve", "--config", path}, io.Discard, stderr)
+		_ = stderr.Close()
+	}()
+	lines := bufio.NewScanner(logs)
+	expect := func(message string) {
+		t.Helper()
+		for lines.Scan() {
+			if strings.Contains(lines.Text(), message) {
+				return
+			}
+		}
+		t.Fatalf("larder never logged %q", message)
+	}
+	hangUp := func() {
+		t.Helper()
+		if err := syscall.Kill(os.Getpid(), syscall.SIGHUP); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expect(`"msg":"listening"`)
+	doctor := func(want int, output string, args ...string) {
+		t.Helper()
+		if code, stdout, stderr := runCLI(t, append([]string{"doctor", "--config", path}, args...)...); code != want || !strings.Contains(stdout+stderr, output) {
+			t.Errorf("doctor %v: exit code %d, %q, %q; want %d and %q", args, code, stdout, stderr, want, output)
+		}
+	}
+	doctor(0, "1 of 1 running servers")
+	if err := os.WriteFile(exceptions, []byte("deny: [{protocol: oci, name: a.io/evil, version: '*', reason: malware}]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	doctor(1, "0 of 1 running servers")
+	doctor(1, "after 10ms", "--wait-config", "--timeout", "10ms")
+	hangUp()
+	expect("reloaded the exceptions")
+	doctor(0, "1 of 1 running servers", "--wait-config")
+	if err := os.WriteFile(exceptions, []byte("deny: ["), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hangUp()
+	expect("were not reloaded")
+	doctor(1, "parse YAML")
+	go func() { _, _ = io.Copy(io.Discard, logs) }()
 	cancel()
 	if got := <-code; got != 0 {
 		t.Errorf("exit code %d after an interrupt, want 0", got)

@@ -31,8 +31,12 @@ type services struct {
 	// sets its own login.
 	token string
 	// auth goes into the configuration.
-	auth   config.Auth
-	bucket testenv.Bucket
+	auth config.Auth
+	// ageGate goes into the configuration too. Without a mode it observes, so
+	// a test about something else can pull at once.
+	ageGate config.AgeGate
+	trusted []string
+	bucket  testenv.Bucket
 }
 
 func newServices(t *testing.T) services {
@@ -90,11 +94,15 @@ func (s services) config(t *testing.T, upstreams map[string]config.Upstream) con
 			t.Fatal(err)
 		}
 	}
+	if s.ageGate.Mode == "" {
+		s.ageGate = config.AgeGate{Mode: config.Observe, MinAge: week}
+	}
 	return config.Config{
 		Database:   config.Database{URLFile: database},
 		Storage:    config.Storage{Endpoint: s.bucket.Endpoint, Region: "us-east-1", Bucket: s.bucket.Name, CredentialsFile: credentials},
 		Encryption: config.Encryption{RootKeyFiles: []string{s.rootKey}},
-		OCI:        config.OCI{Upstreams: upstreams},
+		AgeGate:    s.ageGate,
+		OCI:        config.OCI{Upstreams: upstreams, Trusted: s.trusted},
 		Auth:       s.auth,
 	}
 }

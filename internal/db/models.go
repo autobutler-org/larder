@@ -29,6 +29,17 @@ type DataKey struct {
 	CreatedAt         time.Time
 }
 
+type Manifest struct {
+	Upstream   string
+	Repository string
+	Digest     string
+	FirstSeen  time.Time
+	Children   []string
+	Subject    string
+	DataKey    int64
+	Mac        []byte
+}
+
 type Object struct {
 	Name   string
 	State  string
@@ -39,6 +50,22 @@ type Object struct {
 	DataKey      int64
 	HeaderSha256 []byte
 	Mac          []byte
+}
+
+type Server struct {
+	ID     string
+	Config string
+	SeenAt time.Time
+}
+
+type Tag struct {
+	Upstream   string
+	Repository string
+	Tag        string
+	Digest     string
+	PointedAt  time.Time
+	DataKey    int64
+	Mac        []byte
 }
 
 type Token struct {

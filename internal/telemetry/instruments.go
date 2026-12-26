@@ -38,6 +38,7 @@ type instruments struct {
 	transfer        metric.Int64Counter
 	integrity       metric.Int64Counter
 	loginFailures   metric.Int64Counter
+	ageDecisions    metric.Int64Counter
 	activeRequests  metric.Int64UpDownCounter
 	activeFetches   metric.Int64UpDownCounter
 	bucketRequests  metric.Int64UpDownCounter
@@ -70,6 +71,7 @@ func newInstruments(m metric.Meter) (*instruments, error) {
 		transfer:        counter("larder.transfer", "By", "Bytes moved, by direction."),
 		integrity:       counter("larder.integrity.failures", "{failure}", "Content that did not match its digest."),
 		loginFailures:   counter("larder.login.failures", "{failure}", "Logins that were refused."),
+		ageDecisions:    counter("larder.age_gate.decisions", "{decision}", "Decisions of the age gate."),
 		activeRequests:  active("http.server.active_requests", "{request}", "HTTP server requests in progress."),
 		activeFetches:   active("larder.fetches.active", "{fetch}", "Fetches from upstreams in progress."),
 		bucketRequests:  active("larder.bucket.requests.active", "{request}", "Requests to the bucket in progress or waiting for a connection."),
@@ -107,6 +109,13 @@ func (t *Telemetry) IntegrityFailure(ctx context.Context, source string) {
 // or a fixed one, and reason is from a fixed list.
 func (t *Telemetry) LoginFailure(ctx context.Context, issuer, reason string) {
 	t.instruments.loginFailures.Add(context.WithoutCancel(ctx), 1, metric.WithAttributes(attribute.String("issuer", issuer), attribute.String("reason", reason)))
+}
+
+// AgeGateDecision counts a decision of the age gate. Every value is from a
+// fixed list.
+func (t *Telemetry) AgeGateDecision(ctx context.Context, protocol, decision, mode string) {
+	t.instruments.ageDecisions.Add(context.WithoutCancel(ctx), 1, metric.WithAttributes(
+		attribute.String("protocol", protocol), attribute.String("decision", decision), attribute.String("mode", mode)))
 }
 
 // Fetch marks a fetch from upstream as active until the result is called.
@@ -181,6 +190,30 @@ func (t *Telemetry) WatchStorage(cached func(context.Context) (int64, error), po
 	}, usage, limit, count, most)
 	if err != nil {
 		return fmt.Errorf("register the storage gauges: %w", err)
+	}
+	return nil
+}
+
+// WatchReplicas reports, at each collection, how many different configurations
+// the running servers use. 1 is right.
+func (t *Telemetry) WatchReplicas(configs func(context.Context) (int64, error)) error {
+	gauge, err := t.instruments.meter.Int64ObservableGauge("larder.replica.configs", metric.WithUnit("{configuration}"), metric.WithDescription("Different configurations in use by the running servers."))
+	if err == nil {
+		_, err = t.instruments.meter.RegisterCallback(func(ctx context.Context, o metric.Observer) error {
+			ctx, cancel := context.WithTimeout(ctx, watchTimeout)
+			defer cancel()
+			done := t.StorageOperation(ctx, BackendPostgres, "measure")
+			n, err := configs(ctx)
+			done(err)
+			if err == nil {
+				o.ObserveInt64(gauge, n)
+			}
+			// Not returned, as in WatchStorage.
+			return nil
+		}, gauge)
+	}
+	if err != nil {
+		return fmt.Errorf("create the replica gauge: %w", err)
 	}
 	return nil
 }
