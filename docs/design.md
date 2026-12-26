@@ -264,7 +264,7 @@ An object is a standard age v1 file with one `mlkem768x25519` recipient. The pay
 | A CI job poisons the cache | Yes. Clients cannot write to cached names |
 | Upstream registry itself compromised | No, beyond the delay |
 
-Fetches go only to configured hosts. Redirects are followed with a limit, never to private addresses, and credentials are not sent to a different host.
+Fetches go only to configured hosts. Redirects are followed with a limit, never to private addresses, and credentials are not sent to a different host. An upstream configured with an `https` address is never asked over `http`, which covers its token endpoint and every redirect. Blocking private addresses is still to come with [issue 6](https://github.com/autobutler-org/larder/issues/6).
 
 ## Authentication
 

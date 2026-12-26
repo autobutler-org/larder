@@ -65,7 +65,8 @@ are never labels. They are on spans and log lines, where they help to trace one 
 ## What is never recorded
 
 Credentials, cookies, any other request header, query strings, and the caller's baggage and tracestate. Upstream
-redirects carry signatures in their query strings, so those are removed from spans and from error texts. An upstream
+redirects carry signatures in their query strings, so those are removed from spans and from error texts. The body of an
+upstream's error is dropped unread, since a redirect can lead anywhere. An upstream
 gets `traceparent` only when its `trace` setting is on.
 
 ## Objectives

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
@@ -91,5 +92,84 @@ func TestServeSaysWhenTheAddressIsTaken(t *testing.T) {
 	code, _, stderr := runCLI(t, "serve", "--config", path)
 	if code != 1 || !strings.Contains(stderr, "another listen address") {
 		t.Errorf("exit code %d, stderr %q", code, stderr)
+	}
+}
+
+// A client that announces a body and never sends it must not hold its
+// connection open.
+func TestMissingBodyEndsTheRequest(t *testing.T) {
+	const limit = 200 * time.Millisecond
+	for name, handler := range map[string]http.HandlerFunc{
+		"ignored": func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) },
+		"read":    func(_ http.ResponseWriter, r *http.Request) { _, _ = io.Copy(io.Discard, r.Body) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			listener, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			web := newWebServer(handler, limit)
+			go func() { _ = web.Serve(listener) }()
+			defer web.Close()
+			conn, err := new(net.Dialer).DialContext(t.Context(), "tcp", listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			begin := time.Now()
+			_ = conn.SetDeadline(begin.Add(5 * time.Second))
+			if _, err := io.WriteString(conn, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.Copy(io.Discard, conn); err != nil {
+				t.Errorf("still open after %s: %v", time.Since(begin), err)
+			}
+		})
+	}
+}
+
+// The limit must not end a slow answer to a request without a body, nor an
+// upload whose handler moves the deadline as bytes arrive.
+func TestSlowTransfersAreNotCut(t *testing.T) {
+	const limit = 200 * time.Millisecond
+	web := newWebServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(time.Minute))
+			_, _ = io.Copy(io.Discard, r.Body)
+		} else {
+			time.Sleep(3 * limit)
+		}
+		if err := r.Context().Err(); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		_, _ = io.WriteString(w, "done")
+	}), limit)
+	srv := httptest.NewUnstartedServer(web.Handler)
+	srv.Config = web
+	srv.Start()
+	defer srv.Close()
+	slow, send := io.Pipe()
+	go func() {
+		for range 4 {
+			_, _ = io.WriteString(send, "x")
+			time.Sleep(limit)
+		}
+		_ = send.Close()
+	}()
+	for method, body := range map[string]io.Reader{http.MethodGet: nil, http.MethodPut: slow} {
+		req, err := http.NewRequestWithContext(t.Context(), method, srv.URL, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil || string(got) != "done" {
+			t.Errorf("%s: %d %q, %v", method, resp.StatusCode, got, err)
+		}
 	}
 }

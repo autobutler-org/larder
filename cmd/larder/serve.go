@@ -20,6 +20,8 @@ const (
 	drainTimeout = 30 * time.Second
 	// flushTimeout is how long telemetry gets to send what is buffered.
 	flushTimeout = 5 * time.Second
+	// bodyTimeout is how long a client gets to send the body of a request.
+	bodyTimeout = 10 * time.Second
 )
 
 func serveCommand() command {
@@ -80,7 +82,7 @@ func serve(ctx context.Context, cfg config.Config, stderr io.Writer) error {
 		return err
 	}
 
-	web := &http.Server{Handler: srv, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
+	web := newWebServer(srv, bodyTimeout)
 	failed := make(chan error, 1)
 	go func() { failed <- web.Serve(listener) }()
 	tel.Logger().Info("listening", "addr", listener.Addr().String(), "version", version)
@@ -96,4 +98,19 @@ func serve(ctx context.Context, cfg config.Config, stderr io.Writer) error {
 		return errors.Join(fmt.Errorf("requests were still running after %s: %w", drainTimeout, err), web.Close())
 	}
 	return nil
+}
+
+// newWebServer serves handler and gives clients bodyLimit to send a request's
+// body. A handler that takes large uploads must move the deadline as bytes
+// arrive, with http.ResponseController. http.Server's ReadTimeout would do the
+// same for bodies, but also end slow downloads.
+func newWebServer(handler http.Handler, bodyLimit time.Duration) *http.Server {
+	limited := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ContentLength != 0 {
+			// Fails only where there is no connection to time.
+			_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(bodyLimit))
+		}
+		handler.ServeHTTP(w, r)
+	})
+	return &http.Server{Handler: limited, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
 }

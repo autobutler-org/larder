@@ -147,6 +147,11 @@ func serve(w http.ResponseWriter, r *http.Request, name, reference, unknown stri
 	h.Set("Docker-Content-Digest", content.Digest)
 	h.Set("ETag", `"`+content.Digest+`"`)
 	h.Set("X-Content-Type-Options", "nosniff")
+	if strings.Contains(r.Header.Get("Range"), ",") {
+		// For several ranges net/http reads from a goroutine that can outlive
+		// the request, and so the content. No registry client asks for them.
+		r.Header.Del("Range")
+	}
 	stored := &checkedReader{ReadSeeker: content}
 	http.ServeContent(w, r, "", time.Time{}, stored)
 	if stored.err != nil {

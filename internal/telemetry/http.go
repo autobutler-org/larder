@@ -190,6 +190,9 @@ type responseWriter struct {
 	err     error
 }
 
+// Unwrap lets http.ResponseController reach the connection.
+func (w *responseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
 func (w *responseWriter) WriteHeader(status int) {
 	if w.status == 0 {
 		w.status, w.first = status, time.Now()

@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -70,7 +71,7 @@ func New(upstreamName string, cfg config.Upstream, tel *telemetry.Telemetry) (*C
 		base:     base.Scheme + "://" + base.Host,
 		registry: registry,
 		auth:     auth,
-		rt: tel.Transport(upstreamName, "oci", cfg.Trace, &http.Transport{
+		rt: guard{httpsOnly: base.Scheme == "https", next: tel.Transport(upstreamName, "oci", cfg.Trace, &http.Transport{
 			Proxy:                 http.ProxyFromEnvironment,
 			DialContext:           dialer.DialContext,
 			ForceAttemptHTTP2:     true,
@@ -80,9 +81,38 @@ func New(upstreamName string, cfg config.Upstream, tel *telemetry.Telemetry) (*C
 			ResponseHeaderTimeout: 30 * time.Second,
 			// Layers are compressed already, and a digest covers the bytes as sent.
 			DisableCompression: true,
-		}),
+		})},
 		sessions: map[string]*http.Client{},
 	}, nil
+}
+
+// guard is under everything that talks to a registry: the content, the login,
+// token endpoints and every redirect.
+type guard struct {
+	// httpsOnly refuses http. The registry library tries it by itself when
+	// https fails for a host it takes for a local one, and would send the
+	// credentials there.
+	httpsOnly bool
+	next      http.RoundTripper
+}
+
+func (g guard) RoundTrip(req *http.Request) (*http.Response, error) {
+	if g.httpsOnly && req.URL.Scheme != "https" {
+		return nil, errors.New("refused a request without TLS, since the upstream's url is https")
+	}
+	resp, err := g.next.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= http.StatusBadRequest {
+		// The library puts the body of an error into its own error, which is
+		// logged. A redirect can lead anywhere, so that could be anything.
+		// Reading a little first lets the connection be used again.
+		_, _ = io.CopyN(io.Discard, resp.Body, 4<<10)
+		_ = resp.Body.Close()
+		resp.Body, resp.ContentLength = http.NoBody, 0
+	}
+	return resp, nil
 }
 
 // Get requests kind ("manifests" or "blobs") reference of repository. On

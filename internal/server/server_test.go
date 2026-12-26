@@ -674,3 +674,21 @@ func TestPanicIsServerError(t *testing.T) {
 		t.Errorf("%v server errors, want 1", got)
 	}
 }
+
+// Several ranges in one request are answered with everything. net/http would
+// read the content from a goroutine that outlives a canceled request.
+func TestSeveralRangesAreIgnored(t *testing.T) {
+	clearOTEL(t)
+	up := newUpstream(t)
+	img := randomImage(t)
+	up.push(t, "r", img)
+	digest, content := firstLayer(t, img)
+	l := start(t, map[string]config.Upstream{"a.io": {URL: up.URL}})
+	resp, body := l.get(t, "/v2/a.io/r/blobs/"+digest, "Range", "bytes=0-1,5-9")
+	if resp.StatusCode != http.StatusOK || !bytes.Equal(body, content) {
+		t.Errorf("%d with %d bytes, want 200 with all %d", resp.StatusCode, len(body), len(content))
+	}
+	if resp, body := l.get(t, "/v2/a.io/r/blobs/"+digest, "Range", "bytes=5-9"); resp.StatusCode != http.StatusPartialContent || !bytes.Equal(body, content[5:10]) {
+		t.Errorf("one range: %d with %d bytes", resp.StatusCode, len(body))
+	}
+}
