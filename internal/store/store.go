@@ -111,7 +111,7 @@ type Store struct {
 	tel    *telemetry.Telemetry
 	// Manifests need no upload slot: they are small, and must not wait for
 	// large layers.
-	uploads, downloads *limiter
+	uploads, downloads *shares
 	// cacheLimit is the most bytes of cached objects cleanup leaves, and
 	// readLimit how long one may be read.
 	cacheLimit int64
@@ -157,10 +157,10 @@ func Open(ctx context.Context, cfg config.Config, tel *telemetry.Telemetry) (_ *
 	}
 	s := &Store{
 		pool: pool, client: client, bucket: cfg.Storage.Bucket, root: root, tel: tel,
-		uploads: newLimiter(maxUploads), downloads: newLimiter(maxDownloads),
+		uploads: newShares(maxUploads), downloads: newShares(maxDownloads),
 		cacheLimit: int64(cfg.Storage.MaxCacheBytes), readLimit: ReadLimit,
 	}
-	if err := tel.WatchStorage(usage(pool), s.cacheLimit, pool, requests.watch(), s.uploads.watch(), s.downloads.watch()); err != nil {
+	if err := tel.WatchStorage(usage(pool), s.cacheLimit, pool, requests.watch(), s.uploads.all.watch(), s.downloads.all.watch()); err != nil {
 		return nil, err
 	}
 	if err := tel.WatchJobs(jobAges(pool)); err != nil {
@@ -368,12 +368,13 @@ func (s *Store) gone(ctx context.Context, name, digest string) error {
 func (s *Store) open(ctx context.Context, name string, size int64, header []byte, key *keys.DataKey, whole bool) (_ *Content, err error) {
 	waiting, cancel := context.WithTimeout(ctx, opTimeout)
 	defer cancel()
-	if err := s.downloads.acquire(waiting); err != nil {
-		return nil, fmt.Errorf("%w: %d other downloads are running: %w", ErrBucket, maxDownloads, err)
+	release, err := s.downloads.acquire(waiting)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %d other downloads are running, or %d of the same caller: %w", ErrBucket, maxDownloads, maxDownloads/callerShare, err)
 	}
 	defer func() {
 		if err != nil {
-			s.downloads.release()
+			release()
 		}
 	}()
 	done := s.tel.StorageOperation(ctx, telemetry.BackendBucket, "open")
@@ -410,7 +411,7 @@ func (s *Store) open(ctx context.Context, name string, size int64, header []byte
 	return &Content{
 		ReadSeeker: io.NewSectionReader(plain, 0, size), sealed: sealed, release: sync.OnceFunc(func() {
 			expire()
-			s.downloads.release()
+			release()
 		}), Size: size,
 	}, nil
 }
@@ -433,10 +434,11 @@ func (l *Lease) Save(ctx context.Context, digest, mediaType string, size int64, 
 // calls check once r is read, and stores nothing if that returns an error.
 func (l *Lease) SaveTag(ctx context.Context, mediaType string, size int64, r io.Reader, check func() error) error {
 	if l.Item.Kind != KindManifest {
-		if err := l.store.acquireUpload(ctx); err != nil {
+		release, err := l.store.acquireUpload(ctx)
+		if err != nil {
 			return err
 		}
-		defer l.store.uploads.release()
+		defer release()
 	}
 	w, err := l.store.write(ctx, "", size, r, nil)
 	if err != nil {
@@ -467,10 +469,11 @@ func (l *Lease) end(digest string) also {
 // write, and it and also may be nil.
 func (s *Store) save(ctx context.Context, key Key, mediaType string, size int64, r io.Reader, shared *Lease, also also) error {
 	if key.Kind != KindManifest {
-		if err := s.acquireUpload(ctx); err != nil {
+		release, err := s.acquireUpload(ctx)
+		if err != nil {
 			return err
 		}
-		defer s.uploads.release()
+		defer release()
 	}
 	w, err := s.write(ctx, key.Digest, size, r, shared)
 	if err != nil {
@@ -479,12 +482,13 @@ func (s *Store) save(ctx context.Context, key Key, mediaType string, size int64,
 	return s.commit(context.WithoutCancel(ctx), w, key, mediaType, also)
 }
 
-// acquireUpload waits for an upload slot, which the caller releases.
-func (s *Store) acquireUpload(ctx context.Context) error {
-	if err := s.uploads.acquire(ctx); err != nil {
-		return fmt.Errorf("%w: %d other uploads are running: %w", ErrBucket, maxUploads, err)
+// acquireUpload waits for an upload slot, which the result gives back.
+func (s *Store) acquireUpload(ctx context.Context) (release func(), err error) {
+	release, err = s.uploads.acquire(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %d other uploads are running, or %d of the same caller: %w", ErrBucket, maxUploads, maxUploads/callerShare, err)
 	}
-	return nil
+	return release, nil
 }
 
 // written is an object that is complete in the bucket and not ready.

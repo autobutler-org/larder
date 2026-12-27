@@ -171,8 +171,14 @@ Each server limits what it does at once. More has to wait:
 | What | Limit | When it is reached |
 | --- | --- | --- |
 | Layers being stored, both fetched and pushed | 16 | The next one waits: a fetch for up to 30 minutes, a push for as long as its client does |
+| Layers one caller pushes | 8 | The caller's next one waits, for as long as its client does |
 | Downloads | 200 | The next one waits for 10 seconds, then gets 503. A client that takes more than 2 minutes to read 32 KiB is cut off |
+| Downloads of one caller | 100 | As above, for that caller only |
 | Requests to the bucket | 256 | The next one waits as long as its operation may take |
+
+A caller is a token's name, or the issuer and subject of an OpenID Connect login, however many tokens it has. So a slow
+or hostile one leaves half of a server to the others. Give each cluster, team or CI system a token with its own name:
+those that share a name share its part. A layer larder fetches from an upstream counts for no caller.
 
 While a layer larger than 16 MiB is fetched, larder writes it to the bucket twice: once as the object it keeps, and once in
 parts that all servers can read at once. The parts are deleted when the layer is complete.

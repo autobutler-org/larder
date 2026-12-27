@@ -38,6 +38,9 @@ const (
 	maxDownloads = 200
 	// maxRequests is the most requests to the bucket at once.
 	maxRequests = 256
+	// One caller may have the most uploads, and the most downloads, divided by
+	// callerShare at once.
+	callerShare = 2
 	// maxAttempts includes the first one. The waits between them start under
 	// 200 ms, double, and stay under a second, each cut by a random amount.
 	maxAttempts = 5
@@ -75,6 +78,77 @@ func (l *limiter) release() { <-l.slots }
 // watch is how telemetry sees the limiter.
 func (l *limiter) watch() telemetry.Limit {
 	return telemetry.Limit{Active: func() int64 { return int64(len(l.slots)) }, Waiting: l.waiting.Load, Max: int64(cap(l.slots))}
+}
+
+type callerKey struct{}
+
+// WithCaller says who the uploads and downloads under ctx are for, so they
+// count toward that caller's share. Without a caller only the total limits
+// them.
+func WithCaller(ctx context.Context, name string) context.Context {
+	return context.WithValue(ctx, callerKey{}, name)
+}
+
+// shares is a limiter that gives each caller only a part of its slots, so one
+// with slow transfers cannot hold them all.
+type shares struct {
+	all *limiter
+	// callers are those who have or wait for a slot.
+	mu      sync.Mutex
+	callers map[string]*share
+}
+
+type share struct {
+	*limiter
+	users int
+}
+
+func newShares(n int) *shares { return &shares{all: newLimiter(n), callers: map[string]*share{}} }
+
+// acquire waits for a slot, which the result gives back. Call it once.
+func (s *shares) acquire(ctx context.Context) (release func(), err error) {
+	name, _ := ctx.Value(callerKey{}).(string)
+	if name == "" {
+		return s.all.release, s.all.acquire(ctx)
+	}
+	own := s.enter(name)
+	// First the caller's own, so whoever waits for it holds nothing of the rest.
+	if err := own.acquire(ctx); err != nil {
+		s.leave(name)
+		return nil, err
+	}
+	giveBack := func() {
+		own.release()
+		s.leave(name)
+	}
+	if err := s.all.acquire(ctx); err != nil {
+		giveBack()
+		return nil, err
+	}
+	return func() {
+		s.all.release()
+		giveBack()
+	}, nil
+}
+
+func (s *shares) enter(name string) *share {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	own := s.callers[name]
+	if own == nil {
+		own = &share{limiter: newLimiter(cap(s.all.slots) / callerShare)}
+		s.callers[name] = own
+	}
+	own.users++
+	return own
+}
+
+func (s *shares) leave(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.callers[name].users--; s.callers[name].users == 0 {
+		delete(s.callers, name)
+	}
 }
 
 // limited holds a slot for each request until its body is closed, and reports

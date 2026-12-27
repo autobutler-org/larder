@@ -83,10 +83,11 @@ func (s *Store) Append(ctx context.Context, repository, id string, chunk Chunk) 
 		return size, nil
 	}
 	defer s.tel.Upload(ctx)()
-	if err := s.acquireUpload(ctx); err != nil {
+	release, err := s.acquireUpload(ctx)
+	if err != nil {
 		return 0, err
 	}
-	defer s.uploads.release()
+	defer release()
 	w, err := s.write(ctx, "", chunk.Size, chunk, nil)
 	if err != nil {
 		return 0, err

@@ -90,6 +90,8 @@ type Shared struct {
 	parts, next int
 	part        *object
 	at          int64
+	// release gives back the download slot of part.
+	release func()
 	// err is why no more bytes come, to tell it from damage.
 	err    error
 	stream io.Reader
@@ -169,7 +171,7 @@ func (r *Shared) Close() {
 	if r.part != nil {
 		_ = r.part.Close()
 		r.part = nil
-		r.store.downloads.release()
+		r.release()
 	}
 }
 
@@ -208,12 +210,14 @@ func (r sealedParts) open() error {
 	}
 	waiting, cancel := context.WithTimeout(r.ctx, opTimeout)
 	defer cancel()
-	if err := r.store.downloads.acquire(waiting); err != nil {
-		return fmt.Errorf("%w: %d other downloads are running: %w", ErrBucket, maxDownloads, err)
+	release, err := r.store.downloads.acquire(waiting)
+	if err != nil {
+		return fmt.Errorf("%w: %d other downloads are running, or %d of the same caller: %w", ErrBucket, maxDownloads, maxDownloads/callerShare, err)
 	}
+	r.release = release
 	r.part, r.at = &object{ctx: r.ctx, store: r.store, name: partName(r.object, r.next)}, 0
 	done := r.store.tel.StorageOperation(r.ctx, telemetry.BackendBucket, "open")
-	err := r.part.open(true)
+	err = r.part.open(true)
 	if minio.ToErrorResponse(err).Code == minio.NoSuchKey || err == nil && r.part.size == 0 {
 		// Deleted, since the object is complete.
 		done(nil)

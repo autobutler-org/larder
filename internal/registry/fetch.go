@@ -72,8 +72,9 @@ func (r *Registry) refresh(ctx context.Context, from *source, item store.Item, p
 	flight := r.flights.DoChan(item.Upstream+" "+item.Repository+" "+item.Kind+" "+item.Reference, func() (any, error) {
 		r.running.Add(1)
 		defer r.running.Done()
-		// Keeps the trace of the first caller.
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), fetchTimeout)
+		// Keeps the trace of the first caller, but not their share of the
+		// store: others may wait for this fetch.
+		ctx, cancel := context.WithTimeout(store.WithCaller(context.WithoutCancel(ctx), ""), fetchTimeout)
 		defer cancel()
 		defer context.AfterFunc(r.closing, cancel)()
 		return nil, r.obtain(ctx, from, item)
