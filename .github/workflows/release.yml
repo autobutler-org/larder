@@ -44,7 +44,9 @@ jobs:
       - name: Test
         if: steps.version.outputs.new
         run: |
-          make check services/up test/services services/down
+          # The tests that need services run in the next line.
+          LARDER_TEST_SERVICES=skip make check
+          make services/up test/services services/down
           make test/debian
       - name: Build
         if: steps.version.outputs.new
