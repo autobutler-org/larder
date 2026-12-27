@@ -8,7 +8,8 @@
 // the object, then the state "ready" once the digest matched, if the claim
 // still holds. Get only sees ready objects, so a
 // server killed at any point leaves nothing that can be served, and a row that
-// names what it left. Cleanup removes that, and evicts cached objects (cleanup.go).
+// names what it left. Only Shared (share.go) reads a blob before that, and says
+// so. Cleanup removes that, and evicts cached objects (cleanup.go).
 // A change of the data key adds one for new objects, and Reencrypt moves the
 // hosted ones to it (rotate.go).
 //
@@ -420,9 +421,13 @@ func (s *Store) open(ctx context.Context, name string, size int64, header []byte
 // number of bytes r will give, or -1. When it fails it stores nothing: with
 // ErrDigestMismatch if the bytes do not have the digest, with ErrLeaseLost if
 // the lease ran out, and with a *SourceError if reading from r failed. Only
-// ErrLeaseLost ends the lease.
+// ErrLeaseLost ends the lease. A blob can be read with Shared meanwhile.
 func (l *Lease) Save(ctx context.Context, digest, mediaType string, size int64, r io.Reader) error {
-	return l.store.save(ctx, l.Item.Key(digest), mediaType, size, r, l.end(digest))
+	var shared *Lease
+	if l.Item.Kind == KindBlob {
+		shared = l
+	}
+	return l.store.save(ctx, l.Item.Key(digest), mediaType, size, r, shared, l.end(digest))
 }
 
 // SaveTag is Save for a tag whose digest nobody knows before the end of r. It
@@ -435,7 +440,7 @@ func (l *Lease) SaveTag(ctx context.Context, mediaType string, size int64, r io.
 		}
 		defer release()
 	}
-	w, err := l.store.write(ctx, "", size, r)
+	w, err := l.store.write(ctx, "", size, r, nil)
 	if err != nil {
 		return err
 	}
@@ -460,8 +465,9 @@ func (l *Lease) end(digest string) also {
 
 // save reads r to its end and stores it under key. It returns
 // ErrDigestMismatch, and stores nothing, when the bytes do not have key's
-// digest, and a *SourceError when reading from r failed. also may be nil.
-func (s *Store) save(ctx context.Context, key Key, mediaType string, size int64, r io.Reader, also also) error {
+// digest, and a *SourceError when reading from r failed. shared is as for
+// write, and it and also may be nil.
+func (s *Store) save(ctx context.Context, key Key, mediaType string, size int64, r io.Reader, shared *Lease, also also) error {
 	if key.Kind != KindManifest {
 		release, err := s.acquireUpload(ctx)
 		if err != nil {
@@ -469,7 +475,7 @@ func (s *Store) save(ctx context.Context, key Key, mediaType string, size int64,
 		}
 		defer release()
 	}
-	w, err := s.write(ctx, key.Digest, size, r)
+	w, err := s.write(ctx, key.Digest, size, r, shared)
 	if err != nil {
 		return err
 	}
@@ -502,8 +508,9 @@ func (w written) mac() []byte {
 // write encrypts r into a new object, whose row says the digest wanted. It
 // returns ErrDigestMismatch when the bytes have another, unless wanted is
 // empty, and leaves nothing behind when it fails. ctx only ends the reading.
-// The writes that follow must be able to finish or to clean up.
-func (s *Store) write(ctx context.Context, wanted string, size int64, r io.Reader) (written, error) {
+// The writes that follow must be able to finish or to clean up. Unless shared
+// is nil, other servers can read the object while that lease lasts.
+func (s *Store) write(ctx context.Context, wanted string, size int64, r io.Reader, shared *Lease) (written, error) {
 	name := objectPrefix + rand.Text()
 	var current db.CurrentDataKeyRow
 	if err := s.query(ctx, "begin", func(ctx context.Context, q *db.Queries) (err error) {
@@ -526,13 +533,19 @@ func (s *Store) write(ctx context.Context, wanted string, size int64, r io.Reade
 		}
 		return written{}, err
 	}
+	if shared != nil {
+		if err := shared.share(ctx, name, size, header[:], dataKey); err != nil {
+			s.discard(ctx, name, "")
+			return written{}, err
+		}
+	}
 	buffer := int64(partSize)
 	if sealedSize >= 0 {
 		// One more byte than there is, so that the first read finds the end.
 		buffer = min(buffer, sealedSize+1)
 	}
 	done := s.tel.StorageOperation(ctx, telemetry.BackendBucket, "write")
-	uploadID, err := s.upload(ctx, name, sealed, make([]byte, buffer), func() error {
+	uploadID, err := s.upload(ctx, name, sealed, make([]byte, buffer), shared, func() error {
 		if src.err != nil {
 			return src.err
 		}
@@ -553,6 +566,11 @@ func (s *Store) write(ctx context.Context, wanted string, size int64, r io.Reade
 	done(err)
 	if err != nil {
 		return written{}, err
+	}
+	if shared != nil && uploadID != "" {
+		if err := s.removeParts(ctx, name); err != nil {
+			s.tel.Logger().WarnContext(ctx, "parts of a stored object were left behind, which are deleted in a few days", "object", name, "err", err)
+		}
 	}
 	return written{name, "sha256:" + hex.EncodeToString(hash.Sum(nil)), src.n, header[:], dataKey, "writing"}, nil
 }

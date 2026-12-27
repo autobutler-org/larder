@@ -22,6 +22,7 @@ import (
 	"github.com/autobutler-org/larder/internal/telemetry"
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
+	"golang.org/x/sync/errgroup"
 )
 
 const (
@@ -253,8 +254,9 @@ func newClient(section string, cfg config.Storage, requests *limiter, throttled 
 
 // upload writes sealed to a new object, one part at a time through buf, and
 // calls check once it has read everything and before the object can exist. The
-// multipart upload's ID, if there is one, is valid also after an error.
-func (s *Store) upload(ctx context.Context, name string, sealed io.Reader, buf []byte, check func() error) (uploadID string, err error) {
+// multipart upload's ID, if there is one, is valid also after an error. shared
+// is as for write.
+func (s *Store) upload(ctx context.Context, name string, sealed io.Reader, buf []byte, shared *Lease, check func() error) (uploadID string, err error) {
 	core := minio.Core{Client: s.client}
 	opts := minio.PutObjectOptions{ContentType: "application/octet-stream"}
 	send := func(what string, do func(ctx context.Context) error) error {
@@ -301,15 +303,33 @@ func (s *Store) upload(ctx context.Context, name string, sealed io.Reader, buf [
 			}
 		}
 		if n > 0 {
-			if err := send("write", func(ctx context.Context) error {
-				part, err := core.PutObjectPart(ctx, s.bucket, name, uploadID, len(parts)+1, bytes.NewReader(buf[:n]), int64(n), minio.PutObjectPartOptions{Md5Base64: sum})
-				parts = append(parts, minio.CompletePart{PartNumber: part.PartNumber, ETag: part.ETag})
+			// Whoever wants the last part can wait for the whole object.
+			share := shared != nil && !last
+			var copied errgroup.Group
+			if share {
+				copied.Go(func() error {
+					return send("share", func(ctx context.Context) error {
+						_, err := core.PutObject(ctx, s.bucket, partName(name, len(parts)+1), bytes.NewReader(buf[:n]), int64(n), sum, "", opts)
+						return err
+					})
+				})
+			}
+			var part minio.ObjectPart
+			err := send("write", func(ctx context.Context) (err error) {
+				part, err = core.PutObjectPart(ctx, s.bucket, name, uploadID, len(parts)+1, bytes.NewReader(buf[:n]), int64(n), minio.PutObjectPartOptions{Md5Base64: sum})
 				return err
-			}); err != nil {
+			})
+			if err := errors.Join(err, copied.Wait()); err != nil {
 				return uploadID, err
 			}
+			parts = append(parts, minio.CompletePart{PartNumber: part.PartNumber, ETag: part.ETag})
 			if err := s.keepUpload(ctx, name, uploadID); err != nil {
 				return uploadID, err
+			}
+			if share {
+				if err := shared.addPart(ctx); err != nil {
+					return uploadID, err
+				}
 			}
 		}
 		if last {
@@ -333,7 +353,7 @@ func (s *Store) keepUpload(ctx context.Context, name, uploadID string) error {
 }
 
 // remove deletes an object that is not ready, and aborts its upload if it has
-// one. Neither has to exist.
+// one, with the parts that could be read. None has to exist.
 func (s *Store) remove(ctx context.Context, name, uploadID string) (err error) {
 	ctx, cancel := context.WithTimeout(ctx, opTimeout)
 	defer cancel()
@@ -343,6 +363,9 @@ func (s *Store) remove(ctx context.Context, name, uploadID string) (err error) {
 		err := minio.Core{Client: s.client}.AbortMultipartUpload(ctx, s.bucket, name, uploadID)
 		if err != nil && minio.ToErrorResponse(err).Code != minio.NoSuchUpload {
 			return fmt.Errorf("%w: abort the upload of %s: %w", ErrBucket, name, err)
+		}
+		if err := s.removeParts(ctx, name); err != nil {
+			return err
 		}
 	}
 	// Also after an abort: the upload may have been completed.

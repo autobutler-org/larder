@@ -9,6 +9,18 @@ import (
 	"context"
 )
 
+const addSharedPart = `-- name: AddSharedPart :execrows
+UPDATE fetches SET parts = parts + 1 WHERE fence = $1 AND until > clock_timestamp()
+`
+
+func (q *Queries) AddSharedPart(ctx context.Context, fence int64) (int64, error) {
+	result, err := q.db.Exec(ctx, addSharedPart, fence)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const checkTag = `-- name: CheckTag :exec
 INSERT INTO tag_checks (upstream, repository, tag, checked_at) VALUES ($1, $2, $3, clock_timestamp())
 ON CONFLICT (upstream, repository, tag) DO UPDATE SET checked_at = excluded.checked_at
@@ -28,7 +40,8 @@ func (q *Queries) CheckTag(ctx context.Context, arg CheckTagParams) error {
 const claimFetch = `-- name: ClaimFetch :one
 INSERT INTO fetches (upstream, repository, kind, reference, until)
 VALUES ($1, $2, $3, $4, clock_timestamp() + make_interval(secs => $5::float8))
-ON CONFLICT (upstream, repository, kind, reference) DO UPDATE SET fence = DEFAULT, failure = NULL, until = excluded.until
+ON CONFLICT (upstream, repository, kind, reference) DO UPDATE SET fence = DEFAULT, failure = NULL, until = excluded.until,
+    object = NULL, size = NULL, header_sha256 = NULL, mac = NULL, parts = 0
 WHERE fetches.until <= clock_timestamp()
 RETURNING fence
 `
@@ -149,6 +162,55 @@ func (q *Queries) FindPause(ctx context.Context, upstream string) (float64, erro
 	return seconds, err
 }
 
+const findShared = `-- name: FindShared :one
+SELECT objects.name, fetches.size::bigint AS size, fetches.header_sha256, fetches.mac, fetches.parts,
+    data_keys.id AS key_id, data_keys.wrapped, data_keys.mac AS key_mac
+FROM fetches
+JOIN objects ON objects.name = fetches.object
+JOIN data_keys ON data_keys.id = objects.data_key
+WHERE fetches.upstream = $1 AND fetches.repository = $2 AND fetches.kind = $3 AND fetches.reference = $4
+    AND fetches.failure IS NULL AND fetches.until > clock_timestamp()
+`
+
+type FindSharedParams struct {
+	Upstream   string
+	Repository string
+	Kind       string
+	Reference  string
+}
+
+type FindSharedRow struct {
+	Name         string
+	Size         int64
+	HeaderSha256 []byte
+	Mac          []byte
+	Parts        int32
+	KeyID        int64
+	Wrapped      []byte
+	KeyMac       []byte
+}
+
+func (q *Queries) FindShared(ctx context.Context, arg FindSharedParams) (FindSharedRow, error) {
+	row := q.db.QueryRow(ctx, findShared,
+		arg.Upstream,
+		arg.Repository,
+		arg.Kind,
+		arg.Reference,
+	)
+	var i FindSharedRow
+	err := row.Scan(
+		&i.Name,
+		&i.Size,
+		&i.HeaderSha256,
+		&i.Mac,
+		&i.Parts,
+		&i.KeyID,
+		&i.Wrapped,
+		&i.KeyMac,
+	)
+	return i, err
+}
+
 const pauseUpstream = `-- name: PauseUpstream :exec
 INSERT INTO pauses (upstream, until) VALUES ($1, clock_timestamp() + make_interval(secs => $2::float8))
 ON CONFLICT (upstream) DO UPDATE SET until = greatest(pauses.until, excluded.until)
@@ -176,6 +238,33 @@ type RenewFetchParams struct {
 
 func (q *Queries) RenewFetch(ctx context.Context, arg RenewFetchParams) (int64, error) {
 	result, err := q.db.Exec(ctx, renewFetch, arg.Fence, arg.Seconds)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const shareFetch = `-- name: ShareFetch :execrows
+UPDATE fetches SET object = $2::text, size = $3::bigint, header_sha256 = $4::bytea, mac = $5::bytea
+WHERE fence = $1 AND until > clock_timestamp()
+`
+
+type ShareFetchParams struct {
+	Fence        int64
+	Object       string
+	Size         int64
+	HeaderSha256 []byte
+	Mac          []byte
+}
+
+func (q *Queries) ShareFetch(ctx context.Context, arg ShareFetchParams) (int64, error) {
+	result, err := q.db.Exec(ctx, shareFetch,
+		arg.Fence,
+		arg.Object,
+		arg.Size,
+		arg.HeaderSha256,
+		arg.Mac,
+	)
 	if err != nil {
 		return 0, err
 	}

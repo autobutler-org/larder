@@ -103,7 +103,9 @@ func (t *Telemetry) Middleware(next http.Handler) http.Handler {
 		defer func() {
 			t.instruments.activeRequests.Add(rec, -1, active)
 			p := recover()
-			if p != nil {
+			// A handler that cuts its answer short on purpose says why.
+			cut, _ := p.(error)
+			if p != nil && (info.Err == nil || !errors.Is(cut, http.ErrAbortHandler)) {
 				info.Outcome = OutcomeServerError
 				info.Err = fmt.Errorf("panic: %v", p)
 				if rw.status == 0 {

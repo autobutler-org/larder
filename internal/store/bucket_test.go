@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"path"
 	"runtime/debug"
 	"runtime/metrics"
 	"slices"
@@ -80,7 +81,7 @@ func TestExactlyFullParts(t *testing.T) {
 		if _, err := s.pool.Exec(t.Context(), "INSERT INTO objects (name, digest, data_key) VALUES ($1, 'x', 1)", name); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.upload(t.Context(), name, bytes.NewReader(content), make([]byte, partSize), func() error { return nil }); err != nil {
+		if _, err := s.upload(t.Context(), name, bytes.NewReader(content), make([]byte, partSize), nil, func() error { return nil }); err != nil {
 			t.Fatalf("%d bytes: %v", size, err)
 		}
 		if info, err := bucket.Client.StatObject(t.Context(), bucket.Name, name, minio.StatObjectOptions{}); err != nil || info.Size != int64(size) {
@@ -300,6 +301,11 @@ func TestSixteenLargeUploadsStayWithinMemory(t *testing.T) {
 			mu.Lock()
 			received += n
 			mu.Unlock()
+			w.Header().Set("ETag", `"0"`)
+			return true
+		case r.Method == http.MethodPut && strings.Contains(path.Base(r.URL.Path), "."):
+			// What other servers read meanwhile.
+			_, _ = io.Copy(io.Discard, r.Body)
 			w.Header().Set("ETag", `"0"`)
 			return true
 		case r.Method == http.MethodPost && query.Has("uploadId"):

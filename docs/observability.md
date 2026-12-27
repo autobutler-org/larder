@@ -24,7 +24,7 @@ down never delays a request; larder drops data and logs a warning. JSON logs go 
 | `http.server.request.duration` | histogram | `http.request.method`, `http.response.status_code`, `http.route`, `url.scheme` | Latency: whole requests, in seconds |
 | `larder.request.time_to_first_byte` | histogram | `protocol`, `cache`, `outcome` | Latency: until the answer starts, in seconds |
 | `http.client.request.duration` | histogram | `upstream`, `http.request.method`, `http.response.status_code`, `error.type`, `job` | Latency: requests to upstreams with their bodies, in seconds. Logins count too, and so do questions to Docker Hub's API about push times. `job` is `tag_watch` for the requests of the [tag watch](configuration.md#when-the-clock-starts), and absent for those a client waits for. Requests to an issuer of `auth.issuers` carry its name as `upstream` |
-| `larder.storage.operation.duration` | histogram | `backend`, `operation`, `result` | Latency: `backend` is `postgres` (`login`, `now`, `remember`, `tag`, `point`, `lineage`, `find`, `find_pause`, `claim`, `renew`, `release`, `fail`, `confirm`, `pause`, `sight`, `use`, `watch_due`, `watch_tags`, `watched`, `begin`, `finish`, `upload`, `forget`, `measure`, `mount`, `list`, `remove`, `reencrypt`, `touch`, `job`, `clean`, `sweep`, `turn`, `go_index`, `go_versions`, `go_remember`, and `upload_begin`, `upload_find`, `upload_append`, `upload_segments`, `upload_end`) or `bucket` (`open`, `check`, `write`, `delete`, `turn`). `write` includes waiting for the upstream or the client, and `delete` aborting a multipart upload. `result` is `ok`, `error` or `canceled`, in seconds |
+| `larder.storage.operation.duration` | histogram | `backend`, `operation`, `result` | Latency: `backend` is `postgres` (`login`, `now`, `remember`, `tag`, `point`, `lineage`, `find`, `find_pause`, `claim`, `renew`, `share`, `find_shared`, `release`, `fail`, `confirm`, `pause`, `sight`, `use`, `watch_due`, `watch_tags`, `watched`, `begin`, `finish`, `upload`, `forget`, `measure`, `mount`, `list`, `remove`, `reencrypt`, `touch`, `job`, `clean`, `sweep`, `turn`, `go_index`, `go_versions`, `go_remember`, and `upload_begin`, `upload_find`, `upload_append`, `upload_segments`, `upload_end`) or `bucket` (`open`, `check`, `write`, `delete`, `turn`). `write` includes waiting for the upstream or the client, and `delete` aborting a multipart upload. `result` is `ok`, `error` or `canceled`, in seconds |
 | `larder.requests` | counter | `protocol`, `operation`, `cache`, `outcome`, `upstream` | Traffic and errors: registry requests by how they ended. `upstream` is there only with the outcome `upstream_error`, to tell which one fails |
 | `larder.transfer` | counter | `protocol`, `direction` | Traffic: bytes `to_client`, `from_client` and `from_upstream` |
 | `larder.integrity.failures` | counter | `source` | Errors: content from `upstream` that did not match its digest, or an object from `storage` or its database row that is not what larder wrote |
@@ -84,6 +84,9 @@ well.
 | `client_error` | Bad request, refused login, no access, not found, a push that does not match its digest, or the client left | No |
 | `upstream_error` | The upstream failed, limits larder's requests or sent content that does not match its digest, or an issuer is down | No |
 | `server_error` | larder's fault: Postgres or the bucket is down, damaged data or a bug | Yes |
+
+An answer that larder cut short, such as a [layer that failed its check](configuration.md#when-an-upstream-is-slow-limited-or-down)
+after its first bytes were sent, has the status 200 or 206. Its `outcome` says what went wrong.
 
 While Postgres or the bucket is down, requests get 503 with `Retry-After` and count as `server_error`.
 

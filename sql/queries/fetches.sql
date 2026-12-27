@@ -3,7 +3,8 @@
 -- agree. Returns no row while another claim runs or a failure is remembered.
 INSERT INTO fetches (upstream, repository, kind, reference, until)
 VALUES ($1, $2, $3, $4, clock_timestamp() + make_interval(secs => sqlc.arg(seconds)::float8))
-ON CONFLICT (upstream, repository, kind, reference) DO UPDATE SET fence = DEFAULT, failure = NULL, until = excluded.until
+ON CONFLICT (upstream, repository, kind, reference) DO UPDATE SET fence = DEFAULT, failure = NULL, until = excluded.until,
+    object = NULL, size = NULL, header_sha256 = NULL, mac = NULL, parts = 0
 WHERE fetches.until <= clock_timestamp()
 RETURNING fence;
 
@@ -14,6 +15,22 @@ WHERE upstream = $1 AND repository = $2 AND kind = $3 AND reference = $4 AND fai
 -- name: RenewFetch :execrows
 UPDATE fetches SET until = clock_timestamp() + make_interval(secs => sqlc.arg(seconds)::float8)
 WHERE fence = $1 AND until > clock_timestamp();
+
+-- name: ShareFetch :execrows
+UPDATE fetches SET object = sqlc.arg(object)::text, size = sqlc.arg(size)::bigint, header_sha256 = sqlc.arg(header_sha256)::bytea, mac = sqlc.arg(mac)::bytea
+WHERE fence = $1 AND until > clock_timestamp();
+
+-- name: AddSharedPart :execrows
+UPDATE fetches SET parts = parts + 1 WHERE fence = $1 AND until > clock_timestamp();
+
+-- name: FindShared :one
+SELECT objects.name, fetches.size::bigint AS size, fetches.header_sha256, fetches.mac, fetches.parts,
+    data_keys.id AS key_id, data_keys.wrapped, data_keys.mac AS key_mac
+FROM fetches
+JOIN objects ON objects.name = fetches.object
+JOIN data_keys ON data_keys.id = objects.data_key
+WHERE fetches.upstream = $1 AND fetches.repository = $2 AND fetches.kind = $3 AND fetches.reference = $4
+    AND fetches.failure IS NULL AND fetches.until > clock_timestamp();
 
 -- name: EndFetch :execrows
 -- Deletes nothing once the claim has run out. In a transaction, nobody else

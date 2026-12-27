@@ -19,6 +19,10 @@ const (
 	// stalePatience is how long a caller waits for the upstream when there is
 	// an older copy to serve instead. The fetch goes on.
 	stalePatience = 5 * time.Second
+	// layerPatience is how long a caller waits for a whole layer before it gets
+	// what is there. containerd wants headers within 30 seconds. A fetch that
+	// ends sooner is answered with its status and with verified bytes only.
+	layerPatience = 10 * time.Second
 	// pollEvery is how often a server looks whether another one is done.
 	pollEvery = 250 * time.Millisecond
 	// A failed fetch is not tried again for a while, by any server.
@@ -27,6 +31,9 @@ const (
 	// stopTimeout is how long fetches get to clean up at shutdown.
 	stopTimeout = 10 * time.Second
 )
+
+// errPatience means that the fetch goes on and the caller would not wait.
+var errPatience = fmt.Errorf("no answer in time: %w", context.DeadlineExceeded)
 
 // fetcher runs fetches apart from the requests that want them.
 type fetcher struct {
@@ -80,7 +87,7 @@ func (r *Registry) refresh(ctx context.Context, from *source, item store.Item, p
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-timer.C:
-		return fmt.Errorf("%w: no answer within %s: %w", ErrUpstream, patience, context.DeadlineExceeded)
+		return fmt.Errorf("%w: after %s: %w", ErrUpstream, patience, errPatience)
 	}
 }
 

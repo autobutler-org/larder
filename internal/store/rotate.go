@@ -169,7 +169,7 @@ func (s *Store) reencrypt(ctx context.Context, old db.OldHostedObjectRow) error 
 		return err
 	}
 	defer content.Close()
-	w, err := s.write(ctx, old.Digest, old.Size, content)
+	w, err := s.write(ctx, old.Digest, old.Size, content, nil)
 	if source, ok := errors.AsType[*SourceError](err); ok {
 		// The source is the bucket, not a client.
 		return source.Err

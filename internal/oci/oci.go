@@ -6,6 +6,7 @@ package oci
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -201,6 +202,10 @@ func serve(w http.ResponseWriter, r *http.Request, upstreamName, repository, ref
 		Refuse(w, r, upstreamName, unknown, err)
 		return
 	}
+	if answer.Pending != nil {
+		stream(w, r, upstreamName, unknown, answer.Pending)
+		return
+	}
 	Send(w, r, answer)
 }
 
@@ -245,6 +250,73 @@ func Refuse(w http.ResponseWriter, r *http.Request, upstreamName, unknown string
 		info.Outcome = telemetry.OutcomeServerError
 		login.Fail(w, http.StatusInternalServerError, "UNKNOWN", "larder failed; its log has the cause")
 	}
+}
+
+// stream answers with a layer that is still being fetched. The status goes out
+// before larder knows that the layer is good. If it is not, the answer is cut
+// short.
+func stream(w http.ResponseWriter, r *http.Request, upstreamName, unknown string, layer *registry.Pending) {
+	ctx, info := r.Context(), telemetry.Describe(r.Context())
+	info.Cache = telemetry.CacheMiss
+	whole := Whole(r)
+	size := layer.Size(ctx, !whole)
+	status, start, streams := http.StatusOK, int64(0), whole || r.Method == http.MethodHead && size >= 0 && r.Header.Get("Range") == ""
+	if first, open := strings.CutSuffix(strings.TrimPrefix(r.Header.Get("Range"), "bytes="), "-"); open && r.Method == http.MethodGet && r.Header.Get("If-Range") == "" {
+		// A client that goes on with a download. Any other range is rare, and
+		// waits for the layer: the encrypted parts can only be read from the start.
+		if n, err := strconv.ParseUint(first, 10, 63); err == nil && int64(n) < size { // #nosec G115 -- it has 63 bits
+			status, start, streams = http.StatusPartialContent, int64(n), true // #nosec G115
+		}
+	}
+	if !streams {
+		content, err := layer.Stored(ctx, whole)
+		if err != nil {
+			Refuse(w, r, upstreamName, unknown, err)
+			return
+		}
+		send(w, r, content)
+		return
+	}
+	h := w.Header()
+	describe(h, "application/octet-stream", layer.Digest)
+	h.Set("Accept-Ranges", "bytes")
+	if status == http.StatusPartialContent {
+		h.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, size-1, size))
+	}
+	if size >= 0 {
+		h.Set("Content-Length", strconv.FormatInt(size-start, 10))
+	}
+	w.WriteHeader(status)
+	if r.Method == http.MethodHead {
+		return
+	}
+	// Fails only where there is no connection to flush.
+	_ = http.NewResponseController(w).Flush()
+	if err := layer.Copy(ctx, w, start); err != nil {
+		if errors.Is(err, registry.ErrCaller) || errors.Is(err, store.ErrTooSlow) {
+			info.Outcome, info.Err = telemetry.OutcomeClientError, err
+		} else {
+			// Only for what it says about the request: the status is out.
+			Refuse(nowhere{}, r, upstreamName, unknown, err)
+			info.Outcome = cmp.Or(info.Outcome, telemetry.OutcomeClientError)
+		}
+		panic(http.ErrAbortHandler)
+	}
+}
+
+// nowhere drops an answer.
+type nowhere struct{}
+
+func (nowhere) Header() http.Header         { return http.Header{} }
+func (nowhere) Write(p []byte) (int, error) { return len(p), nil }
+func (nowhere) WriteHeader(int)             {}
+
+// describe sets the headers of content.
+func describe(h http.Header, mediaType, digest string) {
+	h.Set("Content-Type", mediaType)
+	h.Set("Docker-Content-Digest", digest)
+	h.Set("ETag", `"`+digest+`"`)
+	h.Set("X-Content-Type-Options", "nosniff")
 }
 
 // StaleWarning is the Warning header of an answer the upstream did not confirm.
@@ -311,10 +383,7 @@ func send(w http.ResponseWriter, r *http.Request, content *store.Content) {
 	_ = conn.SetWriteDeadline(time.Now().Add(store.ReadLimit + time.Minute))
 	defer func() { _ = conn.SetWriteDeadline(time.Time{}) }()
 	h := w.Header()
-	h.Set("Content-Type", content.MediaType)
-	h.Set("Docker-Content-Digest", content.Digest)
-	h.Set("ETag", `"`+content.Digest+`"`)
-	h.Set("X-Content-Type-Options", "nosniff")
+	describe(h, content.MediaType, content.Digest)
 	stored := &checkedReader{Content: content, header: h}
 	http.ServeContent(w, r, "", time.Time{}, stored)
 	if errors.Is(stored.err, store.ErrTooSlow) {

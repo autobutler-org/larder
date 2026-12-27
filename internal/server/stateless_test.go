@@ -88,7 +88,8 @@ func TestKilledServerLeavesNothingServed(t *testing.T) {
 	completes := func(r *http.Request) bool { return r.Method == http.MethodPost && r.URL.Query().Has("uploadId") }
 	tests := map[string]struct {
 		hook func(k links, kill func())
-		// stored is how many objects the killed server leaves.
+		// stored is how many objects the killed server leaves, without the
+		// copies of parts that others could read.
 		stored int
 	}{
 		"before the upload": {func(k links, kill func()) {
@@ -130,7 +131,15 @@ func TestKilledServerLeavesNothingServed(t *testing.T) {
 			if !killed.Load() {
 				t.Fatal("the write never reached the step")
 			}
-			left, writing := shared.bucket.Objects(t), shared.names(t, "writing")
+			writing := shared.names(t, "writing")
+			var left []string
+			for _, object := range shared.bucket.Objects(t) {
+				if whole, _, part := strings.Cut(object, "."); !part {
+					left = append(left, object)
+				} else if !slices.Contains(writing, whole) {
+					t.Errorf("no row names the object of the part %s", object)
+				}
+			}
 			if len(left) != tt.stored || len(writing) != 1 || len(shared.names(t, "ready")) != 0 {
 				t.Errorf("left objects %v, writing rows %v; want %d objects, 1 writing row and no ready one", left, writing, tt.stored)
 			}

@@ -309,7 +309,7 @@ func TestAbandonedWritesAndUploads(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A server that was killed between the object and the last transaction.
-	left, err := s.write(t.Context(), "", 4, strings.NewReader("left"))
+	left, err := s.write(t.Context(), "", 4, strings.NewReader("left"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

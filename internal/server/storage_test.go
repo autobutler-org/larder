@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -188,7 +189,8 @@ func TestAnotherServerAbortsAnUpload(t *testing.T) {
 	reached, k := shared.linked(t)
 	victim := reached.start(t, upstreams)
 	k.bucket.hook(nil, func(r *http.Request) {
-		if r.Method == http.MethodPut && r.URL.Query().Get("partNumber") == "1" {
+		// The second part, so that others could read the first.
+		if r.Method == http.MethodPut && r.URL.Query().Get("partNumber") == "2" {
 			k.cut()
 		}
 	})
@@ -202,8 +204,8 @@ func TestAnotherServerAbortsAnUpload(t *testing.T) {
 	}
 
 	other := shared.start(t, upstreams)
-	if err := other.srv.store.Cleanup(t.Context()); err != nil || len(shared.uploads(t)) != 1 {
-		t.Errorf("%v, %d uploads; want the recent one left alone", err, len(shared.uploads(t)))
+	if err := other.srv.store.Cleanup(t.Context()); err != nil || len(shared.uploads(t)) != 1 || !slices.Contains(shared.bucket.Objects(t), shared.names(t, "writing")[0]+".1") {
+		t.Errorf("%v, %d uploads, objects %v; want the recent ones left alone", err, len(shared.uploads(t)), shared.bucket.Objects(t))
 	}
 	shared.exec(t, "UPDATE objects SET upload_seen_at = now() - interval '61 minutes'")
 	shared.exec(t, "UPDATE jobs SET until = now()")
@@ -212,5 +214,8 @@ func TestAnotherServerAbortsAnUpload(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatalf("uploads %q and rows %q are still there", shared.uploads(t), shared.names(t, "writing"))
 		}
+	}
+	if left := shared.bucket.Objects(t); slices.ContainsFunc(left, func(name string) bool { return strings.HasPrefix(name, "o/") }) {
+		t.Errorf("the objects %v are left", left)
 	}
 }
