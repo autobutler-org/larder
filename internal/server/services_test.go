@@ -63,7 +63,7 @@ func newServices(t *testing.T) services {
 	}
 	// A test that is about them starts the background jobs itself.
 	s.exec(t, "UPDATE jobs SET until = now() + interval '1 day'")
-	s.token, _ = s.create(t, "tester", auth.Access{Push: []string{"*"}}, time.Hour)
+	s.token, _ = s.create(t, "tester", auth.Access{Push: []string{"*"}}, 365*day)
 	return s
 }
 

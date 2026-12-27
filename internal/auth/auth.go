@@ -133,11 +133,11 @@ func Open(ctx context.Context, pool *pgxpool.Pool, root *keys.Root, recovery str
 			return err
 		}
 		for _, key := range stored {
-			wrapped, err := root.RewrapTokenKey(keys.Wrapped{ID: key.ID, Sealed: key.Wrapped, MAC: key.Mac})
+			wrapped, stale, err := root.RewrapTokenKey(keys.Wrapped{ID: key.ID, Sealed: key.Wrapped, MAC: key.Mac})
 			if err != nil {
 				return fmt.Errorf("token key %d: %w\nCheck that encryption.root_key_files names the root key this database was created with", key.ID, err)
 			}
-			if key.RecoveryRecipient == recovery {
+			if !stale {
 				continue
 			}
 			if err := q.RewrapTokenKey(ctx, db.RewrapTokenKeyParams{ID: key.ID, Wrapped: wrapped.Sealed, Mac: wrapped.MAC, RecoveryRecipient: recovery}); err != nil {
@@ -197,7 +197,7 @@ func (t *Tokens) Create(ctx context.Context, name, issuer string, access Access,
 			return "", Token{}, err
 		}
 	}
-	token := Token{ID: rand.Text(), Name: name, Issuer: issuer, Access: access, Expires: time.Now().Add(lifetime).Truncate(time.Second)}
+	token := Token{ID: rand.Text(), Name: name, Issuer: issuer, Access: access}
 	secret := rand.Text() + rand.Text()
 
 	ctx, cancel := context.WithTimeout(ctx, opTimeout)
@@ -207,6 +207,7 @@ func (t *Tokens) Create(ctx context.Context, name, issuer string, access Access,
 	if err != nil {
 		return "", Token{}, fmt.Errorf("%w: find the token key: %w", ErrDatabase, err)
 	}
+	token.Expires = current.Now.Add(lifetime).Truncate(time.Second)
 	key, err := t.root.TokenKey(keys.Wrapped{ID: current.ID, Sealed: current.Wrapped, MAC: current.Mac})
 	if err != nil {
 		return "", Token{}, err
@@ -254,7 +255,8 @@ func (t *Tokens) Revoke(ctx context.Context, id string) (found bool, err error) 
 	return n > 0, nil
 }
 
-// find returns a token's row and its signing key.
+// find returns a token's row with its signing key, and the database's time,
+// which all servers go by.
 func (t *Tokens) find(ctx context.Context, id string) (db.FindTokenRow, []byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, opTimeout)
 	defer cancel()
@@ -292,7 +294,7 @@ func (t *Tokens) Check(ctx context.Context, token string) (Caller, error) {
 	if !hmac.Equal(want, row.Mac) {
 		return Caller{}, &Refusal{IssuerLarder, ReasonInvalid}
 	}
-	if !time.Now().Before(row.ExpiresAt) {
+	if !row.Now.Before(row.ExpiresAt) {
 		return Caller{}, &Refusal{IssuerLarder, ReasonExpired}
 	}
 	name := row.Name
@@ -337,12 +339,12 @@ func (t *Tokens) Scope(ctx context.Context, caller Caller, want Access) (string,
 			granted.Push = append(granted.Push, name)
 		}
 	}
-	lifetime := min(ScopedLifetime, time.Until(caller.expires))
-	contents := scoped{caller.tokenID, caller.Name, granted, time.Now().Add(lifetime).Unix()}
-	_, key, err := t.find(ctx, caller.tokenID)
+	row, key, err := t.find(ctx, caller.tokenID)
 	if err != nil {
 		return "", 0, err
 	}
+	lifetime := min(ScopedLifetime, caller.expires.Sub(row.Now))
+	contents := scoped{caller.tokenID, caller.Name, granted, row.Now.Add(lifetime).Unix()}
 	sum, err := mac(key, purposeScoped, contents)
 	if err != nil {
 		return "", 0, err
@@ -363,9 +365,9 @@ func (t *Tokens) checkScoped(ctx context.Context, token string) (Caller, error) 
 	if errors.Join(err1, err2) != nil || json.Unmarshal(raw, &contents) != nil || !plain(contents.Parent) {
 		return Caller{}, malformed
 	}
-	// Only the parent's existence is asked here. What it says is not used, so
-	// changing its row changes nothing.
-	_, key, err := t.find(ctx, contents.Parent)
+	// Only the parent's existence and the time are asked here. What its row says
+	// is not used, so changing it changes nothing.
+	row, key, err := t.find(ctx, contents.Parent)
 	if err != nil {
 		return Caller{}, err
 	}
@@ -376,7 +378,7 @@ func (t *Tokens) checkScoped(ctx context.Context, token string) (Caller, error) 
 	if !hmac.Equal(want, sum) {
 		return Caller{}, &Refusal{IssuerLarder, ReasonInvalid}
 	}
-	if time.Now().Unix() >= contents.Expires {
+	if row.Now.Unix() >= contents.Expires {
 		return Caller{}, &Refusal{IssuerLarder, ReasonExpired}
 	}
 	return Caller{Name: contents.Name, Access: contents.Access, Scoped: true}, nil

@@ -11,19 +11,25 @@ import (
 )
 
 const currentTokenKey = `-- name: CurrentTokenKey :one
-SELECT id, wrapped, mac FROM token_keys ORDER BY id DESC LIMIT 1
+SELECT id, wrapped, mac, now()::timestamptz AS now FROM token_keys ORDER BY id DESC LIMIT 1
 `
 
 type CurrentTokenKeyRow struct {
 	ID      int64
 	Wrapped []byte
 	Mac     []byte
+	Now     time.Time
 }
 
 func (q *Queries) CurrentTokenKey(ctx context.Context) (CurrentTokenKeyRow, error) {
 	row := q.db.QueryRow(ctx, currentTokenKey)
 	var i CurrentTokenKeyRow
-	err := row.Scan(&i.ID, &i.Wrapped, &i.Mac)
+	err := row.Scan(
+		&i.ID,
+		&i.Wrapped,
+		&i.Mac,
+		&i.Now,
+	)
 	return i, err
 }
 
@@ -51,7 +57,7 @@ func (q *Queries) DeleteToken(ctx context.Context, id string) (int64, error) {
 
 const findToken = `-- name: FindToken :one
 SELECT tokens.name, tokens.issuer, tokens.read_access, tokens.push_access, tokens.expires_at, tokens.mac,
-    token_keys.id AS key_id, token_keys.wrapped, token_keys.mac AS key_mac
+    token_keys.id AS key_id, token_keys.wrapped, token_keys.mac AS key_mac, now()::timestamptz AS now
 FROM tokens
 JOIN token_keys ON token_keys.id = tokens.token_key
 WHERE tokens.id = $1
@@ -67,6 +73,7 @@ type FindTokenRow struct {
 	KeyID      int64
 	Wrapped    []byte
 	KeyMac     []byte
+	Now        time.Time
 }
 
 // The signing key comes with the token, so no server can hold an old one.
@@ -83,6 +90,7 @@ func (q *Queries) FindToken(ctx context.Context, id string) (FindTokenRow, error
 		&i.KeyID,
 		&i.Wrapped,
 		&i.KeyMac,
+		&i.Now,
 	)
 	return i, err
 }

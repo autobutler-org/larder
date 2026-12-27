@@ -1,6 +1,6 @@
 # Larder design
 
-This is the plan for v1. Most of it is not built yet: the [issues](https://github.com/autobutler-org/larder/issues/1) hold the
+This is the plan for v1. Some of it is not built yet: the [issues](https://github.com/autobutler-org/larder/issues/1) hold the
 build order, and [configuration.md](configuration.md) lists the settings that work today.
 
 ## Goals
@@ -213,7 +213,7 @@ Details that are easy to get wrong:
 - **Docker Hub push times** come from `tag_last_pushed` in Docker Hub's API, asked when a tag resolves to a digest that is still too young. The answer holds the digest too. If it is another one, or the API fails, the time Larder first saw the digest counts.
 - **Go index.** Larder keeps the entries younger than `min_age`. A version seen for the first time is refused until the index has been read past that moment, so a brand-new version cannot slip through. "Seen" means the mirror answered a request for the version's `.info`: its lists can name versions it never had. "Past" includes a margin of one minute, and that last minute is read again each time, for entries that arrive late. Until the first read completes, which takes minutes, Go requests return 503. Go toolchain downloads are modules too, so an urgent Go release needs an exception. Lists name versions of which nothing is known yet, since the request for the version decides.
 - **One reader of the Go index at a time.** A server reads a page while it holds a lock that belongs to a Postgres transaction, and the same transaction saves the page and the new position. A server that dies loses the lock with its connection, and another goes on from the saved position. Entries and position carry an HMAC. Measured on December 26, 2026, the seven days before held 672,262 versions. They take 202 MB in Postgres, half of it indexes, or about 300 bytes each. Reading them takes 337 requests of 2,000 lines, which took 18 minutes from a home connection. The size grows in proportion to `min_age`.
-- **Clock.** Ages and expiries use the clock of Postgres, never a server's own, so all servers decide the same. A decision is never stored.
+- **Clock.** Ages and expiries use the clock of Postgres, never a server's own, so all servers decide the same. This covers larder's own tokens. Only the expiry inside an outside issuer's token is compared with the server's clock, once, when it is exchanged. A decision is never stored.
 - **Same rules everywhere.** Each server records a hash of its configuration and exceptions. `larder.replica.configs` counts the different ones, and `larder doctor --wait-config` returns when all servers use the files it reads.
 
 A refusal says what to do:
@@ -247,7 +247,7 @@ root key        an age post-quantum identity, in a file outside the data
 ```
 
 - `larder key generate` writes the root key with mode 0600. Larder never creates one silently.
-- **The first data key** is created by the first server that starts, under a lock. Every server checks at startup that its root key opens all data keys. If the configured recovery key is not the one they are encrypted to, it encrypts them again.
+- **The first data key** is created by the first server that starts, under a lock. Every server checks at startup that its root key opens all data keys. If the configured recovery key is not the one they are encrypted to, it encrypts them again. Which one that is stands inside the encrypted and signed secret. The column that repeats it is for people to read, and larder does not believe it.
 - **Never cached.** A wrapped data key is read in the same query as the object it opens and unwrapped for that request, so rotation and removal take effect at once.
 - **Signed, not only encrypted.** Anyone can encrypt to a public key, so a wrapped key counts only with a valid HMAC over its purpose, its ID and its bytes. The HMAC key is derived from the root key's private half with HKDF. It is checked before anything is decrypted.
 - **Rows are signed too.** Each object's row (name, digest, size, header hash) and each repository's row (repository, kind, digest, object, media type) carries an HMAC under a key derived from the object's data key. Changing the root key therefore does not touch them.
@@ -294,7 +294,7 @@ An object is a standard age v1 file with one `mlkem768x25519` recipient. The pay
 | A CI job poisons the cache | Yes. Clients cannot write to cached names |
 | Upstream registry itself compromised | No, beyond the delay |
 
-Fetches go only to configured hosts. Redirects are followed with a limit, never to private addresses, and credentials are not sent to a different host. An upstream configured with an `https` address is never asked over `http`, which covers its token endpoint and every redirect. The address is checked after the name was resolved, at the moment of connecting, so DNS cannot get around it. Behind an HTTP proxy the proxy resolves names and has to do this.
+Fetches go only to configured hosts. Redirects are followed with a limit, never to private addresses, and credentials do not follow one to a different host. A registry's login does go to the token endpoint the registry names, which for Docker Hub is another host. An upstream configured with an `https` address is never asked over `http`, which covers its token endpoint and every redirect. The address is checked after the name was resolved, at the moment of connecting, so DNS cannot get around it. Behind an HTTP proxy the proxy resolves names and has to do this.
 
 ## Authentication
 
@@ -305,11 +305,13 @@ Everything needs a login except `/healthz` and `/readyz`. There are two kinds of
 
 A single function accepts a Larder token as a bearer token or as a Basic password, which covers npm, Go (netrc), pub and Docker. For OCI, `/v2/` answers with the usual challenge, and `/token` returns a token for five minutes, limited to the requested repositories the caller may use. That token is signed and not stored. It names the login it came from, so revoking the login ends it too.
 
+**Slow clients.** A client has 10 seconds to send its headers and 10 for a small body. One that sends a blob or a manifest may pause for 30 seconds, and one that reads an answer has 2 minutes to take each 32 KiB. So a client that stops cannot keep one of the few slots for uploads and downloads. One that trickles still can, which needs a valid token; [issue 37](https://github.com/autobutler-org/larder/issues/37) is about that.
+
 **No access looks the same everywhere.** Access is checked before the upstream, the cache or the repository is looked up. A caller without it gets the same 403, or the same 401 with a scoped token, whatever exists.
 
 **TLS.** Larder refuses to listen on anything but a loopback address without a certificate and an `https` `public_url`. The challenge sends clients to `public_url`, never to the Host header, once it is set.
 
-**Issuers.** Their keys are fetched at the first login and asked for again after an hour, in the background, while logins go on with the ones Larder has. An issuer that hangs or fails is asked less and less often, up to once a minute. Keys older than a day are not used, so a withdrawn key stops working even when the issuer cannot be reached. A token with an unknown key makes Larder ask again, at most once in five seconds, so nobody can use it to flood an issuer.
+**Issuers.** Their keys are fetched at the first login and asked for again after an hour, in the background, while logins go on with the ones Larder has. An issuer that hangs or fails is asked less and less often, up to once a minute. Keys older than a day are not used, so a withdrawn key stops working even when the issuer cannot be reached. A token with an unknown key makes Larder ask again, at most once in five seconds, so nobody can use it to flood an issuer. An answer may have 1 MiB, and the body of a failed one is dropped unread, since it could repeat larder's bearer token into the log.
 
 GitHub does not give OIDC tokens to workflows from forks in the usual setup. Errand's runner pods therefore read with their service account, and only trusted branches get push rights through GitHub's token.
 
@@ -338,7 +340,7 @@ OpenTelemetry is part of the walking skeleton. Factory's `internal/telemetry` is
 | | `larder.request.time_to_first_byte` | histogram, s | `protocol`, `cache`, `outcome` |
 | | `http.client.request.duration` | histogram, s | `upstream`, method, status, `error.type` |
 | | `larder.storage.operation.duration` | histogram, s | `operation`, `backend` (`postgres`, `bucket`), `result` |
-| Traffic | `larder.requests` | counter | `protocol`, `operation`, `cache`, `outcome` |
+| Traffic | `larder.requests` | counter | `protocol`, `operation`, `cache`, `outcome`, `upstream` |
 | | `larder.transfer` | counter, bytes | `protocol`, `direction` (`to_client`, `from_client`, `from_upstream`) |
 | Errors | `larder.requests` by `outcome` | counter | as above |
 | | `larder.age_gate.decisions` | counter | `protocol`, `decision`, `mode` |
@@ -372,7 +374,7 @@ A stored object that fails authentication is a `server_error` and an integrity f
 
 ### Label and privacy rules
 
-- Labels take values from fixed lists or the config file. Package names, versions, image names, digests, users, tokens, raw paths, redirect hosts and client addresses are never metric labels. The largest custom counter has at most 4 protocols × 6 operations × 5 cache states × 5 outcomes, or 600 series.
+- Labels take values from fixed lists or the config file. Package names, versions, image names, digests, users, tokens, raw paths, redirect hosts and client addresses are never metric labels. The largest custom counter, `larder.requests`, has fewer than 40 pairs of protocol and operation × 5 cache states × 5 outcomes, or 1,000 series, and one more label only for `upstream_error`: the upstream's name from the config file.
 - `cache` is `hit`, `miss`, `stale`, `hosted` or `none`. The upstream's config name replaces `server.address`, because redirect targets are unbounded. The server's own `server.address` is a constant, because clients choose the Host header.
 - Names, versions and digests may appear on spans and in logs, where they are useful for tracing one failure.
 - No credentials anywhere. `Authorization`, cookies, tokens, OIDC claims beyond the matched rule and subject, and key material are never recorded. Query strings are removed from every recorded URL, since registries put signatures in them. `otelhttp` already hides some known signature parameters, which is not enough. A test sends marked secrets through every path and searches all exported telemetry for them.

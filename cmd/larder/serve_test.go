@@ -324,13 +324,18 @@ func TestMissingBodyEndsTheRequest(t *testing.T) {
 	for name, handler := range map[string]http.HandlerFunc{
 		"ignored": func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) },
 		"read":    func(_ http.ResponseWriter, r *http.Request) { _, _ = io.Copy(io.Discard, r.Body) },
+		// As an upload that is refused before its body is read.
+		"refused": func(w http.ResponseWriter, _ *http.Request) {
+			_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
+			w.WriteHeader(http.StatusBadRequest)
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			listener, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
 			if err != nil {
 				t.Fatal(err)
 			}
-			web := newWebServer(handler, limit)
+			web := newWebServer(handler, limit, time.Minute)
 			go func() { _ = web.Serve(listener) }()
 			defer web.Close()
 			conn, err := new(net.Dialer).DialContext(t.Context(), "tcp", listener.Addr().String())
@@ -366,7 +371,7 @@ func TestSlowTransfersAreNotCut(t *testing.T) {
 			return
 		}
 		_, _ = io.WriteString(w, "done")
-	}), limit)
+	}), limit, limit)
 	srv := httptest.NewUnstartedServer(web.Handler)
 	srv.Config = web
 	srv.Start()
@@ -393,5 +398,63 @@ func TestSlowTransfersAreNotCut(t *testing.T) {
 		if err != nil || string(got) != "done" {
 			t.Errorf("%s: %d %q, %v", method, resp.StatusCode, got, err)
 		}
+	}
+}
+
+// A client that stops reading must not keep the download slot its handler
+// holds. One that is only slow gets everything.
+func TestStalledReaderEndsTheAnswer(t *testing.T) {
+	const limit = 500 * time.Millisecond
+	answer := make([]byte, 8<<20)
+	for _, protocol := range []string{"HTTP/1.1", "HTTP/2.0"} {
+		t.Run(protocol, func(t *testing.T) {
+			ended := make(chan error, 1)
+			web := newWebServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, err := w.Write(answer)
+				ended <- err
+			}), time.Minute, limit)
+			srv := httptest.NewUnstartedServer(web.Handler)
+			srv.Config = web
+			srv.EnableHTTP2 = protocol == "HTTP/2.0"
+			srv.StartTLS()
+			defer srv.Close()
+			get := func() *http.Response {
+				t.Helper()
+				req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				resp, err := srv.Client().Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if resp.Proto != protocol {
+					t.Fatalf("got %s", resp.Proto)
+				}
+				return resp
+			}
+			// Longer than the limit as a whole, and never idle for as long.
+			slow := get()
+			n := int64(0)
+			for range 8 {
+				time.Sleep(limit / 4)
+				m, _ := io.CopyN(io.Discard, slow.Body, 1<<20)
+				n += m
+			}
+			_ = slow.Body.Close()
+			if err := <-ended; err != nil || n != int64(len(answer)) {
+				t.Errorf("a slow client got %d bytes, %v", n, err)
+			}
+			stalled := get()
+			defer stalled.Body.Close()
+			select {
+			case err := <-ended:
+				if err == nil {
+					t.Error("the answer went out whole, so the test proves nothing")
+				}
+			case <-time.After(20 * limit):
+				t.Error("the handler still waits for a client that reads nothing")
+			}
+		})
 	}
 }

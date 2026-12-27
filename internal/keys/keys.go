@@ -39,6 +39,8 @@ const (
 	tokenKeyPurpose = "larder token key"
 	// tokenKeySize is the bytes of such a key, for HMAC-SHA256.
 	tokenKeySize = 32
+	// recoveryMark goes before the recovery key in a secret encrypted to one.
+	recoveryMark = "recovery key "
 
 	// What a derived key signs.
 	signsWrapped = "larder wrapped secrets v1"
@@ -72,6 +74,8 @@ type Root struct {
 	// signers has the derived key of each identity. The first one signs.
 	signers    [][]byte
 	recipients []age.Recipient
+	// recovery is the recovery key among the recipients, or empty.
+	recovery string
 	// names and snapshots have one entry for each root key as well.
 	names     []string
 	snapshots [][]byte
@@ -83,7 +87,7 @@ type Root struct {
 // one wraps new ones. recovery is a public key that can open them too, or
 // empty.
 func Load(files []string, recovery string) (*Root, error) {
-	root := &Root{}
+	root := &Root{recovery: recovery}
 	for _, path := range files {
 		key, err := readKey(path)
 		if err != nil {
@@ -229,7 +233,7 @@ func (r *Root) NewDataKey(id int64) (Wrapped, error) {
 
 // DataKey opens a wrapped data key.
 func (r *Root) DataKey(wrapped Wrapped) (*DataKey, error) {
-	text, err := r.unwrap(dataKeyPurpose, wrapped)
+	text, _, err := r.unwrap(dataKeyPurpose, wrapped)
 	if err != nil {
 		return nil, err
 	}
@@ -244,13 +248,22 @@ func (r *Root) DataKey(wrapped Wrapped) (*DataKey, error) {
 	return &DataKey{key, signer}, nil
 }
 
-// Rewrap wraps a data key again, to the recipients of today.
-func (r *Root) Rewrap(wrapped Wrapped) (Wrapped, error) {
-	key, err := r.DataKey(wrapped)
-	if err != nil {
-		return Wrapped{}, err
+// Rewrap wraps a data key again, to the recipients of today. stale reports
+// whether the recovery key it was encrypted to, if any, is not today's.
+func (r *Root) Rewrap(wrapped Wrapped) (_ Wrapped, stale bool, err error) {
+	if _, err := r.DataKey(wrapped); err != nil {
+		return Wrapped{}, false, err
 	}
-	return r.wrap(dataKeyPurpose, wrapped.ID, key.String())
+	return r.rewrap(dataKeyPurpose, wrapped)
+}
+
+func (r *Root) rewrap(purpose string, wrapped Wrapped) (_ Wrapped, stale bool, err error) {
+	text, recovery, err := r.unwrap(purpose, wrapped)
+	if err != nil {
+		return Wrapped{}, false, err
+	}
+	again, err := r.wrap(purpose, wrapped.ID, text)
+	return again, recovery != r.recovery, err
 }
 
 // NewTokenKey returns a new key that signs tokens, to store under id.
@@ -264,7 +277,7 @@ func (r *Root) NewTokenKey(id int64) (Wrapped, error) {
 
 // TokenKey opens a wrapped token key.
 func (r *Root) TokenKey(wrapped Wrapped) ([]byte, error) {
-	text, err := r.unwrap(tokenKeyPurpose, wrapped)
+	text, _, err := r.unwrap(tokenKeyPurpose, wrapped)
 	if err != nil {
 		return nil, err
 	}
@@ -275,23 +288,27 @@ func (r *Root) TokenKey(wrapped Wrapped) ([]byte, error) {
 	return key, nil
 }
 
-// RewrapTokenKey wraps a token key again, to the recipients of today.
-func (r *Root) RewrapTokenKey(wrapped Wrapped) (Wrapped, error) {
-	key, err := r.TokenKey(wrapped)
-	if err != nil {
-		return Wrapped{}, err
+// RewrapTokenKey is Rewrap for a token key.
+func (r *Root) RewrapTokenKey(wrapped Wrapped) (_ Wrapped, stale bool, err error) {
+	if _, err := r.TokenKey(wrapped); err != nil {
+		return Wrapped{}, false, err
 	}
-	return r.wrap(tokenKeyPurpose, wrapped.ID, base64.StdEncoding.EncodeToString(key))
+	return r.rewrap(tokenKeyPurpose, wrapped)
 }
 
-// wrap encrypts one line of text and signs the result. The purpose goes first
-// as a comment, which the age tool skips, so an unwrapped data key works as an
-// identity file.
+// wrap encrypts one line of text and signs the result. The purpose goes first,
+// and then the recovery key it is encrypted to: an age file does not say, and
+// nothing outside it can be believed. Both are comments, which the age tool
+// skips, so an unwrapped data key works as an identity file.
 func (r *Root) wrap(purpose string, id int64, text string) (Wrapped, error) {
+	notes := "# " + purpose + "\n"
+	if r.recovery != "" {
+		notes += "# " + recoveryMark + r.recovery + "\n"
+	}
 	var out bytes.Buffer
 	w, err := age.Encrypt(&out, r.recipients...)
 	if err == nil {
-		_, err = io.WriteString(w, "# "+purpose+"\n"+text+"\n")
+		_, err = io.WriteString(w, notes+text+"\n")
 	}
 	if err == nil {
 		err = w.Close()
@@ -306,21 +323,30 @@ func signWrapped(key []byte, purpose string, id int64, sealed []byte) []byte {
 	return sign(key, purpose, strconv.FormatInt(id, 10), string(sealed))
 }
 
-func (r *Root) unwrap(purpose string, wrapped Wrapped) (string, error) {
+// unwrap returns what wrap was given, and the recovery key it encrypted it to.
+func (r *Root) unwrap(purpose string, wrapped Wrapped) (text, recovery string, err error) {
 	// Before decrypting, so a secret someone else encrypted is never used.
 	if !r.unsigned && !slices.ContainsFunc(r.signers, func(key []byte) bool {
 		return hmac.Equal(wrapped.MAC, signWrapped(key, purpose, wrapped.ID, wrapped.Sealed))
 	}) {
-		return "", fmt.Errorf("the %s in the database was not written with this root key. A recovery key cannot stand in for the root key here: "+
+		return "", "", fmt.Errorf("the %s in the database was not written with this root key. A recovery key cannot stand in for the root key here: "+
 			"move to a new root key with larder key rotate-root --recovery-key", purpose)
 	}
 	plain, err := age.Decrypt(bytes.NewReader(wrapped.Sealed), r.identities...)
 	if err != nil {
-		return "", fmt.Errorf("the root key does not open the %s in the database: %w", purpose, err)
+		return "", "", fmt.Errorf("the root key does not open the %s in the database: %w", purpose, err)
 	}
 	raw, err := io.ReadAll(plain)
 	if err != nil {
-		return "", fmt.Errorf("the %s in the database is damaged: %w", purpose, err)
+		return "", "", fmt.Errorf("the %s in the database is damaged: %w", purpose, err)
 	}
-	return strings.TrimSpace(strings.TrimPrefix(string(raw), "# "+purpose+"\n")), nil
+	for line := range strings.Lines(string(raw)) {
+		line = strings.TrimSpace(line)
+		if note, ok := strings.CutPrefix(line, "# "); !ok {
+			text = line
+		} else if key, ok := strings.CutPrefix(note, recoveryMark); ok {
+			recovery = key
+		}
+	}
+	return text, recovery, nil
 }

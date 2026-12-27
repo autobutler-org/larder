@@ -6,7 +6,7 @@ SELECT pg_advisory_xact_lock(hashtextextended('larder token keys ' || current_sc
 SELECT id, wrapped, mac, recovery_recipient FROM token_keys ORDER BY id;
 
 -- name: CurrentTokenKey :one
-SELECT id, wrapped, mac FROM token_keys ORDER BY id DESC LIMIT 1;
+SELECT id, wrapped, mac, now()::timestamptz AS now FROM token_keys ORDER BY id DESC LIMIT 1;
 
 -- name: InsertTokenKey :exec
 INSERT INTO token_keys (id, wrapped, mac, recovery_recipient) VALUES ($1, $2, $3, $4);
@@ -21,7 +21,7 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8);
 -- name: FindToken :one
 -- The signing key comes with the token, so no server can hold an old one.
 SELECT tokens.name, tokens.issuer, tokens.read_access, tokens.push_access, tokens.expires_at, tokens.mac,
-    token_keys.id AS key_id, token_keys.wrapped, token_keys.mac AS key_mac
+    token_keys.id AS key_id, token_keys.wrapped, token_keys.mac AS key_mac, now()::timestamptz AS now
 FROM tokens
 JOIN token_keys ON token_keys.id = tokens.token_key
 WHERE tokens.id = $1;

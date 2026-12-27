@@ -112,7 +112,7 @@ func TestDataKeysOpenWithRootAndRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	moved, err := with.Rewrap(wrapped)
+	moved, _, err := with.Rewrap(wrapped)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,5 +157,38 @@ func TestSecretsAreBoundToTheirPlace(t *testing.T) {
 	good.ID = 2
 	if _, err := root.DataKey(good); err == nil {
 		t.Error("a data key was taken for another one")
+	}
+}
+
+// Moving to a new root key wraps every secret again, also one whose recovery
+// key is still right. A start of a server does so only for a stale one.
+func TestRewrapAlwaysMovesToTheFirstRootKey(t *testing.T) {
+	recovery, err := age.GenerateHybridIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	public, before, after := recovery.Recipient().String(), generate(t), generate(t)
+	for name, tt := range map[string]struct {
+		was, now string
+		stale    bool
+	}{"no recovery key": {"", "", false}, "the same": {public, public, false}, "added": {"", public, true}, "removed": {public, "", true}} {
+		root, both := load(t, tt.was, before), load(t, tt.now, after, before)
+		data, err1 := root.NewDataKey(1)
+		token, err2 := root.NewTokenKey(1)
+		if err1 != nil || err2 != nil {
+			t.Fatal(err1, err2)
+		}
+		data, staleData, err1 := both.Rewrap(data)
+		token, staleToken, err2 := both.RewrapTokenKey(token)
+		if err1 != nil || err2 != nil || staleData != tt.stale || staleToken != tt.stale {
+			t.Errorf("%s: stale %v and %v, want %v; %v, %v", name, staleData, staleToken, tt.stale, err1, err2)
+		}
+		alone := load(t, "", after)
+		if _, err := alone.DataKey(data); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+		if _, err := alone.TokenKey(token); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
 	}
 }

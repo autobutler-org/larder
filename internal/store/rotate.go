@@ -25,7 +25,7 @@ func Rewrap(ctx context.Context, tx pgx.Tx, root *keys.Root, recovery string) er
 		return fmt.Errorf("read the data keys: %w", err)
 	}
 	for _, key := range dataKeys {
-		wrapped, err := root.Rewrap(keys.Wrapped{ID: key.ID, Sealed: key.Wrapped, MAC: key.Mac})
+		wrapped, _, err := root.Rewrap(keys.Wrapped{ID: key.ID, Sealed: key.Wrapped, MAC: key.Mac})
 		if err != nil {
 			return fmt.Errorf("data key %d: %w", key.ID, err)
 		}
@@ -38,7 +38,7 @@ func Rewrap(ctx context.Context, tx pgx.Tx, root *keys.Root, recovery string) er
 		return fmt.Errorf("read the token keys: %w", err)
 	}
 	for _, key := range tokenKeys {
-		wrapped, err := root.RewrapTokenKey(keys.Wrapped{ID: key.ID, Sealed: key.Wrapped, MAC: key.Mac})
+		wrapped, _, err := root.RewrapTokenKey(keys.Wrapped{ID: key.ID, Sealed: key.Wrapped, MAC: key.Mac})
 		if err != nil {
 			return fmt.Errorf("token key %d: %w", key.ID, err)
 		}

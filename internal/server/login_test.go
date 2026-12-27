@@ -508,6 +508,80 @@ func TestTokensExpire(t *testing.T) {
 	}
 }
 
+// A server whose clock is wrong must neither end a token early nor keep a
+// lost one alive.
+func TestTokensExpireByTheDatabasesClock(t *testing.T) {
+	clearOTEL(t)
+	s := gated(t)
+	l := s.start(t, map[string]config.Upstream{"a.io": {URL: "https://a.io"}})
+	read := auth.Access{Read: []string{"*"}}
+	for _, offset := range []time.Duration{-3 * time.Hour, 3 * time.Hour} {
+		s.set(t, offset)
+		token, _ := s.create(t, "alice", read, time.Hour)
+		scoped := l.scoped(t, token, "repository:a.io/r:pull")
+		if a, b := l.status(t, "/v2/", token), l.status(t, "/v2/", scoped); a != 200 || b != 200 {
+			t.Errorf("%s off: %d with a new token and %d with a scoped one, want 200", offset, a, b)
+		}
+		s.set(t, offset+auth.ScopedLifetime+time.Second)
+		if a, b := l.status(t, "/v2/", token), l.status(t, "/v2/", scoped); a != 200 || b != 401 {
+			t.Errorf("%s off, five minutes later: %d with the token and %d with the scoped one, want 200 and 401", offset, a, b)
+		}
+		s.set(t, offset+time.Hour+time.Second)
+		if got := l.status(t, "/v2/", token); got != 401 {
+			t.Errorf("%s off, an hour later: %d, want 401", offset, got)
+		}
+	}
+}
+
+// The database says which recovery key each secret is encrypted to. Someone who
+// can write there must not make larder believe that of a key that is not.
+func TestRecoveryKeyIsNotTakenOnTrust(t *testing.T) {
+	clearOTEL(t)
+	recovery, err := age.GenerateHybridIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := newServices(t)
+	upstreams := map[string]config.Upstream{"a.io": {URL: "https://a.io"}}
+	s.start(t, upstreams)
+	cfg := s.config(t, upstreams)
+	cfg.Encryption.RecoveryRecipient = recovery.Recipient().String()
+	tables := []string{"data_keys", "token_keys"}
+	for _, table := range tables {
+		if _, err := s.pool(t).Exec(t.Context(), "UPDATE "+table+" SET recovery_recipient = $1", cfg.Encryption.RecoveryRecipient); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wrapped := func(table string) (raw []byte) {
+		t.Helper()
+		if err := s.pool(t).QueryRow(t.Context(), "SELECT wrapped FROM "+table).Scan(&raw); err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	s.startWith(t, cfg)
+	before := map[string][]byte{}
+	for _, table := range tables {
+		before[table] = wrapped(table)
+		if _, err := age.Decrypt(bytes.NewReader(before[table]), recovery); err != nil {
+			t.Errorf("%s: larder started, and the recovery key does not open it: %v", table, err)
+		}
+	}
+	s.startWith(t, cfg)
+	for _, table := range tables {
+		if !bytes.Equal(before[table], wrapped(table)) {
+			t.Errorf("%s was encrypted again for the same recovery key", table)
+		}
+	}
+	// Without a recovery key it must not open them any longer.
+	s.start(t, upstreams)
+	for _, table := range tables {
+		if _, err := age.Decrypt(bytes.NewReader(wrapped(table)), recovery); err == nil {
+			t.Errorf("%s: a recovery key that was removed still opens it", table)
+		}
+	}
+}
+
 func TestTokensAreNotStoredOrExported(t *testing.T) {
 	c := newCollector(t)
 	up := newUpstream(t)
