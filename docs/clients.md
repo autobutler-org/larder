@@ -124,7 +124,7 @@ example](configuration.md#logins-without-a-stored-token) has both. Each job then
 - name: Log in to larder
   run: |
     token="$(jq -n --rawfile token /var/run/larder/token '{token: ($token | rtrimstr("\n"))}' |
-      curl -fsS https://larder.example.com/auth/oidc --json @- | jq -r .token)"
+      curl -fsS -H 'Content-Type: application/json' -d @- https://larder.example.com/auth/oidc | jq -r .token)"
     echo "::add-mask::$token"
     echo "$token" | docker login larder.example.com --username errand --password-stdin
     echo "machine larder.example.com login errand password $token" >>~/.netrc
