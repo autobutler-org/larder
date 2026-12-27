@@ -15,8 +15,9 @@ LoadCredential=larder:/etc/larder/secrets
 EnvironmentFile=-/etc/larder/larder.env
 ExecStartPre=/usr/local/bin/larder migrate
 ExecStart=/usr/local/bin/larder serve
-# Reads the exceptions file again, and nothing else.
-ExecReload=/bin/kill -HUP $MAINPID
+# Reads the exceptions file again, and nothing else. The shell's own kill, since
+# a small Debian has no /bin/kill.
+ExecReload=/bin/sh -c 'kill -HUP "$MAINPID"'
 Restart=on-failure
 RestartSec=5
 # A migration of a large database may take a while.
