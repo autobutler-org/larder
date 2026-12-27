@@ -1,0 +1,66 @@
+# Runs before anything else of a release changes. An older larder works with a
+# newer schema, so the running pods go on serving. Hooks run before the
+# release's other objects exist, so the Job has a configuration of its own.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "larder.name" . }}-migrate
+  labels:
+    {{- include "larder.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "-1"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+data:
+  {{- include "larder.files" . | nindent 2 }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "larder.name" . }}-migrate
+  labels:
+    {{- include "larder.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "0"
+    # A Job that failed stays, for its logs.
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 2
+  # Less than Helm waits, so Helm says that the Job failed.
+  activeDeadlineSeconds: 240
+  template:
+    metadata:
+      labels:
+        {{- include "larder.labels" . | nindent 8 }}
+        app.kubernetes.io/component: migrate
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        {{- include "larder.podSecurity" . | nindent 8 }}
+      containers:
+        - name: migrate
+          image: {{ include "larder.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: [migrate]
+          securityContext:
+            {{- include "larder.containerSecurity" . | nindent 12 }}
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 256Mi}
+          volumeMounts:
+            {{- include "larder.mounts" . | nindent 12 }}
+      volumes:
+        - name: config
+          configMap: {name: {{ include "larder.name" . }}-migrate}
+        {{- include "larder.volumes" . | nindent 8 }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

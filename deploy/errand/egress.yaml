@@ -1,0 +1,60 @@
+# What the jobs of Errand's runners may reach: DNS, larder and GitHub. Every
+# public registry is left out, so packages and images come through larder and
+# its minimum age. docs/kubernetes.md explains it.
+#
+# It needs Cilium, which DigitalOcean's clusters have, because only Cilium's
+# policies can name hosts. Change larder.example.com, the namespaces if yours
+# differ, and the labels of larder's pods if it runs elsewhere.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: errand-runners
+  namespace: errand
+spec:
+  # Actions Runner Controller gives this label to every runner pod. The Docker
+  # daemon beside the runner is in the same pod, so its containers count too.
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/component: runner
+  egress:
+    # Cilium reads the answers, which is how it knows the addresses of the
+    # names below.
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - {port: "53", protocol: UDP}
+            - {port: "53", protocol: TCP}
+          rules:
+            dns:
+              - matchPattern: "*"
+    # larder's pods, for clusters that send traffic to larder's public address
+    # straight to them.
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: larder
+            app.kubernetes.io/name: larder
+      toPorts:
+        - ports:
+            - {port: "8443", protocol: TCP}
+    # larder at its public address, and GitHub as its documentation for
+    # self-hosted runners lists it. Left out on purpose: ghcr.io, *.pkg.github.com
+    # and pkg-containers.githubusercontent.com, which are registries, and
+    # github-cloud.githubusercontent.com, which has the addresses of the last
+    # one and serves only Git LFS.
+    - toFQDNs:
+        - matchName: larder.example.com
+        - matchName: github.com
+        - matchName: api.github.com
+        - matchName: codeload.github.com
+        - matchName: raw.githubusercontent.com
+        - matchName: objects.githubusercontent.com
+        - matchName: release-assets.githubusercontent.com
+        - matchPattern: "*.actions.githubusercontent.com"
+        # Logs, artifacts and caches of jobs.
+        - matchPattern: "productionresultssa*.blob.core.windows.net"
+      toPorts:
+        - ports:
+            - {port: "443", protocol: TCP}

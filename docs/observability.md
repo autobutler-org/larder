@@ -118,8 +118,146 @@ Proposed, over 28 days:
 1. **Availability, 99.9%.** `1 - server_error / (all - client_error)`, counted in `larder.requests`.
 2. **Latency, 99% of cache hits start within 250 ms.** `larder.request.time_to_first_byte` with `cache="hit"`.
 
-A server that is down counts nothing, so an outside probe has to cover that. `/healthz` and `/readyz` answer while the
-process serves, also when Postgres or the bucket is down: every server shares those, so taking servers out of rotation
-would help nobody. `/v1/larder/health` makes one round trip to each and answers 200 or 503, with
-`{"bucket":"unavailable","database":"ok"}` as the body. It needs a token, and checking one needs Postgres, so while
-Postgres is down it answers 503 with an error that says so. Point an alert at it, never a liveness or readiness probe.
+A server that is down counts nothing, so the [outside check](#the-outside-check) covers that, and its failures count
+against the first objective. `/healthz` and `/readyz` answer while the process serves, also when Postgres or the bucket
+is down: every server shares those, so taking servers out of rotation would help nobody. `/v1/larder/health` makes one
+round trip to each and answers 200 or 503, with `{"bucket":"unavailable","database":"ok"}` as the body. It needs a
+token, and checking one needs Postgres, so while Postgres is down it answers 503 with an error that says so. Point an
+alert at it, never a liveness or readiness probe.
+
+## Dashboard and alerts
+
+[deploy/observability](../deploy/observability) has files for Prometheus 3 and Grafana:
+
+| File | What it is |
+| --- | --- |
+| `larder.rules.yml` | Recording rules for both objectives, and the alerts below |
+| `prometheus.yml` | An example configuration with larder's metrics, the outside check and the rules |
+| `blackbox.yml` | The outside check, for [blackbox_exporter](https://github.com/prometheus/blackbox_exporter) |
+| `dashboard.json` | A Grafana dashboard: objectives, the four golden signals and background work. Import it and choose the data source |
+
+Let every server offer its metrics with `OTEL_METRICS_EXPORTER=prometheus`, and scrape each server by itself, not
+through the load balancer. The rules and the dashboard expect the names Prometheus gives such metrics: `larder.requests`
+is `larder_requests_total`, and the label `job` of a larder metric becomes `exported_job`. If your metrics take another
+way, such as OTLP to a backend, compare the names first, and that label above all.
+
+Send `severity: page` to whoever is on call, `ticket` to a queue, and `info` nowhere that wakes someone.
+
+`make test/alerts` runs the rules' unit tests, and checks that stopping larder raises the alert while a burst of
+refusals by the age gate does not.
+
+### The outside check
+
+Once a minute blackbox_exporter pulls a small cached image: its manifest, which takes a login, Postgres and the bucket,
+and its layer. It also fails when larder's certificate is not valid.
+
+**Run it outside the cluster and the network larder runs in**, best together with the Prometheus that alerts. A check
+that goes down with larder reports nothing.
+
+1. Choose the image. The example has `registry.k8s.io/pause:3.10`, with a layer of 300 KB. Any small image works, a
+   hosted one too. Name the manifest of one platform and one of its layers by digest, so that no tag can move. Being
+   pulled every minute keeps it in the cache, and a cached digest never needs its upstream again.
+2. Let the age gate serve it from the first day, with the registry in `oci.upstreams` and the image in `oci.trusted`:
+
+   ```yaml
+   oci:
+     upstreams:
+       registry.k8s.io: {url: https://registry.k8s.io}
+     trusted: [registry.k8s.io/pause]
+   ```
+
+3. Create a token that can read this image and nothing else:
+
+   ```sh
+   larder token create --name outside-check --read registry.k8s.io/pause
+   ```
+
+   Put it in a file that only blackbox_exporter can read, `/etc/blackbox_exporter/larder-token` in the example. If you
+   give it an expiry, replace it before then: a refused login fails the check.
+4. Start blackbox_exporter with `blackbox.yml`. Put your address into `prometheus.yml`, and keep the job name
+   `larder-outside`, which the rules look for.
+5. Try it. `probe_success 1` is right:
+
+   ```sh
+   curl -sG http://127.0.0.1:9115/probe -d module=larder_pull --data-urlencode target=https://larder.example.com/v2/...
+   ```
+
+   With `-d debug=true` it says why it failed.
+
+One failed probe in each window is forgiven, so larder has to be gone for two minutes before someone is paged.
+
+## What to do about an alert
+
+### LarderAvailabilityFastBurn
+
+Two days of failures like this use the whole budget of 28 days, or five days for the slower of its two conditions.
+
+1. Is it the outside check? Look at "Outside check" on the dashboard. If it fails while larder's own metrics show no
+   `server_error`, clients cannot reach larder: check DNS, the load balancer, the certificate, whether the servers run,
+   and the check's token.
+2. Otherwise larder answers with errors. Ask `/v1/larder/health` which of Postgres and the bucket is down, or run
+   `larder doctor`, which names a fix.
+3. If both work, the log lines of the failed requests have the reason in `err`.
+
+### LarderAvailabilitySlowBurn
+
+The same causes, in a small share of requests over hours or days. Compare the times with releases and with the restarts
+of Postgres, and look for `larder.storage.throttled`.
+
+### LarderLatencyFastBurn
+
+Compare "Postgres and bucket, p95" with "Transfers against the limit" on the dashboard. If the bucket or Postgres is
+slow, look there. If transfers or requests to the bucket wait for their limit, add a server.
+
+### LarderLatencySlowBurn
+
+As above, with more time. If a normal week looks like this, the bucket is too far away for the objective, or the
+objective is wrong for it.
+
+### LarderOutsideCheckMissing
+
+Prometheus gets no results from blackbox_exporter, whatever larder does. Check that it runs, that Prometheus reaches it,
+and that the scrape job is called `larder-outside`.
+
+### LarderMetricsMissing
+
+No server's metrics reach Prometheus. If [LarderAvailabilityFastBurn](#larderavailabilityfastburn) fires as well, larder
+is down: begin there. Otherwise check `OTEL_METRICS_EXPORTER`, the host and port of the endpoint, and network policies.
+
+### LarderUpstreamErrors
+
+The upstream in the alert fails or limits requests, and larder had no copy to serve. What is cached keeps working. Look
+at the status page of that registry. For 429 answers set `credentials_file` for it, which raises the limit at most
+registries. If it refuses larder's credentials, renew them. The upstream `go-index` is normal in the first 20 minutes of
+a new installation, while larder reads the Go index.
+
+### LarderIntegrityFailure
+
+Larder refused content and served none of it. The log names it.
+
+- **`storage`:** an object or its database row is not what larder wrote. Someone or something changed the bucket or the
+  database, so find out who has access. [Encryption keys](configuration.md#encryption-keys) says how to replace the
+  object.
+- **`upstream`:** a registry sent bytes that do not match their digest. Once is a broken transfer. If it repeats for one
+  item, do not allow it, and report it to the registry.
+
+### LarderCacheNearlyFull
+
+Larder removes what was not used for the longest time once the cache reaches its limit, so a full cache is normal and
+this alert may stay. If the share of `cache="miss"` rises too, raise `storage.max_cache_bytes`. If not, silence it.
+
+### LarderJobLate
+
+No server finished the job for more than three intervals. The log has the reason of each failed run.
+
+| Job | What happens meanwhile |
+| --- | --- |
+| `backup` | A lost database loses more. Check the backup bucket with `larder doctor` |
+| `cleanup`, `sweep` | The bucket grows |
+| `go_index` | New Go versions are refused. Normal during the first 20 minutes, but not after 35 |
+| `tag_watch` | The minimum age of new images starts at their first use |
+
+### LarderConfigsDiffer
+
+A server missed a change, so clients get different answers. Run `larder doctor --wait-config` with the current files.
+Then restart the servers that are behind, or send them SIGHUP if only the exceptions changed.

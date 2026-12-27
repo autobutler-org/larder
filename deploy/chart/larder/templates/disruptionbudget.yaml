@@ -1,0 +1,14 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "larder.name" . }}
+  labels:
+    {{- include "larder.labels" . | nindent 4 }}
+spec:
+  maxUnavailable: 1
+  # A pod that does not work must not keep its node from being drained.
+  unhealthyPodEvictionPolicy: AlwaysAllow
+  selector:
+    matchLabels:
+      {{- include "larder.selector" . | nindent 6 }}
+      app.kubernetes.io/component: server

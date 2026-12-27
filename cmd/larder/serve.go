@@ -22,8 +22,9 @@ import (
 )
 
 const (
-	// drainTimeout is how long running requests get to finish on shutdown.
-	drainTimeout = 30 * time.Second
+	// drainTimeout is how long running requests get to finish on shutdown. What
+	// starts larder has to wait a little longer before it kills it.
+	drainTimeout = 10 * time.Minute
 	// flushTimeout is how long telemetry gets to send what is buffered.
 	flushTimeout = 5 * time.Second
 	// bodyTimeout is how long a client gets to send the body of a request.
@@ -47,7 +48,9 @@ servers can share one database and one bucket.
 Every request needs a token, except /healthz and /readyz. Create one with larder
 token create. A listen address that is not loopback needs a certificate in tls.
 Images and package versions younger than age_gate.min_age are refused. SIGHUP reloads the exceptions
-file; every other change needs a restart.
+file; every other change needs a restart. After an interrupt or SIGTERM larder
+takes no new requests and gives running ones ten minutes. A second one ends it
+at once.
 
 Telemetry is exported as the standard OTEL_* environment variables say, and
 nowhere without them. JSON logs go to standard error.`,
@@ -107,33 +110,48 @@ func serve(ctx context.Context, cfg config.Config, stderr io.Writer) error {
 	web := newWebServer(srv, bodyTimeout, stallTimeout)
 	// Clients reach this with failed handshakes, which are not ours to log.
 	web.ErrorLog = slog.NewLogLogger(tel.Logger().Handler(), slog.LevelDebug)
-	failed := make(chan error, 1)
-	if cfg.TLS == (config.TLS{}) {
-		go func() { failed <- web.Serve(listener) }()
-	} else {
+	start := func() error { return web.Serve(listener) }
+	if cfg.TLS != (config.TLS{}) {
 		if web.TLSConfig, err = tlsConfig(cfg.TLS, tel.Logger()); err != nil {
 			return err
 		}
-		go func() { failed <- web.ServeTLS(listener, "", "") }()
+		start = func() error { return web.ServeTLS(listener, "", "") }
 	}
 	tel.Logger().Info("listening", "addr", listener.Addr().String(), "version", version)
-	for running := true; running; {
+	context.AfterFunc(ctx, func() { tel.Logger().Info("shutting down", "transfers_have", drainTimeout.String()) })
+	return serveUntil(ctx, web, start, drainTimeout, reload, func() { srv.Reload(context.WithoutCancel(ctx)) })
+}
+
+// serveUntil runs start, which serves web, until ctx ends. Then it takes no new
+// connections and lets running requests finish for up to drain. It calls
+// onReload for each signal on reload, also during that time: larder still
+// counts as running then, and larder doctor --wait-config waits for it.
+func serveUntil(ctx context.Context, web *http.Server, start func() error, drain time.Duration, reload <-chan os.Signal, onReload func()) error {
+	failed := make(chan error, 1)
+	go func() { failed <- start() }()
+	drained := make(chan error, 1)
+	stopped := ctx.Done()
+	for {
 		select {
 		case err := <-failed:
 			return fmt.Errorf("serve: %w", err)
 		case <-reload:
-			srv.Reload(ctx)
-		case <-ctx.Done():
-			running = false
+			onReload()
+		case <-stopped:
+			// Shutdown makes start return at once, which is no failure.
+			stopped, failed = nil, nil
+			go func() {
+				limited, cancel := context.WithTimeout(context.WithoutCancel(ctx), drain)
+				defer cancel()
+				drained <- web.Shutdown(limited)
+			}()
+		case err := <-drained:
+			if err != nil {
+				return errors.Join(fmt.Errorf("requests were still running after %s: %w", drain, err), web.Close())
+			}
+			return nil
 		}
 	}
-	tel.Logger().Info("shutting down")
-	drain, cancel := context.WithTimeout(context.WithoutCancel(ctx), drainTimeout)
-	defer cancel()
-	if err := web.Shutdown(drain); err != nil {
-		return errors.Join(fmt.Errorf("requests were still running after %s: %w", drainTimeout, err), web.Close())
-	}
-	return nil
 }
 
 // newWebServer serves handler. It ends the answer to a client that takes longer

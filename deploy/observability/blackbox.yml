@@ -1,0 +1,17 @@
+# The configuration of blackbox_exporter for the outside check of larder. See
+# docs/observability.md.
+modules:
+  larder_pull:
+    prober: http
+    timeout: 10s
+    http:
+      valid_status_codes: [200]
+      # Larder's certificate is verified, so one that ran out is a failure too.
+      fail_if_not_ssl: true
+      follow_redirects: false
+      headers:
+        Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json, */*
+      authorization:
+        type: Bearer
+        # One line, from: larder token create --name outside-check --read registry.k8s.io/pause
+        credentials_file: /etc/blackbox_exporter/larder-token

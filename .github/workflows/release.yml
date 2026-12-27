@@ -1,0 +1,68 @@
+name: release
+
+# Publishes whenever main holds a chart version that has no release yet.
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write # the tag and the GitHub release
+      packages: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      IMAGE: ghcr.io/autobutler-org/larder
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Find out whether this version is released
+        id: version
+        run: |
+          version="$(awk '/^version:/ {print $2}' deploy/chart/larder/Chart.yaml)"
+          test "$version" = "$(awk '/^appVersion:/ {print $2}' deploy/chart/larder/Chart.yaml)"
+          if gh release view "v$version" >/dev/null 2>&1; then
+            echo "v$version is already released; nothing to do"
+          else
+            echo "new=$version" >>"$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: steps.version.outputs.new
+        with:
+          go-version-file: go.mod
+      - name: Test
+        if: steps.version.outputs.new
+        run: |
+          make check services/up test/services services/down
+          make test/debian
+      - name: Build
+        if: steps.version.outputs.new
+        run: make package VERSION="v$VERSION"
+        env:
+          VERSION: ${{ steps.version.outputs.new }}
+      - name: Push the image and the chart
+        if: steps.version.outputs.new
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          echo "$GH_TOKEN" | helm registry login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker buildx create --use
+          docker buildx build --file deploy/image/Dockerfile --platform linux/amd64,linux/arm64 --tag "$IMAGE:$VERSION" --push .
+          helm push "build/dist/larder-$VERSION.tgz" oci://ghcr.io/autobutler-org/charts
+        env:
+          VERSION: ${{ steps.version.outputs.new }}
+      - name: Create the release
+        if: steps.version.outputs.new
+        run: gh release create "v$VERSION" build/dist/*.tar.gz build/dist/SHA256SUMS --target "$GITHUB_SHA" --title "v$VERSION" --generate-notes
+        env:
+          VERSION: ${{ steps.version.outputs.new }}

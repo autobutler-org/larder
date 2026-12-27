@@ -39,7 +39,7 @@ listen: %s
 database: {url_file: %s}
 storage: {endpoint: "%s", bucket: %s, credentials_file: %s}
 encryption: {root_key_files: [%s]}
-oci: {upstreams: {a.io: {url: https://a.io}}}
+oci: {hosted: [ours/]}
 `, listen, writeConfig(t, databaseURL), bucket.Endpoint, bucket.Name, writeConfig(t, bucket.AccessKey+":"+bucket.SecretKey), rootKey))
 }
 
@@ -110,7 +110,7 @@ func TestReloadAndDoctor(t *testing.T) {
 	if code, _, stderr := runCLI(t, "migrate", "--config", path); code != 0 {
 		t.Fatal(stderr)
 	}
-	if code, stdout, stderr := runCLI(t, "doctor", "--config", path); code != 1 || !strings.Contains(stdout, "no server is running") || !strings.Contains(stderr, "larder serve") {
+	if code, stdout, stderr := runCLI(t, "doctor", "--config", path); code != 1 || !strings.Contains(stdout, "failed   servers: no server is running\n         Start larder serve") {
 		t.Errorf("without a server: exit code %d, %q, %q", code, stdout, stderr)
 	}
 
@@ -173,8 +173,14 @@ func TestDoctorChecksTheBucket(t *testing.T) {
 	if code, _, stderr := runCLI(t, "migrate", "--config", path); code != 0 {
 		t.Fatal(stderr)
 	}
-	if _, stdout, _ := runCLI(t, "doctor", "--config", path); !strings.Contains(stdout, "the bucket "+bucket.Name+" can be") {
-		t.Errorf("doctor said %q", stdout)
+	_, stdout, _ := runCLI(t, "doctor", "--config", path)
+	for _, want := range []string{
+		"ok       config: ", "ok       database: Postgres 1", "ok       schema: every migration", "ok       clock: ", "ok       connections: ",
+		"ok       root key: it is valid, and the first server", "ok       exceptions: ", "ok       bucket: the bucket " + bucket.Name + " can be", "ok       telemetry: ",
+	} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("doctor said %q; want %q", stdout, want)
+		}
 	}
 	readOnly := bucket.Through(t, func(w http.ResponseWriter, r *http.Request) bool {
 		if r.Method == http.MethodPut {
@@ -184,8 +190,8 @@ func TestDoctorChecksTheBucket(t *testing.T) {
 		return false
 	})
 	path = serveConfig(t, "127.0.0.1:0", testenv.Postgres(t), readOnly)
-	if code, _, stderr := runCLI(t, "doctor", "--config", path); code != 1 || !strings.Contains(stderr, "s3:PutObject") || !strings.Contains(stderr, "run `larder migrate`") {
-		t.Errorf("exit code %d, stderr %q; want the permission and the schema named", code, stderr)
+	if code, stdout, _ := runCLI(t, "doctor", "--config", path); code != 1 || !strings.Contains(stdout, "s3:PutObject") || !strings.Contains(stdout, "failed   schema: ") {
+		t.Errorf("exit code %d, %q; want the permission and the schema named", code, stdout)
 	}
 }
 
@@ -281,6 +287,15 @@ func TestRenewedCertificateIsServed(t *testing.T) {
 	check("at first", 1)
 	issue(2)
 	check("after renewal", 2)
+	// A client with Go's defaults, which are those of many container clients.
+	conn, err := (&tls.Dialer{Config: &tls.Config{InsecureSkipVerify: true}}).DialContext(t.Context(), "tcp", listener.Addr().String()) //nolint:gosec // only the key exchange is read
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := conn.(*tls.Conn).ConnectionState().CurveID; got != tls.X25519MLKEM768 {
+		t.Errorf("the key exchange is %s, want the post-quantum X25519MLKEM768", got)
+	}
+	_ = conn.Close()
 	if err := os.WriteFile(files.KeyFile, []byte("half written"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -456,5 +471,96 @@ func TestStalledReaderEndsTheAnswer(t *testing.T) {
 				t.Error("the handler still waits for a client that reads nothing")
 			}
 		})
+	}
+}
+
+// What runs when larder is told to stop finishes, and nothing new starts.
+func TestTransfersFinishOnShutdown(t *testing.T) {
+	listener, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	running, finish := make(chan struct{}), make(chan struct{})
+	web := newWebServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "first ")
+		_ = http.NewResponseController(w).Flush()
+		close(running)
+		<-finish
+		_, _ = io.WriteString(w, "second")
+	}), time.Minute, time.Minute)
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	reload, reloaded, ended := make(chan os.Signal), make(chan struct{}), make(chan error, 1)
+	go func() {
+		ended <- serveUntil(ctx, web, func() error { return web.Serve(listener) }, time.Minute, reload, func() { close(reloaded) })
+	}()
+	body := make(chan string, 1)
+	go func() {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+listener.Addr().String(), nil)
+		if err != nil {
+			body <- err.Error()
+			return
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			body <- err.Error()
+			return
+		}
+		defer resp.Body.Close()
+		got, err := io.ReadAll(resp.Body)
+		body <- fmt.Sprint(string(got), err)
+	}()
+	<-running
+	stop()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		conn, err := new(net.Dialer).DialContext(t.Context(), "tcp", listener.Addr().String())
+		if err != nil {
+			break
+		}
+		_ = conn.Close()
+		if time.Now().After(deadline) {
+			t.Fatal("new connections are still accepted")
+		}
+	}
+	reload <- syscall.SIGHUP
+	<-reloaded
+	close(finish)
+	if got := <-body; got != "first second<nil>" {
+		t.Errorf("the transfer gave %q", got)
+	}
+	if err := <-ended; err != nil {
+		t.Error(err)
+	}
+}
+
+func TestShutdownHasALimit(t *testing.T) {
+	listener, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	running := make(chan struct{})
+	web := newWebServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		close(running)
+		<-r.Context().Done()
+	}), time.Minute, time.Minute)
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	ended := make(chan error, 1)
+	go func() {
+		ended <- serveUntil(ctx, web, func() error { return web.Serve(listener) }, 10*time.Millisecond, nil, nil)
+	}()
+	go func() {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+listener.Addr().String(), nil)
+		if err != nil {
+			return
+		}
+		if resp, err := http.DefaultClient.Do(req); err == nil {
+			_ = resp.Body.Close()
+		}
+	}()
+	<-running
+	stop()
+	if err := <-ended; err == nil || !strings.Contains(err.Error(), "still running after 10ms") {
+		t.Errorf("ended with %v", err)
 	}
 }

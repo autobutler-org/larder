@@ -25,6 +25,9 @@ docker login localhost:8080
 docker pull localhost:8080/docker.io/library/alpine:3.22
 ```
 
+To run it, see [docs/kubernetes.md](docs/kubernetes.md) for the Helm chart or [docs/linux.md](docs/linux.md) for the systemd
+unit. [docs/clients.md](docs/clients.md) sets up Docker, containerd, npm, Go and Errand.
+
 [docs/configuration.md](docs/configuration.md) has an example configuration, and
 [docs/observability.md](docs/observability.md) covers metrics, traces and logs. [docs/recovery.md](docs/recovery.md) is for
 backups, lost databases and changing keys. [CONTRIBUTING.md](CONTRIBUTING.md) says
