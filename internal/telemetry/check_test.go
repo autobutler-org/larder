@@ -1,6 +1,7 @@
 package telemetry
 
 import (
+	"context"
 	"io"
 	"net"
 	"os"
@@ -55,8 +56,11 @@ func TestCheckExportAgreesWithNew(t *testing.T) {
 				t.Errorf("the server says %v and the check %v", newErr, err)
 			}
 			if tel != nil {
+				// The collector never answers, so do not wait for it.
+				now, cancel := context.WithCancel(t.Context())
+				cancel()
 				for _, stop := range tel.shutdown {
-					_ = stop(t.Context())
+					_ = stop(now)
 				}
 			}
 		})
