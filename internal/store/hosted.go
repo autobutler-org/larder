@@ -38,7 +38,7 @@ type HostedManifest struct {
 // has everything it needs. Otherwise it returns ErrMissingReference.
 func (s *Store) PutManifest(ctx context.Context, m HostedManifest) error {
 	key := Key{Upstream: Hosted, Repository: m.Repository, Kind: KindManifest, Digest: m.Digest}
-	return s.save(ctx, key, m.MediaType, int64(len(m.Raw)), bytes.NewReader(m.Raw), func(ctx context.Context, q *db.Queries, signer *keys.DataKey) error {
+	return s.save(ctx, key, m.MediaType, int64(len(m.Raw)), bytes.NewReader(m.Raw), nil, func(ctx context.Context, q *db.Queries, signer *keys.DataKey) error {
 		held, err := q.HeldReferences(ctx, db.HeldReferencesParams{Repository: m.Repository, Blobs: m.Blobs, Manifests: m.Manifests})
 		if err != nil {
 			return err

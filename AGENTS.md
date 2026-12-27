@@ -27,13 +27,13 @@ internal/pub/     the HTTP handlers for the pub repository API, for dart and flu
 internal/agegate/ the age decision, a pure function, and the exceptions file; no clock, no storage
 internal/registry/ the pull-through cache: age gate, store, then upstream, verify, store, serve; packages.go does
                   it for packages, with npm.go, packument.go and pub.go for what differs; the hourly tag watch
-                  (watch.go); also which names are hosted, and the rules for pushed manifests; no HTTP serving
+                  (watch.go); layers sent while they are fetched (pending.go); also which names are hosted, and the rules for pushed manifests; no HTTP serving
 internal/upstream/ requests to a remote registry, and its login (go-containerregistry), and to Docker Hub's API for push
                   times (tags.go); packages.go, npm.go and pub.go for packages; no digests, no storage
 internal/store/   stored content: encrypted objects in the bucket and their rows in Postgres, and the order both are written in;
                   the bucket's limits, retries, uploads and doctor check (bucket.go); eviction and cleanup
                   (cleanup.go); the signed records of when a manifest was first seen (seen.go) and what the tag watch
-                  noted (watch.go); uploads that span requests, tags and referrers of hosted repositories; key rotation
+                  noted (watch.go); blobs read while they are fetched (share.go); uploads that span requests, tags and referrers of hosted repositories; key rotation
                   (rotate.go)
 internal/backup/  snapshots of the database and copies of hosted objects in a second bucket, and restoring them; a new table
                   goes into tables or leftOut in snapshot.go

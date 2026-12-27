@@ -155,19 +155,29 @@ Parsing is strict, and unknown keys are errors. `larder config check` validates 
 3. For a listing or tag, use the cached copy if it is fresh (5 minutes by default). Otherwise revalidate with the upstream. Docker Hub tags are checked with HEAD, which does not count as a pull.
 4. Ask the age gate.
 5. For a file, serve the stored object if present.
-6. On a miss, start one fetch per item over all replicas. The one that fetches holds a claim in Postgres, as [Claims](#claims) describes. Other callers wait. The fetch continues if the first caller disconnects, up to a time limit.
-7. Encrypt the stream into the bucket while hashing the plaintext, in the order [Objects](#objects) describes. Compare the digest or checksum with the metadata. On a match, mark the object ready, then serve it. A mismatch is discarded and reported.
+6. On a miss, start one fetch per item over all replicas. The one that fetches holds a claim in Postgres, as [Claims](#claims) describes. Other callers wait, and get a layer [while it is fetched](#layers-that-are-still-being-fetched) if that takes long. The fetch continues if the first caller disconnects, up to a time limit.
+7. Encrypt the stream into the bucket while hashing the plaintext, in the order [Objects](#objects) describes. Compare the digest or checksum with the metadata. On a match, mark the object ready, then serve it, or the rest of it. A mismatch is discarded and reported.
 
-Serving only after verification means no client gets unverified bytes, and nothing touches the disk. The cost is a delay on the first pull of a large layer.
+Everything but a slow layer is served only after verification, so no client gets unverified bytes. Nothing touches the disk.
 
-`make test/large-pull` measures that delay: an uncached 2 GiB layer from an upstream limited to 6 MB/s. Results from 2026-12-26:
+#### Layers that are still being fetched
 
-| Client | Result |
-| --- | --- |
-| Docker 29.4.2 | Waited, and finished after 6 minutes 28 seconds |
-| containerd 2.4.3, with `ctr` | Failed after 32 seconds. It waits 30 seconds for response headers |
+containerd gives up when it gets no headers for 30 seconds, and its Kubernetes side by default when a pull makes no progress for 5 minutes. So a caller waits 10 seconds for a layer. If the fetch has ended by then, the answer has the right status and only verified bytes. Otherwise the caller gets headers, and then the bytes as they arrive:
 
-So v1 needs streaming, which [issue 27](https://github.com/autobutler-org/larder/issues/27) adds. Until then the containerd half of that test fails. The Kubernetes side of containerd was not measured. By default it also cancels a pull that makes no progress for 5 minutes.
+1. S3 does not let anyone read a multipart upload before it is complete. The replica that fetches therefore also writes each encrypted part of 16 MiB but the last as an object of its own, `o/<name>.<number>`. The same bytes go to both, so this takes no more memory or encryption, but the layer is sent to the bucket twice.
+2. The claim's row in `fetches` says which object is written, its size, the hash of its age header and how many parts are there. All but the count is signed. The parts are the beginning of one age file, so a part that was exchanged, changed or moved does not decrypt.
+3. Every caller on every replica reads the parts from the bucket. A caller that comes late starts at the first one, a slow one holds nobody up, and the upstream is asked once.
+4. Before the object becomes ready, its parts are deleted. The callers read the rest from the object. If a replica dies, cleanup deletes the parts together with the unfinished object, and callers wait for the next fetch to end.
+
+**What a client can receive before verification** is every byte of the layer but the last. A caller that got such bytes gets the last one only if all of them together have the digest, whichever fetch they came from. Otherwise its connection is closed: with `Content-Length` the answer is too short, and without it, when the upstream did not give a size, the chunked answer has no end. Nothing is stored, and the mismatch counts as an integrity failure. The clients check the digest too. A range that starts later and goes to the end follows the same rule. The age gate and access are decided before any of this.
+
+A client whose layer needs more than 5 minutes for 16 MiB still sees no progress in that time. So does one whose fetch waits that long for its turn.
+
+`make test/large-pull` pulls an uncached 2 GiB layer from an upstream limited to 6 MB/s, and a smaller one that does not match its digest. Results from 2026-12-26:
+
+| Client | Waiting for verification | Streaming | Wrong digest |
+| --- | --- | --- | --- |
+RESULTS
 
 **When an upstream fails:** stale tags and listings are served for up to 7 days, with a `Warning` header and a log line, and stored files keep working. A caller waits at most 5 seconds when there is a stale copy. Upstream 429 responses are honored with `Retry-After`, by every replica and for the whole upstream. A confirmed 404 is remembered for one minute and ends a tag, and any other failure for 10 seconds.
 

@@ -65,8 +65,9 @@ override_path = true
 - The file holds the token, so make it readable by root only.
 - Never send the images that larder itself and its Postgres need through larder.
 
-containerd gives up on the first pull of a layer that takes larder more than 30 seconds to fetch. The next pull works;
-[configuration.md](configuration.md#when-an-upstream-is-slow-limited-or-down) says more.
+The first pull of a large layer gets its bytes while larder still fetches them, before their digest is verified. Docker and
+containerd check the digest themselves;
+[configuration.md](configuration.md#when-an-upstream-is-slow-limited-or-down) says what other clients have to know.
 
 ## npm
 

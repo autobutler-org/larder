@@ -1,7 +1,7 @@
 // Package registry is the pull-through cache: it answers from the store, and
 // on a miss fetches from the upstream, verifies the digest and stores the
 // content before returning it. All servers together fetch an item once
-// (fetch.go), and a tag whose upstream fails resolves as it last did. The age
+// (fetch.go), callers get a large layer while that goes on (pending.go), and a tag whose upstream fails resolves as it last did. The age
 // gate decides about every request for such content, by what the store
 // remembers of the manifests it has seen; judge.go has how layers and
 // signatures follow a manifest. packages.go does the same for packages, whose
@@ -137,6 +137,8 @@ func (r *Registry) SetPolicy(policy agegate.Policy) { r.policy.Store(&policy) }
 // Answer is content to serve and how it was found.
 type Answer struct {
 	*store.Content
+	// Pending is set in place of Content while a layer is still being fetched.
+	Pending *Pending
 	// Cache is telemetry.CacheHit, CacheMiss when the upstream was asked first,
 	// or CacheStale.
 	Cache string
@@ -193,7 +195,7 @@ func (r *Registry) manifestByDigest(ctx context.Context, from *source, item stor
 	if err := r.settle(ctx, j.name, digest, decision); err != nil {
 		return nil, err
 	}
-	return r.open(ctx, from, item, whole)
+	return r.open(ctx, from, item, whole, fetchTimeout)
 }
 
 func (r *Registry) manifestByTag(ctx context.Context, from *source, item store.Item, whole bool) (*Answer, error) {
@@ -216,7 +218,7 @@ func (r *Registry) manifestByTag(ctx context.Context, from *source, item store.I
 		}
 		exact := item
 		exact.Reference = digest
-		answer, err := r.open(ctx, from, exact, whole)
+		answer, err := r.open(ctx, from, exact, whole, fetchTimeout)
 		if errors.Is(err, ErrNotFound) {
 			// Removed upstream before larder had a copy.
 			missing = cmp.Or(missing, err)
@@ -286,7 +288,7 @@ func (r *Registry) current(ctx context.Context, from *source, item store.Item) (
 
 // Blob returns a blob by digest. The caller closes it. The error is an
 // *agegate.RefusedError if no manifest that names the blob is allowed. whole is
-// as for store.Get.
+// as for store.Get. A blob that is not fetched within a few seconds is Pending.
 func (r *Registry) Blob(ctx context.Context, upstreamName, repository, digest string, whole bool) (*Answer, error) {
 	from, ok := r.upstreams[upstreamName]
 	if !ok {
@@ -300,12 +302,16 @@ func (r *Registry) Blob(ctx context.Context, upstreamName, repository, digest st
 	if err := r.settle(ctx, j.name, digest, j.blob(digest)); err != nil {
 		return nil, err
 	}
-	return r.open(ctx, from, item, whole)
+	answer, err := r.open(ctx, from, item, whole, layerPatience)
+	if errors.Is(err, errPatience) && ctx.Err() == nil {
+		return &Answer{Pending: r.follow(ctx, from, item), Cache: telemetry.CacheMiss}, nil
+	}
+	return answer, err
 }
 
 // open returns content by digest that may be served, and fetches it if the
-// store has no copy.
-func (r *Registry) open(ctx context.Context, from *source, item store.Item, whole bool) (*Answer, error) {
+// store has no copy. The error is errPatience if that takes longer than patience.
+func (r *Registry) open(ctx context.Context, from *source, item store.Item, whole bool, patience time.Duration) (*Answer, error) {
 	key := item.Key(item.Reference)
 	content, err := r.store.Get(ctx, key, whole)
 	if err == nil {
@@ -314,21 +320,26 @@ func (r *Registry) open(ctx context.Context, from *source, item store.Item, whol
 	if !errors.Is(err, store.ErrNotFound) {
 		return nil, err
 	}
-	if err := r.refresh(ctx, from, item, fetchTimeout); err != nil {
+	if err := r.refresh(ctx, from, item, patience); err != nil {
 		return nil, err
 	}
-	// Its bytes are read with ctx, since the context of the fetch has ended.
-	content, err = r.store.Get(ctx, key, whole)
+	if content, err = r.fetched(ctx, key, whole); err != nil {
+		return nil, err
+	}
+	return &Answer{Content: content, Cache: telemetry.CacheMiss}, nil
+}
+
+// fetched opens what a fetch has just stored. Its bytes are read with ctx,
+// since the context of the fetch has ended.
+func (r *Registry) fetched(ctx context.Context, key store.Key, whole bool) (*store.Content, error) {
+	content, err := r.store.Get(ctx, key, whole)
 	if errors.Is(err, store.ErrNotFound) {
 		// Evicted at once, or the same bytes were stored for another repository
 		// and someone removed that object. Get has forgotten it, so the next
 		// try works.
 		return nil, fmt.Errorf("%w: %s was removed from it", store.ErrBucket, key.Digest)
 	}
-	if err != nil {
-		return nil, err
-	}
-	return &Answer{Content: content, Cache: telemetry.CacheMiss}, nil
+	return content, err
 }
 
 // present reports whether the store has what a fetch of item would give.

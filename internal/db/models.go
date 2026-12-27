@@ -48,13 +48,18 @@ type DataKey struct {
 }
 
 type Fetch struct {
-	Upstream   string
-	Repository string
-	Kind       string
-	Reference  string
-	Fence      int64
-	Failure    pgtype.Text
-	Until      time.Time
+	Upstream     string
+	Repository   string
+	Kind         string
+	Reference    string
+	Fence        int64
+	Failure      pgtype.Text
+	Until        time.Time
+	Object       pgtype.Text
+	Size         pgtype.Int8
+	HeaderSha256 []byte
+	Mac          []byte
+	Parts        int32
 }
 
 type GoIndex struct {

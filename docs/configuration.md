@@ -174,6 +174,9 @@ Each server limits what it does at once. More has to wait:
 | Downloads | 200 | The next one waits for 10 seconds, then gets 503. A client that takes more than 2 minutes to read 32 KiB is cut off |
 | Requests to the bucket | 256 | The next one waits as long as its operation may take |
 
+While a layer larger than 16 MiB is fetched, larder writes it to the bucket twice: once as the object it keeps, and once in
+parts that all servers can read at once. The parts are deleted when the layer is complete.
+
 **Memory:** plan 640 MiB for a server, 256 MiB of it for 16 uploads that hold one part of 16 MiB each. The rest is for
 the garbage collector and everything else. Package documents come on top, up to 128 MiB each. Setting
 `GOMEMLIMIT=576MiB` makes the collector work harder before it gets there. An object can have 156 GiB.
@@ -579,9 +582,14 @@ restores the lockfile afterwards.
 - **Failures are shared.** No server asks again for 10 seconds after a failure and for a minute after "not found". After
   a 429, or a 503 with `Retry-After`, no server asks that upstream for anything until the time is over: what
   `Retry-After` says, up to a day, or a minute without one.
-- **A layer is sent once all of it is verified,** so the first pull of a large one is silent until larder has it.
-  Docker waits. containerd gives up when that takes more than 30 seconds, and a pull works once larder has the layer.
-  [design.md](design.md#pull-through) has the measurements.
+- **A layer that takes more than 10 seconds to fetch is sent meanwhile,** in steps of 16 MiB, to every client that waits
+  for it on any server. This is the only content that clients can get before larder has verified it. The last byte
+  follows once the digest matched. If it does not match, larder closes the connection, stores nothing and counts an integrity
+  failure. The client then has fewer bytes than `Content-Length` says, or, if the upstream gave no length, an answer without an
+  end. Docker and containerd also check the digest. A script that saves a layer must do so, or at least heed the error.
+- **A range of such a layer** is sent early only if it goes to the end, as when a client resumes. Any other waits until the
+  layer is stored. So does the rest of a layer when the server that fetches it dies.
+- Manifests, packages and modules are always verified first.
 
 An upstream may only redirect larder, or send it to a token endpoint, at a public address or at its own host and port.
 The upstream's own address in this file may be private. Credentials do not follow a redirect to another host.
