@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "larder.name" . }}
+  labels:
+    {{- include "larder.labels" . | nindent 4 }}
+data:
+  {{- include "larder.files" . | nindent 2 }}

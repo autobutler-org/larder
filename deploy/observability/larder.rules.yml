@@ -1,0 +1,296 @@
+# Prometheus rules for larder: both objectives, and what needs a person.
+# docs/observability.md says what to do for each alert, and how to test a change.
+#
+# They read the metrics as Prometheus scrapes them from larder's own endpoint.
+# The label job of a larder metric is then called exported_job. The outside check
+# is the scrape job larder-outside in prometheus.yml.
+groups:
+  # One group, so that the alerts see the ratios of the same moment.
+  # Each ratio is 0 without data, so a server that is gone counts through the
+  # outside check only, and an idle one is not a failing one.
+  - name: larder
+    rules:
+      # Over 5m.
+      - record: larder:server_errors:ratio_rate5m
+        expr: |
+          (sum(rate(larder_requests_total{outcome="server_error"}[5m])) or vector(0))
+            / (sum(rate(larder_requests_total{outcome!="client_error"}[5m])) > 0)
+          or vector(0)
+      # The worst part of the pull counts. One lost probe is forgiven per window,
+      # since a minute without an answer alone would use a page's worth of budget.
+      - record: larder:outside_failures:ratio_rate5m
+        expr: |
+          max(
+            clamp_min(count_over_time(probe_success{job="larder-outside"}[5m]) - sum_over_time(probe_success{job="larder-outside"}[5m]) - 1, 0)
+              / count_over_time(probe_success{job="larder-outside"}[5m])
+          )
+          or vector(0)
+      - record: larder:availability_errors:ratio_rate5m
+        expr: |
+          larder:server_errors:ratio_rate5m > larder:outside_failures:ratio_rate5m
+          or larder:outside_failures:ratio_rate5m
+      - record: larder:slow_hits:ratio_rate5m
+        expr: |
+          1 - sum(rate(larder_request_time_to_first_byte_seconds_bucket{cache="hit", le="0.25"}[5m]))
+            / (sum(rate(larder_request_time_to_first_byte_seconds_count{cache="hit"}[5m])) > 0)
+          or vector(0)
+      # Over 30m.
+      - record: larder:server_errors:ratio_rate30m
+        expr: |
+          (sum(rate(larder_requests_total{outcome="server_error"}[30m])) or vector(0))
+            / (sum(rate(larder_requests_total{outcome!="client_error"}[30m])) > 0)
+          or vector(0)
+      - record: larder:outside_failures:ratio_rate30m
+        expr: |
+          max(
+            clamp_min(count_over_time(probe_success{job="larder-outside"}[30m]) - sum_over_time(probe_success{job="larder-outside"}[30m]) - 1, 0)
+              / count_over_time(probe_success{job="larder-outside"}[30m])
+          )
+          or vector(0)
+      - record: larder:availability_errors:ratio_rate30m
+        expr: |
+          larder:server_errors:ratio_rate30m > larder:outside_failures:ratio_rate30m
+          or larder:outside_failures:ratio_rate30m
+      - record: larder:slow_hits:ratio_rate30m
+        expr: |
+          1 - sum(rate(larder_request_time_to_first_byte_seconds_bucket{cache="hit", le="0.25"}[30m]))
+            / (sum(rate(larder_request_time_to_first_byte_seconds_count{cache="hit"}[30m])) > 0)
+          or vector(0)
+      # Over 1h.
+      - record: larder:server_errors:ratio_rate1h
+        expr: |
+          (sum(rate(larder_requests_total{outcome="server_error"}[1h])) or vector(0))
+            / (sum(rate(larder_requests_total{outcome!="client_error"}[1h])) > 0)
+          or vector(0)
+      - record: larder:outside_failures:ratio_rate1h
+        expr: |
+          max(
+            clamp_min(count_over_time(probe_success{job="larder-outside"}[1h]) - sum_over_time(probe_success{job="larder-outside"}[1h]) - 1, 0)
+              / count_over_time(probe_success{job="larder-outside"}[1h])
+          )
+          or vector(0)
+      - record: larder:availability_errors:ratio_rate1h
+        expr: |
+          larder:server_errors:ratio_rate1h > larder:outside_failures:ratio_rate1h
+          or larder:outside_failures:ratio_rate1h
+      - record: larder:slow_hits:ratio_rate1h
+        expr: |
+          1 - sum(rate(larder_request_time_to_first_byte_seconds_bucket{cache="hit", le="0.25"}[1h]))
+            / (sum(rate(larder_request_time_to_first_byte_seconds_count{cache="hit"}[1h])) > 0)
+          or vector(0)
+      # Over 2h.
+      - record: larder:server_errors:ratio_rate2h
+        expr: |
+          (sum(rate(larder_requests_total{outcome="server_error"}[2h])) or vector(0))
+            / (sum(rate(larder_requests_total{outcome!="client_error"}[2h])) > 0)
+          or vector(0)
+      - record: larder:outside_failures:ratio_rate2h
+        expr: |
+          max(
+            clamp_min(count_over_time(probe_success{job="larder-outside"}[2h]) - sum_over_time(probe_success{job="larder-outside"}[2h]) - 1, 0)
+              / count_over_time(probe_success{job="larder-outside"}[2h])
+          )
+          or vector(0)
+      - record: larder:availability_errors:ratio_rate2h
+        expr: |
+          larder:server_errors:ratio_rate2h > larder:outside_failures:ratio_rate2h
+          or larder:outside_failures:ratio_rate2h
+      - record: larder:slow_hits:ratio_rate2h
+        expr: |
+          1 - sum(rate(larder_request_time_to_first_byte_seconds_bucket{cache="hit", le="0.25"}[2h]))
+            / (sum(rate(larder_request_time_to_first_byte_seconds_count{cache="hit"}[2h])) > 0)
+          or vector(0)
+      # Over 6h.
+      - record: larder:server_errors:ratio_rate6h
+        expr: |
+          (sum(rate(larder_requests_total{outcome="server_error"}[6h])) or vector(0))
+            / (sum(rate(larder_requests_total{outcome!="client_error"}[6h])) > 0)
+          or vector(0)
+      - record: larder:outside_failures:ratio_rate6h
+        expr: |
+          max(
+            clamp_min(count_over_time(probe_success{job="larder-outside"}[6h]) - sum_over_time(probe_success{job="larder-outside"}[6h]) - 1, 0)
+              / count_over_time(probe_success{job="larder-outside"}[6h])
+          )
+          or vector(0)
+      - record: larder:availability_errors:ratio_rate6h
+        expr: |
+          larder:server_errors:ratio_rate6h > larder:outside_failures:ratio_rate6h
+          or larder:outside_failures:ratio_rate6h
+      - record: larder:slow_hits:ratio_rate6h
+        expr: |
+          1 - sum(rate(larder_request_time_to_first_byte_seconds_bucket{cache="hit", le="0.25"}[6h]))
+            / (sum(rate(larder_request_time_to_first_byte_seconds_count{cache="hit"}[6h])) > 0)
+          or vector(0)
+      # Over 1d.
+      - record: larder:server_errors:ratio_rate1d
+        expr: |
+          (sum(rate(larder_requests_total{outcome="server_error"}[1d])) or vector(0))
+            / (sum(rate(larder_requests_total{outcome!="client_error"}[1d])) > 0)
+          or vector(0)
+      - record: larder:outside_failures:ratio_rate1d
+        expr: |
+          max(
+            clamp_min(count_over_time(probe_success{job="larder-outside"}[1d]) - sum_over_time(probe_success{job="larder-outside"}[1d]) - 1, 0)
+              / count_over_time(probe_success{job="larder-outside"}[1d])
+          )
+          or vector(0)
+      - record: larder:availability_errors:ratio_rate1d
+        expr: |
+          larder:server_errors:ratio_rate1d > larder:outside_failures:ratio_rate1d
+          or larder:outside_failures:ratio_rate1d
+      - record: larder:slow_hits:ratio_rate1d
+        expr: |
+          1 - sum(rate(larder_request_time_to_first_byte_seconds_bucket{cache="hit", le="0.25"}[1d]))
+            / (sum(rate(larder_request_time_to_first_byte_seconds_count{cache="hit"}[1d])) > 0)
+          or vector(0)
+      # Over 3d.
+      - record: larder:server_errors:ratio_rate3d
+        expr: |
+          (sum(rate(larder_requests_total{outcome="server_error"}[3d])) or vector(0))
+            / (sum(rate(larder_requests_total{outcome!="client_error"}[3d])) > 0)
+          or vector(0)
+      - record: larder:outside_failures:ratio_rate3d
+        expr: |
+          max(
+            clamp_min(count_over_time(probe_success{job="larder-outside"}[3d]) - sum_over_time(probe_success{job="larder-outside"}[3d]) - 1, 0)
+              / count_over_time(probe_success{job="larder-outside"}[3d])
+          )
+          or vector(0)
+      - record: larder:availability_errors:ratio_rate3d
+        expr: |
+          larder:server_errors:ratio_rate3d > larder:outside_failures:ratio_rate3d
+          or larder:outside_failures:ratio_rate3d
+      - record: larder:slow_hits:ratio_rate3d
+        expr: |
+          1 - sum(rate(larder_request_time_to_first_byte_seconds_bucket{cache="hit", le="0.25"}[3d]))
+            / (sum(rate(larder_request_time_to_first_byte_seconds_count{cache="hit"}[3d])) > 0)
+          or vector(0)
+      - alert: LarderAvailabilityFastBurn
+        expr: |
+          (larder:availability_errors:ratio_rate1h > 14.4 * 0.001 and larder:availability_errors:ratio_rate5m > 14.4 * 0.001)
+          or
+          (larder:availability_errors:ratio_rate6h > 6 * 0.001 and larder:availability_errors:ratio_rate30m > 6 * 0.001)
+        labels: {severity: page}
+        annotations:
+          summary: Larder fails requests, or cannot be reached
+          description: >-
+            {{ $value | humanizePercentage }} of requests or outside checks fail. The objective allows 0.1% over 28 days.
+          runbook_url: https://github.com/autobutler-org/larder/blob/main/docs/observability.md#larderavailabilityfastburn
+      - alert: LarderAvailabilitySlowBurn
+        expr: |
+          (larder:availability_errors:ratio_rate1d > 3 * 0.001 and larder:availability_errors:ratio_rate2h > 3 * 0.001)
+          or
+          (larder:availability_errors:ratio_rate3d > 1 * 0.001 and larder:availability_errors:ratio_rate6h > 1 * 0.001)
+        labels: {severity: ticket}
+        annotations:
+          summary: Larder fails more requests than its objective allows
+          description: >-
+            {{ $value | humanizePercentage }} of requests or outside checks fail. The objective allows 0.1% over 28 days.
+          runbook_url: https://github.com/autobutler-org/larder/blob/main/docs/observability.md#larderavailabilityslowburn
+      - alert: LarderLatencyFastBurn
+        expr: |
+          (larder:slow_hits:ratio_rate1h > 14.4 * 0.01 and larder:slow_hits:ratio_rate5m > 14.4 * 0.01)
+          or
+          (larder:slow_hits:ratio_rate6h > 6 * 0.01 and larder:slow_hits:ratio_rate30m > 6 * 0.01)
+        labels: {severity: page}
+        annotations:
+          summary: Cached content starts slowly
+          description: >-
+            {{ $value | humanizePercentage }} of cache hits take longer than 250 ms to start. The objective allows 1% over 28 days.
+          runbook_url: https://github.com/autobutler-org/larder/blob/main/docs/observability.md#larderlatencyfastburn
+      - alert: LarderLatencySlowBurn
+        expr: |
+          (larder:slow_hits:ratio_rate1d > 3 * 0.01 and larder:slow_hits:ratio_rate2h > 3 * 0.01)
+          or
+          (larder:slow_hits:ratio_rate3d > 1 * 0.01 and larder:slow_hits:ratio_rate6h > 1 * 0.01)
+        labels: {severity: ticket}
+        annotations:
+          summary: Cached content starts slowly more often than the objective allows
+          description: >-
+            {{ $value | humanizePercentage }} of cache hits take longer than 250 ms to start. The objective allows 1% over 28 days.
+          runbook_url: https://github.com/autobutler-org/larder/blob/main/docs/observability.md#larderlatencyslowburn
+      - alert: LarderOutsideCheckMissing
+        expr: |
+          absent(probe_success{job="larder-outside"})
+          or up{job="larder-outside"} == 0
+        for: 10m
+        labels: {severity: ticket}
+        annotations:
+          summary: Nothing checks larder from outside
+          description: >-
+            Without the outside check nobody is told when larder is down.
+          runbook_url: https://github.com/autobutler-org/larder/blob/main/docs/observability.md#larderoutsidecheckmissing
+      - alert: LarderMetricsMissing
+        expr: |
+          absent(larder_storage_limit_bytes)
+        for: 15m
+        labels: {severity: ticket}
+        annotations:
+          summary: Prometheus gets no metrics from larder
+          description: >-
+            Every other alert but the outside check is blind. If larder is down, the availability alert fires too.
+          runbook_url: https://github.com/autobutler-org/larder/blob/main/docs/observability.md#lardermetricsmissing
+      - alert: LarderUpstreamErrors
+        expr: |
+          sum by (upstream) (increase(larder_requests_total{outcome="upstream_error"}[15m])) > 10
+        for: 10m
+        labels: {severity: ticket}
+        annotations:
+          summary: The upstream {{ $labels.upstream }} fails
+          description: >-
+            {{ $value | humanize }} requests in 15 minutes failed because of the upstream, and larder had no copy.
+          runbook_url: https://github.com/autobutler-org/larder/blob/main/docs/observability.md#larderupstreamerrors
+      # A counter is absent until the first failure, which increase does not see.
+      - alert: LarderIntegrityFailure
+        expr: |
+          sum by (source) (increase(larder_integrity_failures_total[15m])) > 0
+          or
+          sum by (source) (larder_integrity_failures_total unless larder_integrity_failures_total offset 15m) > 0
+        labels: {severity: page}
+        annotations:
+          summary: Content from {{ $labels.source }} is not what it should be
+          description: >-
+            Larder refused it. An object from storage was damaged or changed, or an upstream sent other bytes than it announced.
+          runbook_url: https://github.com/autobutler-org/larder/blob/main/docs/observability.md#larderintegrityfailure
+      - alert: LarderCacheNearlyFull
+        expr: |
+          max(larder_storage_usage_bytes{kind="cache"}) / max(larder_storage_limit_bytes{kind="cache"}) > 0.85
+        for: 1h
+        labels: {severity: info}
+        annotations:
+          summary: The cache nears its limit
+          description: >-
+            The cache is at {{ $value | humanizePercentage }} of storage.max_cache_bytes. Larder removes what was not used for the longest time.
+          runbook_url: https://github.com/autobutler-org/larder/blob/main/docs/observability.md#lardercachenearlyfull
+      # Three intervals of each job. Those that run every minute get more: another
+      # server waits 5 minutes for one that was killed, and the first reading of the
+      # Go index takes 20.
+      - alert: LarderJobLate
+        expr: |
+          max by (exported_job) (larder_job_last_success_age_seconds{exported_job="cleanup"}) > 10 * 60
+          or
+          max by (exported_job) (larder_job_last_success_age_seconds{exported_job="go_index"}) > 30 * 60
+          or
+          max by (exported_job) (larder_job_last_success_age_seconds{exported_job="tag_watch"}) > 3 * 3600
+          or
+          max by (exported_job) (larder_job_last_success_age_seconds{exported_job="backup"}) > 3 * 3600
+          or
+          max by (exported_job) (larder_job_last_success_age_seconds{exported_job="sweep"}) > 3 * 86400
+        for: 5m
+        labels: {severity: ticket}
+        annotations:
+          summary: The background job {{ $labels.exported_job }} is late
+          description: >-
+            It last succeeded {{ $value | humanizeDuration }} ago.
+          runbook_url: https://github.com/autobutler-org/larder/blob/main/docs/observability.md#larderjoblate
+      - alert: LarderConfigsDiffer
+        expr: |
+          max(larder_replica_configs) > 1
+        for: 30m
+        labels: {severity: ticket}
+        annotations:
+          summary: The servers use different configurations
+          description: >-
+            {{ $value }} configurations are in use, for longer than a rollout takes.
+          runbook_url: https://github.com/autobutler-org/larder/blob/main/docs/observability.md#larderconfigsdiffer

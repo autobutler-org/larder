@@ -82,6 +82,19 @@ func NewIssuers(cfg config.Auth, instrument func(name string, next http.RoundTri
 	return all, nil
 }
 
+// Check asks every issuer for its keys, unless they come from a file.
+func (a *Issuers) Check(ctx context.Context) error {
+	for _, from := range a.issuers {
+		if from.client == nil {
+			continue
+		}
+		if _, err := from.fetch(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // asker sends requests to an issuer, with its bearer token.
 type asker struct {
 	tokenFile string

@@ -48,6 +48,16 @@ type Telemetry struct {
 
 // New sets up telemetry for larder at version, writing JSON logs to w.
 func New(ctx context.Context, version string, w io.Writer) (*Telemetry, error) {
+	return build(ctx, version, w, enabled)
+}
+
+// Off returns telemetry that exports nothing, whatever the environment says,
+// for a command that runs beside a server.
+func Off(ctx context.Context) (*Telemetry, error) {
+	return build(ctx, "", io.Discard, func(string) bool { return false })
+}
+
+func build(ctx context.Context, version string, w io.Writer, enabled func(signal string) bool) (*Telemetry, error) {
 	res, err := describeService(version)
 	if err != nil {
 		return nil, err

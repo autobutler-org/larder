@@ -79,6 +79,50 @@ pub:
 | `pub.max_fetches` | `16` | As for `oci.upstreams` |
 | `auth.issuers`, `auth.rules` | none | Logins from GitHub Actions and Kubernetes; see [below](#logins-without-a-stored-token) |
 
+## Checking everything
+
+`larder doctor` checks the configuration and everything it names. Run it before the first start, after a change, and when
+something is wrong:
+
+```console
+$ larder doctor --config larder.yaml
+ok       config: larder.yaml is valid
+ok       certificate: for larder.example.com until 2027-03-01T00:00:00Z
+ok       database: Postgres 18 answers
+failed   connections: the database accepts 22, but 4 servers with up to 10 each, twice those that run, as during an upgrade, can need 40
+         Add pool_max_conns=5 to the query of the URL in database.url_file, or raise max_connections of Postgres and the limits of the user and the database
+skipped  backups: backup is not set, so a lost database takes the hosted images with it
+...
+larder: 1 of 12 checks failed; the lines above say how to fix them
+```
+
+| Check | What it finds |
+| --- | --- |
+| `config`, `exceptions` | Files that are not valid |
+| `certificate` | A certificate that expired, is for another host than `public_url`, or does not fit its key |
+| `database`, `schema` | A Postgres that is down, too old or not migrated |
+| `clock` | A clock more than 30 seconds away from the database's |
+| `connections` | Fewer connections than twice the running servers can open. Each opens up to `pool_max_conns` of the database URL, or else 4, or one per CPU if that is more |
+| `root key` | A key that is missing, or does not open what is stored |
+| `servers` | No running server, or one with another configuration. Before the first start this is the one failure to expect |
+| `bucket`, `backup bucket` | A bucket that is not there, or a permission that is missing |
+| `backups` | A last backup more than 3 hours old |
+| `issuer …` | A login issuer that does not give its keys |
+| `upstream …` | A registry that does not answer, or refuses its credentials. The check pulls nothing |
+| `telemetry` | `OTEL_*` variables larder does not understand, or a collector that does not answer |
+
+Every check runs, whatever the others find. The exit code is 1 if one failed. Run doctor where larder runs and with the
+same `OTEL_*` variables, since those are not in the file.
+
+## Stopping
+
+After SIGTERM or an interrupt, larder takes no new requests and gives running transfers ten minutes. A second signal ends
+it at once. Whatever stops larder has to wait a little longer than that before it kills the process, 640 seconds for
+example. A server that is stopping still counts as running for `larder doctor` until its last transfer ended. A client
+whose transfer was cut tries again and reaches another server.
+
+## Files
+
 No secret goes in this file. Each `_file` setting names a file the platform provides, such as a mounted Kubernetes
 Secret. Larder reads them at startup.
 
@@ -141,7 +185,7 @@ seconds. Refusals count in `larder.storage.throttled`.
 
 The key needs `s3:ListBucket` on the bucket, and `s3:PutObject`, `s3:GetObject`, `s3:DeleteObject` and
 `s3:AbortMultipartUpload` on its objects. On DigitalOcean Spaces that is a key with read, write and delete access to
-this one bucket. `larder doctor` tries each of them on an object of its own and names the one that is missing:
+this one bucket. [`larder doctor`](#checking-everything) tries each of them on an object of its own and names the one that is missing:
 
 ```sh
 larder doctor --config larder.yaml
@@ -401,7 +445,8 @@ larder doctor --config larder.yaml --wait-config
 ```
 
 `doctor` compares the two files it reads with what the running servers use, so it needs the same configuration file as
-they have. A server that was killed counts as running for one more minute.
+they have. A server that was killed counts as running for one more minute, and one that is stopping until its last
+transfer ended.
 
 ## Pushing
 

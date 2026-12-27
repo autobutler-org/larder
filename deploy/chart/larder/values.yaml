@@ -1,0 +1,82 @@
+# docs/kubernetes.md in the repository says how to install larder with these.
+
+replicas: 2
+
+image:
+  repository: ghcr.io/autobutler-org/larder
+  # Empty means the version of larder this chart was released with.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+# larder's configuration file, as docs/configuration.md describes it. The chart
+# sets listen, tls and age_gate.exceptions_file itself. Set public_url, storage
+# and what to serve. Remove a setting that is here with null.
+config:
+  public_url: ""
+  database:
+    url_file: /etc/larder/secrets/larder/database-url
+  storage:
+    endpoint: ""
+    bucket: ""
+    credentials_file: /etc/larder/secrets/larder/s3
+  encryption:
+    root_key_files: [/etc/larder/secrets/larder/root.key]
+
+# The exceptions file: allow and deny.
+exceptions: {}
+
+# Existing Secrets, all of whose keys become files in
+# /etc/larder/secrets/<name of the Secret>/. The chart creates none.
+secrets: [larder]
+
+tls:
+  # An existing Secret of the type kubernetes.io/tls, for the host of
+  # config.public_url. larder uses a renewed certificate without a restart.
+  secretName: larder-tls
+
+# Environment variables, such as OTEL_EXPORTER_OTLP_ENDPOINT. None is needed.
+# With OTEL_METRICS_EXPORTER set to prometheus, port 9464 offers the metrics.
+env:
+  # A little under the memory request.
+  GOMEMLIMIT: 576MiB
+# Existing Secrets or ConfigMaps to take more variables from, as in a
+# container's envFrom. For OTEL_EXPORTER_OTLP_HEADERS, for example.
+envFrom: []
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 640Mi
+  limits:
+    # Package documents can take 128 MiB each on top of the request.
+    memory: 1Gi
+
+service:
+  # TCP all the way: larder ends TLS itself, so a load balancer must not.
+  type: LoadBalancer
+  port: 443
+  # A fixed port on every node, or null.
+  nodePort: null
+  annotations: {}
+  # CIDR ranges that may connect. Empty means all.
+  loadBalancerSourceRanges: []
+
+serviceAccount:
+  annotations: {}
+  # Mount the service account's token, for an issuer in config.auth that is this
+  # cluster.
+  mountToken: false
+
+networkPolicy:
+  enabled: true
+  # Who may connect, as in a NetworkPolicy's from. Empty means everyone.
+  ingressFrom: []
+  # TCP ports larder may connect to: registries and the bucket, Postgres,
+  # DigitalOcean's Postgres and its pools, OpenTelemetry collectors, and the
+  # Kubernetes API. Add the port of a proxy.
+  egressPorts: [443, 5432, 25060, 25061, 4317, 4318, 6443]
+
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []

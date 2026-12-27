@@ -1,0 +1,13 @@
+apiVersion: v2
+name: larder
+description: A small artifact registry with a minimum package age and post-quantum encryption at rest
+type: application
+# The version of larder, twice. When main has one without a release, the release
+# workflow publishes it.
+version: 0.1.0
+appVersion: 0.1.0
+# The pods wait before they stop with a sleep action, which 1.30 has.
+kubeVersion: ">=1.30.0-0"
+home: https://github.com/autobutler-org/larder
+sources:
+  - https://github.com/autobutler-org/larder

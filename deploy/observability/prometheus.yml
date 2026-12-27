@@ -1,0 +1,30 @@
+# An example for Prometheus: larder's own metrics, the outside check, and the
+# rules. docs/observability.md says how to set it up. Replace every
+# larder.example.com, and give Prometheus an Alertmanager.
+global:
+  scrape_interval: 1m
+  evaluation_interval: 1m
+
+rule_files: [larder.rules.yml]
+
+scrape_configs:
+  # Every server by itself, never through the load balancer.
+  - job_name: larder
+    static_configs:
+      - targets: [server-1.example.com:9464, server-2.example.com:9464]
+
+  # The outside check: once a minute blackbox_exporter pulls a small image, its
+  # manifest and its layer. The rules need this job name. Both digests are
+  # those of registry.k8s.io/pause:3.10 for linux/amd64.
+  - job_name: larder-outside
+    metrics_path: /probe
+    params: {module: [larder_pull]}
+    static_configs:
+      - targets:
+          - https://larder.example.com/v2/registry.k8s.io/pause/manifests/sha256:7c38f24774e3cbd906d2d33c38354ccf787635581c122965132c9bd309754d4a
+          - https://larder.example.com/v2/registry.k8s.io/pause/blobs/sha256:61d9e957431bdf7a34f31cbcb23fe7966ab9da5c1df35138b1e752af15b69669
+    relabel_configs:
+      - {source_labels: [__address__], target_label: __param_target}
+      - {source_labels: [__param_target], target_label: instance}
+      # Where blackbox_exporter listens.
+      - {target_label: __address__, replacement: "127.0.0.1:9115"}

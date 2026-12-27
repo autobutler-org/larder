@@ -108,6 +108,33 @@ func (c *Client) Digest(ctx context.Context, repository, tag string, accept []st
 	return resp.Header.Get("Docker-Content-Digest"), nil
 }
 
+// Check asks the registry the question every client starts with, which is no
+// pull. With credentials the registry has to accept them. Without, it may
+// answer that it wants some, since it can still serve public images.
+func (c *Client) Check(ctx context.Context) error {
+	client := &http.Client{Transport: c.rt}
+	if c.auth != authn.Anonymous {
+		rt, err := transport.NewWithContext(ctx, c.registry, c.auth, c.rt, nil)
+		if err != nil {
+			return classify(err)
+		}
+		client.Transport = rt
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+"/v2/", nil)
+	if err != nil {
+		return fmt.Errorf("build the request: %w", err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return classify(err)
+	}
+	defer resp.Body.Close()
+	if c.auth == authn.Anonymous && resp.StatusCode == http.StatusUnauthorized {
+		return nil
+	}
+	return classify(transport.CheckError(resp, http.StatusOK))
+}
+
 func (c *Client) do(ctx context.Context, method, repository, path string, accept []string) (*http.Response, error) {
 	session, err := c.session(ctx, repository)
 	if err != nil {

@@ -1,0 +1,115 @@
+{{- $metrics := include "larder.metricsPort" . -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "larder.name" . }}
+  labels:
+    {{- include "larder.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicas }}
+  selector:
+    matchLabels:
+      {{- include "larder.selector" . | nindent 6 }}
+      app.kubernetes.io/component: server
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
+  template:
+    metadata:
+      labels:
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- include "larder.labels" . | nindent 8 }}
+        app.kubernetes.io/component: server
+      annotations:
+        # larder reads its configuration at the start, so a change needs new pods.
+        checksum/files: {{ include "larder.files" . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "larder.name" . }}
+      automountServiceAccountToken: {{ .Values.serviceAccount.mountToken }}
+      enableServiceLinks: false
+      # The wait below, ten minutes for transfers, and what ends after them.
+      terminationGracePeriodSeconds: 640
+      securityContext:
+        {{- include "larder.podSecurity" . | nindent 8 }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          # A cordoned node must not count as an empty one, nor the pods of the
+          # version before.
+          nodeTaintsPolicy: Honor
+          matchLabelKeys: [pod-template-hash]
+          labelSelector:
+            matchLabels:
+              {{- include "larder.selector" . | nindent 14 }}
+              app.kubernetes.io/component: server
+      containers:
+        - name: larder
+          image: {{ include "larder.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: [serve]
+          ports:
+            - {name: https, containerPort: 8443}
+            {{- with $metrics }}
+            - {name: metrics, containerPort: {{ . }}}
+            {{- end }}
+          env:
+            - name: POD_NAME
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
+            # Tells the metrics of the pods apart.
+            - name: OTEL_RESOURCE_ATTRIBUTES
+              value: {{ prepend (compact (list .Values.env.OTEL_RESOURCE_ATTRIBUTES)) "service.instance.id=$(POD_NAME)" | join "," | quote }}
+            {{- if and $metrics (not .Values.env.OTEL_EXPORTER_PROMETHEUS_HOST) }}
+            - {name: OTEL_EXPORTER_PROMETHEUS_HOST, value: "0.0.0.0"}
+            {{- end }}
+            {{- range $name, $value := omit .Values.env "OTEL_RESOURCE_ATTRIBUTES" }}
+            - name: {{ $name }}
+              value: {{ $value | toString | quote }}
+            {{- end }}
+          {{- with .Values.envFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          readinessProbe:
+            httpGet: {path: /readyz, port: https, scheme: HTTPS}
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: {path: /healthz, port: https, scheme: HTTPS}
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          startupProbe:
+            httpGet: {path: /healthz, port: https, scheme: HTTPS}
+            periodSeconds: 2
+            failureThreshold: 60
+          lifecycle:
+            # New connections keep coming until every node and load balancer
+            # knows that the pod is leaving.
+            preStop: {sleep: {seconds: 15}}
+          securityContext:
+            {{- include "larder.containerSecurity" . | nindent 12 }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            {{- include "larder.mounts" . | nindent 12 }}
+            # Not single files, so that Kubernetes brings a renewed certificate.
+            - {name: tls, mountPath: /etc/larder/tls, readOnly: true}
+      volumes:
+        - name: config
+          configMap: {name: {{ include "larder.name" . }}}
+        - name: tls
+          secret: {secretName: {{ .Values.tls.secretName }}, defaultMode: 0440}
+        {{- include "larder.volumes" . | nindent 8 }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

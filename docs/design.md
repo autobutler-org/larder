@@ -460,7 +460,9 @@ Hosted images pushed after the last snapshot need another push. Cached content r
 
 **Linux.** One static binary, a config file and a hardened systemd unit. The root key and other secrets arrive through `LoadCredential`. It needs a Postgres and an S3-compatible service, like any other replica.
 
-Both use `larder doctor`, which checks the config, keys, clock, the database and its schema version, bucket read and write, upstream reachability, login issuers and OTLP settings, and prints a fix for each failure.
+Both use `larder doctor`, which checks the config, certificate, keys, clock, the database with its version, schema and connection limit, the buckets, the age of the last backup, the running servers, upstreams, login issuers and telemetry, and prints a fix for each failure.
+
+A server that is stopped takes no new requests and gives running transfers ten minutes. An upgrade can therefore run twice the usual number of servers for that long, which the database's connection limit has to allow.
 
 **Order of rollout.** Run in `observe` mode for one full minimum-age period, so first-seen times exist for the images in use. Then switch to `enforce`. Then block direct registry access from Errand runners. Give Renovate the same minimum age plus one day.
 

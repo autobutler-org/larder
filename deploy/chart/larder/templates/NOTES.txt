@@ -1,0 +1,15 @@
+larder serves {{ .Values.config.public_url }}
+
+1. Point that name at the address of the Service:
+     kubectl --namespace {{ .Release.Namespace }} get service {{ include "larder.name" . }}
+2. Check the installation:
+     kubectl --namespace {{ .Release.Namespace }} exec deploy/{{ include "larder.name" . }} -- larder doctor
+3. Create a token. It is printed once:
+     kubectl --namespace {{ .Release.Namespace }} exec deploy/{{ include "larder.name" . }} -- larder token create --name me --read '*' --expires 90d
+{{- if ne (toString ((.Values.config.age_gate).mode)) "observe" }}
+
+larder refuses every image until it has known it for the minimum age. For a new
+installation, set config.age_gate.mode to observe until that time has passed.
+{{- end }}
+
+The client setup is in https://github.com/autobutler-org/larder/blob/main/docs/clients.md

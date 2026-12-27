@@ -13,6 +13,8 @@ what it stores. The plan is in [the epic](https://github.com/autobutler-org/lard
 cmd/larder/       the binary: the command table (commands.go) that dispatch and all help come from, and exit codes
 internal/config/  the configuration file: strict parsing and validation
 internal/testenv/ a Postgres schema and an S3 bucket of its own for each test that asks
+deploy/           image/, the Helm chart in chart/, the systemd unit and archives in linux/, dashboards and alerts in
+                  observability/, the egress rule for CI runners in errand/; its tests install them as docs/ says
 compose.yaml      the Postgres and the S3-compatible server the tests use
 internal/server/  puts the parts below together; its tests run larder against a fake registry and OTLP collector
 internal/auth/    who a caller is and what they may use: tokens, OpenID Connect issuers, access rules; no HTTP serving
@@ -35,12 +37,14 @@ internal/store/   stored content: encrypted objects in the bucket and their rows
                   (rotate.go)
 internal/backup/  snapshots of the database and copies of hosted objects in a second bucket, and restoring them; a new table
                   goes into tables or leftOut in snapshot.go
+internal/doctor/  every check of larder doctor, each with its fix; cmd/larder prints them
 internal/replica/ which configuration each running server uses; no server acts on it, but key rotation asks it first
 internal/keys/    the root key file, and the secrets in Postgres that are encrypted to it; no database access
 internal/db/      the Postgres pool, migrations/ and the sqlc output of sql/queries/; no rules
 internal/telemetry/ OpenTelemetry providers, instruments, and the HTTP server and client instrumentation
 docs/             design.md (the v1 plan), configuration.md (the settings that work today), observability.md (the
-                  metric catalog, which a test checks), recovery.md (restoring and changing keys)
+                  metric catalog, which a test checks, and the alerts), recovery.md (restoring and changing keys),
+                  kubernetes.md and linux.md (deployment), clients.md (client setup)
 ```
 
 ## Make targets
@@ -72,6 +76,7 @@ Use the Makefile, not ad-hoc commands. `make help` lists the targets. Before pus
   configuration, never from a client or an upstream.
 - Every path needs a login unless `internal/server` lists it as open. Check access before looking anything up, so an
   answer never tells a caller without access what exists.
+- `larder doctor` checks what a new setting names, and each failure says how to fix it.
 - A new request path sets its route, operation and outcome through `telemetry.Describe`, and joins
   `TestSecretsAreNotExported`.
 
@@ -83,6 +88,13 @@ beyond this machine. Use table-driven tests where a function has several input c
 Database and storage code is tested against a real Postgres and a real S3-compatible server, never a fake.
 `internal/testenv` reads `LARDER_TEST_DATABASE_URL` and `LARDER_TEST_S3_URL`, which `make test/services` sets. Without
 them those tests are skipped, and in CI they fail.
+
+`make test/kind`, `make test/debian` and `make test/alerts` test what is in `deploy/` for real. CI runs them.
+
+## Releases
+
+To release, raise `version` and `appVersion` in `deploy/chart/larder/Chart.yaml`, both to the same. Once that is on
+`main`, the release workflow publishes the image, the chart, the archives and the tag.
 
 ## Pull requests and commits
 

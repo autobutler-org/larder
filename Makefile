@@ -67,6 +67,34 @@ build/linux: ## Build static Linux binaries for amd64 and arm64
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o ./build/larder-linux-amd64 ./cmd/larder
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o ./build/larder-linux-arm64 ./cmd/larder
 
+# What this machine's Docker runs. GOARCH would be that of a cross build.
+IMAGE_ARCH := $(if $(filter arm64 aarch64,$(shell uname -m)),arm64,amd64)
+# What test/kind upgrades from: the newest release before this commit, or the
+# commit before it while there is none.
+PREVIOUS ?= $(shell git describe --tags --abbrev=0 --match 'v*' HEAD^ 2>/dev/null || git rev-parse HEAD^)
+
+.PHONY: image
+image: build/linux check/docker ## Build the image larder:test for this machine
+	docker buildx build --quiet --file deploy/image/Dockerfile --platform linux/$(IMAGE_ARCH) --provenance=false --load --tag larder:test .
+
+.PHONY: image/previous
+image/previous: check/docker ## Build the image larder:previous from the commit or tag PREVIOUS
+	rm -rf ./build/previous && mkdir -p ./build/previous/build
+	git archive '$(PREVIOUS)' | tar -x -C ./build/previous
+	CGO_ENABLED=0 GOOS=linux GOARCH=$(IMAGE_ARCH) $(GO) -C ./build/previous build -trimpath -ldflags '-X main.version=$(PREVIOUS)' -o ./build/larder-linux-$(IMAGE_ARCH) ./cmd/larder
+	docker buildx build --quiet --file deploy/image/Dockerfile --platform linux/$(IMAGE_ARCH) --provenance=false --load --tag larder:previous ./build/previous
+
+.PHONY: check/docker
+check/docker:
+	docker info >/dev/null 2>&1 || { echo "Docker is not running. Start Docker Desktop or the docker daemon, then try again."; exit 1; }
+
+.PHONY: package
+package: build/linux ## Pack the Linux archives and the chart into ./build/dist
+	command -v helm >/dev/null || { echo "helm is not on PATH. Install it from https://helm.sh, then try again."; exit 1; }
+	rm -rf ./build/dist
+	./deploy/linux/package.sh '$(patsubst v%,%,$(VERSION))' ./build/dist
+	helm package deploy/chart/larder --destination ./build/dist
+
 .PHONY: clean
 clean: ## Remove build output
 	rm -rf ./build
@@ -136,6 +164,21 @@ test/large-pull: ## Pull an uncached 2 GiB layer from a slow upstream with Docke
 test/go: ## Download the modules of PROJECT=<directory> from the public servers through larder (first: make services/up)
 	LARDER_TEST_GO_PROJECT='$(abspath $(or $(PROJECT),.))' LARDER_TEST_DATABASE_URL='$(TEST_DATABASE_URL)' LARDER_TEST_S3_URL='$(TEST_S3_URL)' \
 		$(GO) test -count=1 -timeout=15m -v -run '^TestGoProject$$' ./internal/server
+
+.PHONY: test/debian
+test/debian: build/linux check/docker ## Install the archive on Debian with systemd as docs/linux.md says, and pull through it (needs Docker and the network)
+	LARDER_TEST_DEBIAN=1 $(GO) test -v -count=1 -timeout 10m -run '^TestDebian$$' ./deploy
+
+.PHONY: test/kind
+test/kind: image image/previous ## Install, scale, kill and upgrade the chart in kind while clients pull and push (needs Docker, kind, helm, kubectl and the network)
+	for tool in kind helm kubectl; do command -v $$tool >/dev/null || { echo "$$tool is not on PATH. Install it, then try again."; exit 1; }; done
+	chart='$(CURDIR)/build/previous/deploy/chart/larder'; [ -d "$$chart" ] || chart='$(CURDIR)/deploy/chart/larder'; \
+		LARDER_TEST_KIND=1 LARDER_TEST_IMAGE=larder:test LARDER_TEST_PREVIOUS_IMAGE=larder:previous LARDER_TEST_PREVIOUS_CHART="$$chart" \
+		$(GO) test -v -count=1 -timeout 25m -run '^TestKind$$' ./deploy
+
+.PHONY: test/alerts
+test/alerts: ## Test the alerts and the outside check with Prometheus (Linux, or with promtool, prometheus and blackbox_exporter on PATH; after make services/up)
+	LARDER_TEST_ALERTS=1 LARDER_TEST_DATABASE_URL='$(TEST_DATABASE_URL)' LARDER_TEST_S3_URL='$(TEST_S3_URL)' $(GO) test -v -count=1 -timeout 10m -run '^(TestAlertRules|TestOutsideCheck)$$' ./deploy
 
 ##@ Check
 

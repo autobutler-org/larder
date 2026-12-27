@@ -1,0 +1,137 @@
+# Unit tests of larder.rules.yml. Run them with: make test/alerts
+rule_files: [larder.rules.yml]
+evaluation_interval: 1m
+
+tests:
+  - name: a server that is gone is noticed by the outside check alone
+    interval: 1m
+    input_series:
+      # Larder's own metrics end with it.
+      - {series: 'larder_requests_total{outcome="ok"}', values: "0+60x120 _x60"}
+      - {series: 'larder_storage_limit_bytes{kind="cache"}', values: "100x120 _x60"}
+      - {series: 'probe_success{job="larder-outside", instance="manifest"}', values: "1x120 0x60"}
+      - {series: 'probe_success{job="larder-outside", instance="blob"}', values: "1x120 0x60"}
+    alert_rule_test:
+      - {eval_time: 2h, alertname: LarderAvailabilityFastBurn}
+      # The first lost minute is forgiven.
+      - {eval_time: 121m, alertname: LarderAvailabilityFastBurn}
+      - eval_time: 123m
+        alertname: LarderAvailabilityFastBurn
+        exp_alerts:
+          - exp_labels: {severity: page}
+            exp_annotations:
+              summary: Larder fails requests, or cannot be reached
+              description: 3.333% of requests or outside checks fail. The objective allows 0.1% over 28 days.
+              runbook_url: https://github.com/autobutler-org/larder/blob/main/docs/observability.md#larderavailabilityfastburn
+
+  - name: half a pull is no pull
+    interval: 1m
+    input_series:
+      - {series: 'probe_success{job="larder-outside", instance="manifest"}', values: "1x180"}
+      - {series: 'probe_success{job="larder-outside", instance="blob"}', values: "1x120 0x60"}
+    promql_expr_test:
+      - expr: count(ALERTS{alertname="LarderAvailabilityFastBurn", alertstate="firing"})
+        eval_time: 130m
+        exp_samples: [{value: 1}]
+
+  - name: one lost probe is not an outage
+    interval: 1m
+    input_series:
+      - {series: 'probe_success{job="larder-outside", instance="manifest"}', values: "1x120 0 1x300"}
+    promql_expr_test:
+      - {expr: 'max_over_time(larder:availability_errors:ratio_rate5m[5h])', eval_time: 5h, exp_samples: [{value: 0}]}
+      - {expr: 'max_over_time(larder:availability_errors:ratio_rate3d[5h])', eval_time: 5h, exp_samples: [{value: 0}]}
+
+  - name: a burst of refusals by the age gate is larder at work
+    interval: 1m
+    input_series:
+      - {series: 'larder_requests_total{outcome="ok"}', values: "0+10x300"}
+      - {series: 'larder_requests_total{outcome="policy_denied"}', values: "0x60 0+5000x240"}
+      - {series: 'larder_requests_total{outcome="client_error"}', values: "0x60 0+5000x240"}
+      - {series: 'larder_storage_limit_bytes{kind="cache"}', values: "100x300"}
+      - {series: 'up{job="larder-outside"}', values: "1x300"}
+      - {series: 'probe_success{job="larder-outside", instance="manifest"}', values: "1x300"}
+    promql_expr_test:
+      - {expr: ALERTS, eval_time: 65m}
+      - {expr: ALERTS, eval_time: 2h}
+      - {expr: ALERTS, eval_time: 5h}
+
+  - name: failures of the server count while the outside check works
+    interval: 1m
+    input_series:
+      - {series: 'larder_requests_total{outcome="ok"}', values: "0+90x120"}
+      - {series: 'larder_requests_total{outcome="server_error"}', values: "0+10x120"}
+      # Refused logins do not hide them.
+      - {series: 'larder_requests_total{outcome="client_error"}', values: "0+9000x120"}
+      - {series: 'probe_success{job="larder-outside", instance="manifest"}', values: "1x120"}
+    promql_expr_test:
+      - {expr: 'larder:availability_errors:ratio_rate1h', eval_time: 2h, exp_samples: [{labels: 'larder:availability_errors:ratio_rate1h', value: 0.1}]}
+      - {expr: 'count(ALERTS{alertname="LarderAvailabilityFastBurn", alertstate="firing"})', eval_time: 2h, exp_samples: [{value: 1}]}
+
+  - name: a small loss over days is a ticket and no page
+    interval: 10m
+    input_series:
+      - {series: 'larder_requests_total{outcome="ok"}', values: "0+9980x600"}
+      - {series: 'larder_requests_total{outcome="server_error"}', values: "0+20x600"}
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertname=~"LarderAvailability.*"})
+        eval_time: 80h
+        exp_samples: [{labels: '{alertname="LarderAvailabilitySlowBurn"}', value: 1}]
+
+  - name: slow cache hits
+    interval: 1m
+    input_series:
+      - {series: 'larder_request_time_to_first_byte_seconds_bucket{cache="hit", le="0.25"}', values: "0+80x120"}
+      - {series: 'larder_request_time_to_first_byte_seconds_count{cache="hit"}', values: "0+100x120"}
+      # What had to be fetched may take longer.
+      - {series: 'larder_request_time_to_first_byte_seconds_bucket{cache="miss", le="0.25"}', values: "0x120"}
+      - {series: 'larder_request_time_to_first_byte_seconds_count{cache="miss"}', values: "0+100x120"}
+    promql_expr_test:
+      - {expr: 'round(larder:slow_hits:ratio_rate1h, 0.001)', eval_time: 2h, exp_samples: [{value: 0.2}]}
+      - {expr: 'count(ALERTS{alertname="LarderLatencyFastBurn"})', eval_time: 2h, exp_samples: [{value: 1}]}
+
+  - name: jobs, upstreams, the cache and configurations
+    interval: 1m
+    input_series:
+      - {series: 'larder_storage_limit_bytes{kind="cache", instance="a"}', values: "100x120"}
+      - {series: 'larder_storage_limit_bytes{kind="cache", instance="b"}', values: "100x120"}
+      # Each server reports the whole, so two of them do not add up.
+      - {series: 'larder_storage_usage_bytes{kind="cache", instance="a"}', values: "50x120"}
+      - {series: 'larder_storage_usage_bytes{kind="cache", instance="b"}', values: "50x120"}
+      - {series: 'larder_storage_usage_bytes{kind="hosted", instance="a"}', values: "900x120"}
+      - {series: 'larder_replica_configs{instance="a"}', values: "1x20 2x100"}
+      - {series: 'larder_job_last_success_age_seconds{exported_job="backup"}', values: "7200+60x120"}
+      - {series: 'larder_job_last_success_age_seconds{exported_job="sweep"}', values: "7200+60x120"}
+      - {series: 'larder_requests_total{outcome="upstream_error", upstream="ghcr.io"}', values: "0+2x120"}
+      - {series: 'larder_requests_total{outcome="upstream_error", upstream="docker.io"}', values: "0x60 1x60"}
+      - {series: 'up{job="larder-outside"}', values: "1x120"}
+      - {series: 'probe_success{job="larder-outside"}', values: "1x120"}
+    promql_expr_test:
+      - expr: count by (alertname, exported_job, upstream) (ALERTS{alertstate="firing"})
+        eval_time: 2h
+        exp_samples:
+          - {labels: '{alertname="LarderJobLate", exported_job="backup"}', value: 1}
+          - {labels: '{alertname="LarderUpstreamErrors", upstream="ghcr.io"}', value: 1}
+          - {labels: '{alertname="LarderConfigsDiffer"}', value: 1}
+
+  - name: the first integrity failure counts, and a full cache is only information
+    interval: 1m
+    input_series:
+      - {series: 'larder_integrity_failures_total{source="storage"}', values: "_x60 1x60"}
+      - {series: 'larder_storage_limit_bytes{kind="cache"}', values: "100x120"}
+      - {series: 'larder_storage_usage_bytes{kind="cache"}', values: "90x120"}
+    promql_expr_test:
+      - {expr: 'count(ALERTS{alertname="LarderIntegrityFailure", severity="page"})', eval_time: 61m, exp_samples: [{value: 1}]}
+      - {expr: 'count(ALERTS{alertname="LarderIntegrityFailure"})', eval_time: 80m}
+      - {expr: 'count(ALERTS{alertname="LarderCacheNearlyFull", severity="info", alertstate="firing"})', eval_time: 2h, exp_samples: [{value: 1}]}
+
+  - name: missing measurements
+    interval: 1m
+    input_series:
+      - {series: 'up{job="larder-outside", instance="manifest"}', values: "0x60"}
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 30m
+        exp_samples:
+          - {labels: '{alertname="LarderMetricsMissing"}', value: 1}
+          - {labels: '{alertname="LarderOutsideCheckMissing"}', value: 2}
