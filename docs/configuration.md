@@ -347,7 +347,7 @@ auth:
 ```
 
 ```sh
-curl -sS https://larder.example.com/auth/oidc --json '{"token": "<the platform's token>"}'
+curl -sS https://larder.example.com/auth/oidc -H 'Content-Type: application/json' -d '{"token": "<the platform's token>"}'
 ```
 
 The answer is `{"token": "...", "expires_in": 3600}`. The first rule whose claims all match decides. A value is compared
