@@ -177,7 +177,10 @@ A client whose layer needs more than 5 minutes for 16 MiB still sees no progress
 
 | Client | Waiting for verification | Streaming | Wrong digest |
 | --- | --- | --- | --- |
-RESULTS
+| Docker 29.4.2 | Finished after 6 minutes 28 seconds | Finished after 6 minutes 24 seconds | Failed with `short read`, 96 MiB of 114 received |
+| containerd 2.4.3, with `ctr` | Failed after 32 seconds, without headers | Finished after 6 minutes 33 seconds | Failed with `short read`, 96 MiB of 114 received |
+
+The Kubernetes side of containerd was not measured.
 
 **When an upstream fails:** stale tags and listings are served for up to 7 days, with a `Warning` header and a log line, and stored files keep working. A caller waits at most 5 seconds when there is a stale copy. Upstream 429 responses are honored with `Retry-After`, by every replica and for the whole upstream. A confirmed 404 is remembered for one minute and ends a tag, and any other failure for 10 seconds.
 
