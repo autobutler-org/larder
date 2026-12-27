@@ -19,11 +19,14 @@ import (
 	"github.com/minio/minio-go/v7/pkg/credentials"
 )
 
-// debianImage is Debian 13 with systemd, which the image itself lacks.
+// debianImage is Debian 13 with systemd, which the image itself lacks. systemd
+// mounts a service's credentials in a namespace of its own, and they reach the
+// service only if mounts are shared. A machine boots like that, and a container
+// does not.
 const debianImage = `FROM debian:13@sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c
 RUN apt-get update && apt-get install --yes --no-install-recommends systemd systemd-sysv ca-certificates
 STOPSIGNAL SIGRTMIN+3
-CMD ["/sbin/init"]
+CMD ["/bin/sh", "-c", "mount --make-rshared / && exec /sbin/init"]
 `
 
 func readFile(t *testing.T, path string) string {
