@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/autobutler-org/larder/internal/auth"
+	"github.com/autobutler-org/larder/internal/store"
 	"github.com/autobutler-org/larder/internal/telemetry"
 )
 
@@ -87,7 +88,9 @@ func (g *Gate) RequireScope(scope func(*http.Request) string, next http.Handler)
 		if !ok {
 			return
 		}
-		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), callerKey{}, caller)))
+		ctx := context.WithValue(r.Context(), callerKey{}, caller)
+		// The name, since one caller can exchange a login for many tokens.
+		next.ServeHTTP(w, r.WithContext(store.WithCaller(ctx, caller.Name)))
 	})
 }
 

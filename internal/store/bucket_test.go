@@ -34,8 +34,11 @@ func uploads(t *testing.T, bucket testenv.Bucket) int {
 // the server for good.
 func idle(t *testing.T, s *Store) {
 	t.Helper()
-	if up, down := len(s.uploads.slots), len(s.downloads.slots); up+down != 0 {
+	if up, down := len(s.uploads.all.slots), len(s.downloads.all.slots); up+down != 0 {
 		t.Errorf("%d uploads and %d downloads still hold a slot", up, down)
+	}
+	if up, down := len(s.uploads.callers), len(s.downloads.callers); up+down != 0 {
+		t.Errorf("%d uploading and %d downloading callers were not forgotten", up, down)
 	}
 }
 
@@ -176,10 +179,49 @@ func TestLimiterMakesOthersWait(t *testing.T) {
 	}
 }
 
+func TestACallerHasAShare(t *testing.T) {
+	s := newShares(4)
+	alice, bob := WithCaller(t.Context(), "alice"), WithCaller(t.Context(), "bob")
+	soon := func(ctx context.Context) context.Context {
+		ctx, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
+		t.Cleanup(cancel)
+		return ctx
+	}
+	var held []func()
+	take := func(ctx context.Context) {
+		t.Helper()
+		release, err := s.acquire(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		held = append(held, release)
+	}
+	take(alice)
+	take(alice)
+	if _, err := s.acquire(soon(alice)); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("one more than the share gave %v", err)
+	}
+	take(bob)
+	// Without a caller only the total counts.
+	take(t.Context())
+	if _, err := s.acquire(soon(bob)); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("one more than the total gave %v", err)
+	}
+	held[0]()
+	// Bob's failure gave his place back.
+	take(bob)
+	for _, release := range held[1:] {
+		release()
+	}
+	if len(s.all.slots) != 0 || len(s.callers) != 0 {
+		t.Errorf("%d slots and %d callers are left", len(s.all.slots), len(s.callers))
+	}
+}
+
 func TestFullStoreSaysTheBucketIsBusy(t *testing.T) {
 	s, _ := newStore(t)
 	for range maxUploads {
-		if err := s.uploads.acquire(t.Context()); err != nil {
+		if _, err := s.uploads.acquire(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 	}

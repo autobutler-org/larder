@@ -156,10 +156,11 @@ func (s *Store) reencrypt(ctx context.Context, old db.OldHostedObjectRow) error 
 	if !was.Signed(old.Mac, objectFields(old.Name, old.Digest, old.Size, old.HeaderSha256)...) {
 		return s.forged(ctx, Key{Digest: old.Digest})
 	}
-	if err := s.acquireUpload(ctx); err != nil {
+	release, err := s.acquireUpload(ctx)
+	if err != nil {
 		return err
 	}
-	defer s.uploads.release()
+	defer release()
 	content, err := s.open(ctx, old.Name, old.Size, old.HeaderSha256, was, true)
 	if errors.Is(err, errGone) {
 		return s.gone(ctx, old.Name, old.Digest)

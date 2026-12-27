@@ -305,7 +305,9 @@ Everything needs a login except `/healthz` and `/readyz`. There are two kinds of
 
 A single function accepts a Larder token as a bearer token or as a Basic password, which covers npm, Go (netrc), pub and Docker. For OCI, `/v2/` answers with the usual challenge, and `/token` returns a token for five minutes, limited to the requested repositories the caller may use. That token is signed and not stored. It names the login it came from, so revoking the login ends it too.
 
-**Slow clients.** A client has 10 seconds to send its headers and 10 for a small body. One that sends a blob or a manifest may pause for 30 seconds, and one that reads an answer has 2 minutes to take each 32 KiB. So a client that stops cannot keep one of the few slots for uploads and downloads. One that trickles still can, which needs a valid token; [issue 37](https://github.com/autobutler-org/larder/issues/37) is about that.
+**Slow clients.** A client has 10 seconds to send its headers and 10 for a small body. One that sends a blob or a manifest may pause for 30 seconds, and one that reads an answer has 2 minutes to take each 32 KiB. So a client that stops cannot keep one of the few slots for uploads and downloads.
+
+**One caller's share.** A client that trickles stays under those limits, so one caller may have at most half of a server's upload slots and half of its download slots. More of its transfers wait, and the others keep the rest. Larder does not require a minimum speed instead: any speed that stops an attacker early also cuts off a real client on a poor connection, and a client just above it would still hold every slot. A caller is a login's name, not a token, because one OIDC login can get many tokens. Fetches from an upstream count for nobody, since several callers may wait for the same one. Two callers who work together can still fill a server. They need two names, and the log names both.
 
 **No access looks the same everywhere.** Access is checked before the upstream, the cache or the repository is looked up. A caller without it gets the same 403, or the same 401 with a scoped token, whatever exists.
 
