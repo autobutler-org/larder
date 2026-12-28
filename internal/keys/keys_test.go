@@ -192,3 +192,35 @@ func TestRewrapAlwaysMovesToTheFirstRootKey(t *testing.T) {
 		}
 	}
 }
+
+// An opened key stays in memory, but only for exactly the row it came from.
+func TestOpenedKeysAreKept(t *testing.T) {
+	root := load(t, "", generate(t))
+	wrapped, err := root.NewDataKey(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := root.DataKey(wrapped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again, err := root.DataKey(wrapped); err != nil || again != first {
+		t.Errorf("the key was opened twice, %v", err)
+	}
+	for name, change := range map[string]func(*Wrapped){
+		"another ID":  func(w *Wrapped) { w.ID = 2 },
+		"another MAC": func(w *Wrapped) { w.MAC = append(bytes.Clone(w.MAC[1:]), 0) },
+		"another age file": func(w *Wrapped) {
+			w.Sealed = append(bytes.Clone(w.Sealed), 0)
+		},
+	} {
+		changed := wrapped
+		change(&changed)
+		if _, err := root.DataKey(changed); err == nil {
+			t.Errorf("%s was accepted once the key was open", name)
+		}
+	}
+	if _, err := root.TokenKey(wrapped); err == nil {
+		t.Error("a data key was taken for a token key once it was open")
+	}
+}

@@ -69,26 +69,19 @@ func goVersionFields(module, version string, firstSeen, committedAt time.Time) [
 	return []string{"go version", module, version, micros(firstSeen), micros(committedAt)}
 }
 
-// goIndexState reads the state. A row larder did not write counts as nothing
-// read, and is reported.
-func (s *Store) goIndexState(ctx context.Context, q *db.Queries, k *signers) (state GoIndexState, database, keyErr error) {
-	row, err := q.GoIndexState(ctx)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return state, nil, nil
-	}
-	if err != nil {
-		return state, err, nil
-	}
+// goIndexState checks the row of the state. One larder did not write counts as
+// nothing read, and is reported.
+func (s *Store) goIndexState(ctx context.Context, k *signers, row db.GoIndexStateRow) (state GoIndexState, err error) {
 	signer, err := k.open(row.DataKey)
 	if err != nil {
-		return state, nil, err
+		return state, err
 	}
 	read := GoIndexState{row.Since, row.Until, row.Ready}
 	if !signer.Signed(row.Mac, goStateFields(read)...) {
 		s.reportGoRow(ctx, "go_index_state", "", "")
-		return state, nil, nil
+		return state, nil
 	}
-	return read, nil, nil
+	return read, nil
 }
 
 // ReadGoIndex reads the next page of the Go index and saves it together with
@@ -148,8 +141,15 @@ func (s *Store) ReadGoIndex(ctx context.Context, minAge time.Duration, page func
 		if k, err = s.signers(ctx, q); err != nil {
 			return err
 		}
-		state, err, keyErr = s.goIndexState(ctx, q, k)
-		return err
+		row, err := q.GoIndexState(ctx)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		state, keyErr = s.goIndexState(ctx, k, row)
+		return nil
 	})
 	if err != nil || !mine {
 		return false, err
@@ -212,54 +212,53 @@ func (s *Store) GoIndexAge(ctx context.Context) (float64, error) {
 	return db.New(s.pool).GoIndexAge(ctx)
 }
 
-// GoReleases returns what is known of versions of a module.
-func (s *Store) GoReleases(ctx context.Context, module string, versions ...string) (known GoReleases, err error) {
-	known.ByVersion = map[string]GoRelease{}
-	err = s.signing(ctx, "go_versions", func(ctx context.Context, q *db.Queries, k *signers) (database, keyErr error) {
-		// The order matters while another server reads the index: the entries
-		// must be at least as new as the state, and the time no newer.
-		if known.Now, database = q.Now(ctx); database != nil {
-			return database, nil
+// GoReleases returns what is known of versions of a module. Without versions it
+// returns the state of the index only.
+func (s *Store) GoReleases(ctx context.Context, module string, versions ...string) (GoReleases, error) {
+	known := GoReleases{ByVersion: map[string]GoRelease{}}
+	var read db.GoModuleRows
+	// The order matters while another server reads the index: the entries must
+	// be at least as new as the state, and the time no newer.
+	if err := s.query(ctx, "go_versions", func(ctx context.Context, _ *db.Queries) (err error) {
+		read, err = db.ReadGoModule(ctx, s.pool, module, versions)
+		return err
+	}); err != nil {
+		return known, err
+	}
+	known.Now = read.Now
+	k := s.signersOf(read.Keys)
+	for _, row := range read.State {
+		var err error
+		if known.Index, err = s.goIndexState(ctx, k, row); err != nil {
+			return known, err
 		}
-		if known.Index, database, keyErr = s.goIndexState(ctx, q, k); database != nil || keyErr != nil {
-			return database, keyErr
-		}
-		entries, err := q.GoIndexEntries(ctx, db.GoIndexEntriesParams{Module: module, Versions: versions})
+	}
+	for _, row := range read.Entries {
+		signer, err := k.open(row.DataKey)
 		if err != nil {
-			return err, nil
+			return known, err
 		}
-		for _, row := range entries {
-			signer, err := k.open(row.DataKey)
-			if err != nil {
-				return nil, err
-			}
-			release := GoRelease{CachedAt: row.CachedAt}
-			if !signer.Signed(row.Mac, goEntryFields(GoEntry{module, row.Version, row.CachedAt})...) {
-				s.reportGoRow(ctx, "go_index", module, row.Version)
-				release.Damaged = true
-			}
-			known.ByVersion[row.Version] = release
+		release := GoRelease{CachedAt: row.CachedAt}
+		if !signer.Signed(row.Mac, goEntryFields(GoEntry{module, row.Version, row.CachedAt})...) {
+			s.reportGoRow(ctx, "go_index", module, row.Version)
+			release.Damaged = true
 		}
-		seen, err := q.GoVersions(ctx, db.GoVersionsParams{Module: module, Versions: versions})
+		known.ByVersion[row.Version] = release
+	}
+	for _, row := range read.Seen {
+		signer, err := k.open(row.DataKey)
 		if err != nil {
-			return err, nil
+			return known, err
 		}
-		for _, row := range seen {
-			signer, err := k.open(row.DataKey)
-			if err != nil {
-				return nil, err
-			}
-			release := known.ByVersion[row.Version]
-			release.FirstSeen, release.CommittedAt = row.FirstSeen, row.CommittedAt
-			if !signer.Signed(row.Mac, goVersionFields(module, row.Version, row.FirstSeen, row.CommittedAt)...) {
-				s.reportGoRow(ctx, "go_versions", module, row.Version)
-				release.Damaged = true
-			}
-			known.ByVersion[row.Version] = release
+		release := known.ByVersion[row.Version]
+		release.FirstSeen, release.CommittedAt = row.FirstSeen, row.CommittedAt
+		if !signer.Signed(row.Mac, goVersionFields(module, row.Version, row.FirstSeen, row.CommittedAt)...) {
+			s.reportGoRow(ctx, "go_versions", module, row.Version)
+			release.Damaged = true
 		}
-		return nil, nil
-	})
-	return known, err
+		known.ByVersion[row.Version] = release
+	}
+	return known, nil
 }
 
 // RememberGoVersion records that the module mirror has a version now. It

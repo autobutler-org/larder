@@ -1,7 +1,8 @@
 // Package store keeps fetched and pushed content: objects in an S3-compatible
 // bucket, and Postgres rows that say which repository each belongs to. It holds
 // nothing in memory or on disk that another server would need, so any number of
-// servers can share one database and one bucket.
+// servers can share one database and one bucket. Small objects stay in memory
+// (memory.go), which only saves requests to the bucket.
 //
 // A server claims an item before it fetches it (fetches.go), so one download
 // serves all of them. Save writes in a fixed order: a row in state "writing",
@@ -25,6 +26,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -88,16 +90,24 @@ type Content struct {
 	io.ReadSeeker
 	Digest, MediaType string
 	Size              int64
-	sealed            *object
-	release           func()
+	// sealed is nil for content from memory.
+	sealed  *object
+	release func()
 }
 
 // Until says that nothing at or after end will be read, so the bucket is not
 // asked for more. It is a hint: reading on works.
-func (c *Content) Until(end int64) { c.sealed.until = c.sealed.offset(end) }
+func (c *Content) Until(end int64) {
+	if c.sealed != nil {
+		c.sealed.until = c.sealed.offset(end)
+	}
+}
 
 // Close ends the request to the bucket.
 func (c *Content) Close() error {
+	if c.sealed == nil {
+		return nil
+	}
 	defer c.release()
 	return c.sealed.Close()
 }
@@ -112,6 +122,7 @@ type Store struct {
 	// Manifests need no upload slot: they are small, and must not wait for
 	// large layers.
 	uploads, downloads *shares
+	memory             *memory
 	// cacheLimit is the most bytes of cached objects cleanup leaves, and
 	// readLimit how long one may be read.
 	cacheLimit int64
@@ -157,7 +168,7 @@ func Open(ctx context.Context, cfg config.Config, tel *telemetry.Telemetry) (_ *
 	}
 	s := &Store{
 		pool: pool, client: client, bucket: cfg.Storage.Bucket, root: root, tel: tel,
-		uploads: newShares(maxUploads), downloads: newShares(maxDownloads),
+		uploads: newShares(maxUploads), downloads: newShares(maxDownloads), memory: newMemory(maxMemory),
 		cacheLimit: int64(cfg.Storage.MaxCacheBytes), readLimit: ReadLimit,
 	}
 	if err := tel.WatchStorage(usage(pool), s.cacheLimit, pool, requests.watch(), s.uploads.all.watch(), s.downloads.all.watch()); err != nil {
@@ -324,7 +335,7 @@ func (s *Store) Get(ctx context.Context, key Key, whole bool) (*Content, error) 
 		}
 	}
 
-	content, err := s.open(ctx, row.Name, row.Size, row.HeaderSha256, dataKey, whole)
+	content, err := s.openKept(ctx, row, dataKey, whole)
 	if errors.Is(err, errGone) {
 		return nil, s.gone(ctx, row.Name, key.Digest)
 	}
@@ -333,6 +344,28 @@ func (s *Store) Get(ctx context.Context, key Key, whole bool) (*Content, error) 
 	}
 	content.Digest, content.MediaType = key.Digest, row.MediaType
 	return content, nil
+}
+
+// openKept is open for an object whose row was checked. A small one is read
+// from memory, or into it.
+func (s *Store) openKept(ctx context.Context, row db.FindContentRow, key *keys.DataKey, whole bool) (*Content, error) {
+	if row.Size > maxKept {
+		return s.open(ctx, row.Name, row.Size, row.HeaderSha256, key, whole)
+	}
+	raw, ok := s.memory.get(row.Name)
+	if !ok {
+		content, err := s.open(ctx, row.Name, row.Size, row.HeaderSha256, key, true)
+		if err != nil {
+			return nil, err
+		}
+		defer content.Close()
+		raw = make([]byte, row.Size)
+		if _, err := io.ReadFull(content, raw); err != nil {
+			return nil, err
+		}
+		s.memory.put(row.Name, raw)
+	}
+	return &Content{ReadSeeker: bytes.NewReader(raw), Size: row.Size}, nil
 }
 
 // errGone means the bucket does not have an object it should have.

@@ -8,7 +8,9 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // Sources of bytes that failed a digest check, for IntegrityFailure.
@@ -109,9 +111,14 @@ func newInstruments(m metric.Meter) (*instruments, error) {
 }
 
 // StorageOperation starts timing an operation such as "write" on a backend.
-// Call the result with the operation's error.
+// Call the result with the operation's error. Inside a request or a job it is
+// also a span.
 func (t *Telemetry) StorageOperation(ctx context.Context, backend, operation string) func(error) {
 	start := time.Now()
+	span := trace.SpanFromContext(context.Background()) // records nothing
+	if trace.SpanContextFromContext(ctx).IsValid() {
+		_, span = t.tracer.Start(ctx, backend+" "+operation, trace.WithTimestamp(start))
+	}
 	return func(err error) {
 		result := "ok"
 		switch {
@@ -120,7 +127,9 @@ func (t *Telemetry) StorageOperation(ctx context.Context, backend, operation str
 			result = "canceled"
 		case err != nil:
 			result = "error"
+			span.SetStatus(codes.Error, "")
 		}
+		span.End()
 		t.instruments.storageDuration.Record(context.WithoutCancel(ctx), time.Since(start).Seconds(), metric.WithAttributes(
 			attribute.String("backend", backend), attribute.String("operation", operation), attribute.String("result", result)))
 	}

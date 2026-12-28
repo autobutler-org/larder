@@ -680,7 +680,7 @@ func TestTagsReferrersAndDeletes(t *testing.T) {
 func TestLostHostedObjectIsServerError(t *testing.T) {
 	c := newCollector(t)
 	up := newUpstream(t)
-	img := randomImage(t)
+	img := largeImage(t)
 	up.push(t, "r", img)
 	digest, content := firstLayer(t, img)
 	l := start(t, map[string]config.Upstream{"a.io": {URL: up.URL}})

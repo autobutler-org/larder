@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -168,6 +169,8 @@ type link struct {
 	conns map[net.Conn]bool
 	// Set by hook.
 	before, after func(*http.Request)
+	// sent counts what a server sent to the database, one for each round trip.
+	sent atomic.Int64
 	// Set by answer.
 	instead func(http.ResponseWriter, *http.Request) bool
 }
@@ -236,6 +239,17 @@ func (k links) cut() {
 	k.bucket.set(true)
 }
 
+// countedWrites hides the net.TCPConn, so io.Copy writes what each read gave.
+type countedWrites struct {
+	net.Conn
+	n *atomic.Int64
+}
+
+func (c countedWrites) Write(p []byte) (int, error) {
+	c.n.Add(1)
+	return c.Conn.Write(p)
+}
+
 // linked returns the same services, reached through links.
 func (s services) linked(t *testing.T) (services, links) {
 	t.Helper()
@@ -270,7 +284,7 @@ func (s services) linked(t *testing.T) (services, links) {
 				_, _ = io.Copy(to, from)
 				_, _ = to.Close(), from.Close()
 			}
-			go pipe(server, client)
+			go pipe(countedWrites{server, &k.database.sent}, client)
 			go pipe(client, server)
 		}
 	}()

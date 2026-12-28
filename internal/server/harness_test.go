@@ -125,7 +125,19 @@ func (f *fakeUpstream) requests(part string) []*http.Request {
 
 func randomImage(t *testing.T) v1.Image {
 	t.Helper()
-	img, err := random.Image(2048, 2)
+	return imageOf(t, 2048)
+}
+
+// largeImage has layers larder does not keep in memory, so each request for one
+// goes to the bucket.
+func largeImage(t *testing.T) v1.Image {
+	t.Helper()
+	return imageOf(t, 100<<10)
+}
+
+func imageOf(t *testing.T, layer int64) v1.Image {
+	t.Helper()
+	img, err := random.Image(layer, 2)
 	if err != nil {
 		t.Fatal(err)
 	}

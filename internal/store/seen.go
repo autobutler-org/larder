@@ -46,7 +46,11 @@ func (s *Store) signers(ctx context.Context, q *db.Queries) (*signers, error) {
 	if err == nil && len(rows) == 0 {
 		err = pgx.ErrNoRows
 	}
-	return &signers{s.root, rows, map[int64]*keys.DataKey{}}, err
+	return s.signersOf(rows), err
+}
+
+func (s *Store) signersOf(rows []db.DataKeysRow) *signers {
+	return &signers{s.root, rows, map[int64]*keys.DataKey{}}
 }
 
 // current returns the key that signs new rows.
@@ -189,23 +193,21 @@ func (s *Store) Lineage(ctx context.Context, key Key, digests ...string) (Lineag
 // any limit if that is not known. A row larder did not write is reported and
 // left out.
 func (s *Store) Tag(ctx context.Context, item Item) (history []string, age time.Duration, err error) {
-	key, tag := item.Key(""), item.Reference
-	var damaged []string
-	err = s.signing(ctx, "tag", func(ctx context.Context, q *db.Queries, k *signers) (database, keyErr error) {
-		history, damaged, database, keyErr = tagHistory(ctx, q, k, key, tag)
-		if database != nil || keyErr != nil {
-			return database, keyErr
-		}
-		seconds, err := q.TagCheckAge(ctx, db.TagCheckAgeParams{Upstream: item.Upstream, Repository: item.Repository, Tag: tag})
-		if errors.Is(err, pgx.ErrNoRows) {
-			age = math.MaxInt64
-			return nil, nil
-		}
-		age = time.Duration(seconds * float64(time.Second))
-		return err, nil
-	})
+	var read db.TagRows
+	if err := s.query(ctx, "tag", func(ctx context.Context, _ *db.Queries) (err error) {
+		read, err = db.ReadTag(ctx, s.pool, item.Upstream, item.Repository, item.Reference)
+		return err
+	}); err != nil {
+		return nil, 0, err
+	}
+	key := item.Key("")
+	history, damaged, err := tagHistory(s.signersOf(read.Keys), read.History, key, item.Reference)
 	for _, digest := range damaged {
 		s.reportRow(ctx, key, "tags", digest)
+	}
+	age = math.MaxInt64
+	for _, seconds := range read.Age {
+		age = time.Duration(seconds * float64(time.Second))
 	}
 	return history, age, err
 }
@@ -228,15 +230,13 @@ func (s *Store) Point(ctx context.Context, item Item, value string) error {
 	return err
 }
 
-func tagHistory(ctx context.Context, q *db.Queries, k *signers, key Key, tag string) (history, damaged []string, database, keyErr error) {
-	rows, err := q.TagHistory(ctx, db.TagHistoryParams{Upstream: key.Upstream, Repository: key.Repository, Tag: tag})
-	if err != nil {
-		return nil, nil, err, nil
-	}
+// tagHistory returns the digests of a tag's rows, and of those larder did not
+// write.
+func tagHistory(k *signers, rows []db.TagHistoryRow, key Key, tag string) (history, damaged []string, err error) {
 	for _, row := range rows {
 		signer, err := k.open(row.DataKey)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
 		if signer.Signed(row.Mac, tagFields(key, tag, row.Digest, row.PointedAt)...) {
 			history = append(history, row.Digest)
@@ -244,7 +244,7 @@ func tagHistory(ctx context.Context, q *db.Queries, k *signers, key Key, tag str
 			damaged = append(damaged, row.Digest)
 		}
 	}
-	return history, damaged, nil, nil
+	return history, damaged, nil
 }
 
 // pointTag records that tag points to key's digest now, unless it did already.
@@ -253,12 +253,13 @@ func (s *Store) pointTag(ctx context.Context, q *db.Queries, key Key, tag string
 	if err != nil {
 		return err
 	}
-	history, _, err, keyErr := tagHistory(ctx, q, k, key, tag)
+	rows, err := q.TagHistory(ctx, db.TagHistoryParams{Upstream: key.Upstream, Repository: key.Repository, Tag: tag})
 	if err != nil {
 		return err
 	}
-	if keyErr != nil {
-		return keyError{keyErr}
+	history, _, err := tagHistory(k, rows, key, tag)
+	if err != nil {
+		return keyError{err}
 	}
 	if len(history) > 0 && history[0] == key.Digest {
 		return nil
