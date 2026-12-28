@@ -68,7 +68,7 @@ Every replica runs the same binary with the same configuration, and any of them 
 - **Postgres** holds all metadata. **The bucket** holds all artifacts. Nothing else survives a restart, and nothing else has to.
 - **Local disk is not used.** Artifacts are streamed. A replica needs no volume and can be killed at any moment.
 - **Work that must happen once** is decided in Postgres. Background jobs take a lease there, so one replica runs each job and another takes over when it stops.
-- **In-memory state is only a shortcut**, such as an upstream login. Losing it costs a request and never correctness.
+- **In-memory state is only a shortcut**, such as an upstream login, an opened data key or a small object. Losing it costs a request and never correctness. What a request may see is still decided in Postgres each time.
 - **When Postgres or the bucket is down**, every replica is affected, so requests get 503 with `Retry-After`, count as `server_error`, and work again as soon as it returns. `/readyz` stays true: taking all replicas out of the load balancer would turn a clear answer into a refused connection. `/v1/larder/health` reports both dependencies.
 
 ### Names and addresses

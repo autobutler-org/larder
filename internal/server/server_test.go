@@ -115,7 +115,7 @@ func TestCacheIsPerRepository(t *testing.T) {
 func TestRemovedObjectIsFetchedAgain(t *testing.T) {
 	clearOTEL(t)
 	up := newUpstream(t)
-	img := randomImage(t)
+	img := largeImage(t)
 	up.push(t, "r", img)
 	l := start(t, map[string]config.Upstream{"a.io": {URL: up.URL}})
 	digest, content := firstLayer(t, img)
@@ -231,7 +231,7 @@ func TestMismatchedContentIsNeverServed(t *testing.T) {
 func TestDamagedObjectIsServerError(t *testing.T) {
 	c := newCollector(t)
 	up := newUpstream(t)
-	img := randomImage(t)
+	img := largeImage(t)
 	up.push(t, "r", img)
 	l := start(t, map[string]config.Upstream{"a.io": {URL: up.URL}})
 	digest, _ := firstLayer(t, img)
@@ -316,6 +316,17 @@ func TestOnePullIsOneTrace(t *testing.T) {
 	for _, s := range c.spans {
 		if s.GetKind() == tracepb.Span_SPAN_KIND_CLIENT && bytes.Equal(s.GetParentSpanId(), server.GetSpanId()) {
 			fetched = fetched || labels(s.GetAttributes())["url.full"] == up.URL+"/v2/r/blobs/"+digest
+		}
+	}
+	steps := map[string]bool{}
+	for _, s := range c.spans {
+		if bytes.Equal(s.GetParentSpanId(), server.GetSpanId()) {
+			steps[s.GetName()] = true
+		}
+	}
+	for _, step := range []string{"postgres login", "postgres find", "bucket write"} {
+		if !steps[step] {
+			t.Errorf("no span %q under the server span, which has %v", step, steps)
 		}
 	}
 	if !fetched {

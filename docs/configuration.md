@@ -132,8 +132,8 @@ Secret. Larder reads them at startup.
 can run at once. `larder serve` refuses a schema that is too old.
 
 Larder keeps nothing on local disk. Any number of servers can share one database and one bucket, and each serves what
-another cached. While the bucket is down, logins work, and pulls and pushes get 503 with `Retry-After`. Larder
-works again as soon as the bucket does, without a restart.
+another cached. While the bucket is down, logins work, and pulls and pushes get 503 with `Retry-After`, except pulls
+of what a server has [in memory](#limits-of-a-server). Larder works again as soon as the bucket does, without a restart.
 
 ### What larder removes
 
@@ -183,9 +183,12 @@ those that share a name share its part. A layer larder fetches from an upstream 
 While a layer larger than 16 MiB is fetched, larder writes it to the bucket twice: once as the object it keeps, and once in
 parts that all servers can read at once. The parts are deleted when the layer is complete.
 
+Objects of up to 64 KiB, such as manifests and `.mod` files, stay in memory after they are read, those used last. A
+request for one takes no trip to the bucket. Postgres is still asked each time whether the caller may have it.
+
 **Memory:** plan 640 MiB for a server, 256 MiB of it for 16 uploads that hold one part of 16 MiB each. The rest is for
-the garbage collector and everything else. Package documents come on top, up to 128 MiB each. Setting
-`GOMEMLIMIT=576MiB` makes the collector work harder before it gets there. An object can have 156 GiB.
+the garbage collector and everything else, such as up to 32 MiB of small objects. Package
+documents come on top, up to 128 MiB each. Setting `GOMEMLIMIT=576MiB` makes the collector work harder before it gets there. An object can have 156 GiB.
 
 A request that the bucket refuses with 503 or 429, or that fails on the way, is tried up to five times within a few
 seconds. Refusals count in `larder.storage.throttled`.

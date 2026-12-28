@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -18,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -725,7 +727,8 @@ func TestGoAccessAndPaths(t *testing.T) {
 
 // TestGoProject downloads what a real project needs from the public servers,
 // with the checksum database on and no go.sum to spare it a question. It needs
-// the network and some minutes: make test/go PROJECT=<directory>.
+// the network and some minutes: make test/go PROJECT=<directory>. At the end it
+// times larder's copies against the public mirror.
 func TestGoProject(t *testing.T) {
 	project := os.Getenv("LARDER_TEST_GO_PROJECT")
 	if project == "" {
@@ -763,5 +766,67 @@ func TestGoProject(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	proxy, err := run("env", "GOPROXY")
+	if err != nil {
+		t.Fatal(err)
+	}
+	timed := func(proxy string) time.Duration {
+		t.Helper()
+		fresh := t.TempDir()
+		for name, content := range map[string][]byte{"go.mod": raw, "go.sum": sums} {
+			if err := os.WriteFile(filepath.Join(fresh, name), content, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cmd := exec.CommandContext(t.Context(), "go", "mod", "download")
+		cmd.Dir = fresh
+		cmd.Env = append(os.Environ(), "GOPROXY="+proxy, "GOPATH="+filepath.Join(fresh, "gopath"), "GOMODCACHE="+filepath.Join(fresh, "cache"),
+			"GOFLAGS=-modcacherw", "GOPRIVATE=", "GOTOOLCHAIN=local", "GOWORK=off", "GOENV=off")
+		begin := time.Now()
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%s: %v\n%.2000s", proxy, err, out)
+		}
+		return time.Since(begin).Round(time.Millisecond)
+	}
+	for range 3 {
+		t.Logf("with an empty local cache: %s from larder, %s from the public mirror", timed(strings.TrimSpace(proxy)), timed(s.golang.URL))
+	}
 	t.Logf("%d lines in go.sum, all checked with the checksum database; %d objects stored", bytes.Count(sums, []byte("\n")), len(s.names(t, "ready")))
+}
+
+// The go command asks for hundreds of small files one after the other, so each
+// trip to a service counts.
+func TestCachedGoFilesTakeFewRoundTrips(t *testing.T) {
+	clearOTEL(t)
+	s, f := gatedGo(t)
+	f.release(t, "example.test/lib", "v1.0.0", time.Now().Add(-6*day))
+	near, k := s.linked(t)
+	l := near.startGo(t, f)
+	s.set(t, 25*time.Hour)
+	var fetched atomic.Int64
+	k.bucket.hook(func(*http.Request) { fetched.Add(1) }, nil)
+	for extension, most := range map[string]int64{
+		".mod":  4, // the login, the index's state, the file's digest, the object
+		".info": 4,
+		".zip":  4,
+	} {
+		path := "example.test/lib/@v/v1.0.0" + extension
+		l.wantGo(t, "the first time", path, http.StatusOK)
+		l.wantGo(t, "the second time", path, http.StatusOK)
+		inBucket, least := fetched.Load(), int64(math.MaxInt64)
+		// Background work may add some to one of them.
+		for range 5 {
+			before := k.database.sent.Load()
+			if resp, _ := l.get(t, "/go/"+path); resp.StatusCode != http.StatusOK {
+				t.Fatalf("%s: %d", path, resp.StatusCode)
+			}
+			least = min(least, k.database.sent.Load()-before)
+		}
+		if least > most {
+			t.Errorf("%s took %d round trips to the database, want at most %d", path, least, most)
+		}
+		if n := fetched.Load() - inBucket; n != 0 {
+			t.Errorf("%s was read from the bucket %d times, want it from memory", path, n)
+		}
+	}
 }

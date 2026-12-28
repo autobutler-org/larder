@@ -28,6 +28,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"filippo.io/age"
 )
@@ -81,13 +82,41 @@ type Root struct {
 	snapshots [][]byte
 	// unsigned accepts secrets that no root key here signed.
 	unsigned bool
+	// opened has the secrets that were opened, by openedAs. The same wrapped
+	// secret always opens to the same one. Rows come from larder alone, or they
+	// do not open, so there are only as many as there were keys.
+	opened *sync.Map
+}
+
+// openedAs is all that decides whether and how a secret opens.
+type openedAs struct {
+	purpose     string
+	id          int64
+	sealed, mac string
+}
+
+// once returns what open returned for this secret before, or calls it. A
+// failure is not kept.
+func once[T any](r *Root, purpose string, wrapped Wrapped, open func() (T, error)) (T, error) {
+	as := openedAs{purpose, wrapped.ID, string(wrapped.Sealed), string(wrapped.MAC)}
+	if known, ok := r.opened.Load(as); ok {
+		if key, ok := known.(T); ok {
+			return key, nil
+		}
+	}
+	key, err := open()
+	if err != nil {
+		return key, err
+	}
+	r.opened.Store(as, key)
+	return key, nil
 }
 
 // Load reads the root keys in files. All of them open secrets, and the first
 // one wraps new ones. recovery is a public key that can open them too, or
 // empty.
 func Load(files []string, recovery string) (*Root, error) {
-	root := &Root{recovery: recovery}
+	root := &Root{recovery: recovery, opened: new(sync.Map)}
 	for _, path := range files {
 		key, err := readKey(path)
 		if err != nil {
@@ -126,6 +155,7 @@ func (r *Root) WithRecovery(path string) (*Root, error) {
 	}
 	with := *r
 	with.identities, with.unsigned = append(slices.Clone(r.identities), key), true
+	with.opened = new(sync.Map)
 	return &with, nil
 }
 
@@ -231,8 +261,12 @@ func (r *Root) NewDataKey(id int64) (Wrapped, error) {
 	return r.wrap(dataKeyPurpose, id, key.String())
 }
 
-// DataKey opens a wrapped data key.
+// DataKey opens a wrapped data key, and keeps it open.
 func (r *Root) DataKey(wrapped Wrapped) (*DataKey, error) {
+	return once(r, dataKeyPurpose, wrapped, func() (*DataKey, error) { return r.openDataKey(wrapped) })
+}
+
+func (r *Root) openDataKey(wrapped Wrapped) (*DataKey, error) {
 	text, _, err := r.unwrap(dataKeyPurpose, wrapped)
 	if err != nil {
 		return nil, err
@@ -275,8 +309,13 @@ func (r *Root) NewTokenKey(id int64) (Wrapped, error) {
 	return r.wrap(tokenKeyPurpose, id, base64.StdEncoding.EncodeToString(key))
 }
 
-// TokenKey opens a wrapped token key.
+// TokenKey opens a wrapped token key, and keeps it open. The caller must not
+// change it.
 func (r *Root) TokenKey(wrapped Wrapped) ([]byte, error) {
+	return once(r, tokenKeyPurpose, wrapped, func() ([]byte, error) { return r.openTokenKey(wrapped) })
+}
+
+func (r *Root) openTokenKey(wrapped Wrapped) ([]byte, error) {
 	text, _, err := r.unwrap(tokenKeyPurpose, wrapped)
 	if err != nil {
 		return nil, err

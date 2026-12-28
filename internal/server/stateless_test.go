@@ -171,7 +171,7 @@ func TestOutageIsServerErrorAndPasses(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			c := newCollector(t)
 			up := newUpstream(t)
-			img := randomImage(t)
+			img := largeImage(t)
 			up.push(t, "r", img)
 			reached, k := newServices(t).linked(t)
 			l := reached.start(t, map[string]config.Upstream{"a.io": {URL: up.URL}})
